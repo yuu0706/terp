@@ -54,6 +54,33 @@ pub enum TerminalEvent {
     OpenLink(crate::links::Target, bool),
 }
 
+// 前の文の右端まで URL・パスの字が続き、次の文がその続きの字で始まるか（自分で改行して折り返した長い URL）
+fn continues(prev: &str, prev_cells: &[(i32, usize, usize)], next: &str, cols: usize) -> bool {
+    let trimmed = prev.trim_end();
+    let Some(last_cell) = prev_cells.get(trimmed.chars().count().saturating_sub(1)) else { return false };
+    // 右端の近くまで字が埋まっていること（短い行の後ろの行をつながない）
+    if last_cell.2 + 8 < cols {
+        return false;
+    }
+    let token = trimmed.rsplit(char::is_whitespace).next().unwrap_or("");
+    if !(token.contains("://") || token.contains('/')) {
+        return false;
+    }
+    let lead = next.trim_start();
+    !lead.is_empty() && lead.chars().next().is_some_and(|c| c.is_ascii_alphanumeric() || "/._-~%?#=&+:@".contains(c))
+}
+
+// つなぐ側の空白を落とす。head なら後ろの空白、そうでなければ前の空白（字下げ）
+fn trim_join(text: &str, cells: &[(i32, usize, usize)], head: bool) -> (String, Vec<(i32, usize, usize)>) {
+    let chars: Vec<char> = text.chars().collect();
+    let (from, to) = if head {
+        (0, chars.iter().rposition(|c| !c.is_whitespace()).map(|i| i + 1).unwrap_or(0))
+    } else {
+        (chars.iter().position(|c| !c.is_whitespace()).unwrap_or(chars.len()), chars.len())
+    };
+    (chars[from..to].iter().collect(), cells[from.min(cells.len())..to.min(cells.len())].to_vec())
+}
+
 #[derive(Clone, PartialEq)]
 struct HoverLink {
     // 行と桁の範囲（折り返しで複数の行にまたがる）
@@ -852,12 +879,52 @@ impl TerminalView {
         (text, cells)
     }
 
+    // claude や codex は長い行を自分で改行して折り返すため、端末の折り返しの印が付かない。
+    // 行の右端まで URL やパスの字が続き、次の行が字下げの後にその続きで始まるときは、1つの文としてつなぐ
+    fn linked_text(&self, line: Line) -> (String, Vec<(i32, usize, usize)>) {
+        let cols = self.terminal.term.lock().grid().columns();
+        let (mut text, mut cells) = self.logical_line(line);
+        let first = cells.first().map(|c| Line(c.0)).unwrap_or(line);
+        let last = cells.last().map(|c| Line(c.0)).unwrap_or(line);
+        let mut up = first;
+        for _ in 0..6 {
+            let (prev, prev_cells) = self.logical_line(up - 1);
+            if prev_cells.is_empty() || !continues(&prev, &prev_cells, &text, cols) {
+                break;
+            }
+            let (head, head_cells) = trim_join(&prev, &prev_cells, true);
+            let (tail, tail_cells) = trim_join(&text, &cells, false);
+            text = head + &tail;
+            cells = head_cells.into_iter().chain(tail_cells).collect();
+            up = Line(prev_cells[0].0);
+        }
+        let mut down = last;
+        for _ in 0..6 {
+            let (next, next_cells) = self.logical_line(down + 1);
+            if next_cells.is_empty() || !continues(&text, &cells, &next, cols) {
+                break;
+            }
+            let (head, head_cells) = trim_join(&text, &cells, true);
+            let (tail, tail_cells) = trim_join(&next, &next_cells, false);
+            text = head + &tail;
+            cells = head_cells.into_iter().chain(tail_cells).collect();
+            down = Line(next_cells.last().map(|c| c.0).unwrap_or(down.0));
+        }
+        (text, cells)
+    }
+
     fn link_at(&self, position: Point<Pixels>) -> Option<HoverLink> {
         let offset = self.terminal.term.lock().grid().display_offset();
         let (point, _) = self.grid_point(position, offset);
-        let (text, cells) = self.logical_line(point.line);
+        let (text, cells) = self.linked_text(point.line);
         let at = cells.iter().position(|(l, from, to)| *l == point.line.0 && (*from..*to).contains(&point.column.0))?;
         let found = crate::links::find(&text).into_iter().find(|f| (f.start..f.end).contains(&at))?;
+        // パスは、実際にあるものだけをリンクにする（形だけ似た語に下線を引かない）
+        if matches!(found.target, crate::links::Target::Path { .. })
+            && crate::links::resolve(&found.target, &self.cwd(), self.work_path.as_deref(), &crate::config::home_dir()).is_none()
+        {
+            return None;
+        }
         // 行ごとの桁の範囲にまとめる
         let mut spans: Vec<(i32, usize, usize)> = Vec::new();
         for (l, from, to) in &cells[found.start..found.end.min(cells.len())] {
@@ -1484,6 +1551,26 @@ pub fn terminal_paths(paths: &[PathBuf]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn cells_of(line: i32, text: &str) -> Vec<(i32, usize, usize)> {
+        text.chars().enumerate().map(|(i, _)| (line, i, i + 1)).collect()
+    }
+
+    #[test]
+    fn 右端まで続く_url_は次の行の続きとつなぐ() {
+        let a = "  see https://github.com/azooKey/azooKey-Desktop/blob/";
+        let b = "  main/Core/Sources.swift)";
+        assert!(continues(a, &cells_of(0, a), b, a.len() + 2));
+        // 右端まで届いていない行はつながない
+        assert!(!continues(a, &cells_of(0, a), b, a.len() + 30));
+        // URL でもパスでもない語はつながない
+        let c = "  これは普通の文章でございます";
+        assert!(!continues(c, &cells_of(0, c), b, c.chars().count()));
+        let (head, _) = trim_join(a, &cells_of(0, a), true);
+        let (tail, tail_cells) = trim_join(b, &cells_of(1, b), false);
+        assert_eq!(head + &tail, "  see https://github.com/azooKey/azooKey-Desktop/blob/main/Core/Sources.swift)");
+        assert_eq!(tail_cells[0], (1, 2, 3));
+    }
 
     #[test]
     fn 落としたパスは空白と記号を逃がして並べる() {

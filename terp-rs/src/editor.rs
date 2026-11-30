@@ -695,7 +695,12 @@ impl FileEditor {
         let line = b.line_of(at);
         let text = b.line(line);
         let char_index = text[..at - b.line_start(line)].chars().count();
-        crate::links::find(text).into_iter().find(|f| (f.start..f.end).contains(&char_index)).map(|f| f.target)
+        let target = crate::links::find(text).into_iter().find(|f| (f.start..f.end).contains(&char_index)).map(|f| f.target)?;
+        // パスは、実際にあるものだけをリンクにする
+        if matches!(target, crate::links::Target::Path { .. }) && crate::links::resolve(&target, &self.base_dir(), None, &crate::config::home_dir()).is_none() {
+            return None;
+        }
+        Some(target)
     }
 
     fn base_dir(&self) -> PathBuf {
