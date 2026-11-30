@@ -517,9 +517,11 @@ impl TerpApp {
                 app.notice = Some(format!("終了後もシェルを残す常駐のプロセスを使えない（{err}）。この窓を閉じるとシェルも終わる"));
             }
         }
+        // 枠にタブが無くても、左の一覧に端末があれば新しく開かない（タブから外していたもの）
         match app.active_id() {
             Some(id) => app.select(id, window, cx),
-            None => app.open_terminal(home_dir(), window, cx),
+            None if app.workspace_ids(&app.workspace()).is_empty() => app.open_terminal(home_dir(), window, cx),
+            None => {}
         }
         app.refresh_repos(cx);
         app.refresh_agents(cx);
@@ -915,18 +917,21 @@ impl TerpApp {
             let id = self.create_file_tab(saved.path.clone(), None, saved.workspace.clone(), window, cx);
             restored.push((saved.key, id, saved.workspace));
         }
-        // 前の枠の配置に戻し、配置に無い端末は所属のワークスペースの今の枠に足す
+        // 前の枠の配置に戻す。控えにあるワークスペースでは、配置に無い端末は枠のタブから外していたものなので、
+        // 左の一覧にだけ残す。控えの無いワークスペース（初めて開いた・Electron 版からの引き継ぎ）だけ、今の枠に足す
         let to_app: HashMap<u64, u64> = restored.iter().map(|(host, app, _)| (*host, *app)).collect();
+        let mut saved_workspaces = std::collections::HashSet::new();
         for (workspace, saved) in self.ui.layouts.clone() {
             if !self.projects.workspaces.iter().any(|w| w.id == workspace) {
                 continue;
             }
-            let mapped = saved.map_tabs(|t| to_app.get(&t).copied());
-            if !mapped.all_tabs().is_empty() {
-                self.layouts.insert(workspace, mapped);
-            }
+            self.layouts.insert(workspace.clone(), saved.map_tabs(|t| to_app.get(&t).copied()));
+            saved_workspaces.insert(workspace);
         }
         for (_, id, workspace) in restored {
+            if saved_workspaces.contains(&workspace) {
+                continue;
+            }
             let layout = self.layouts.entry(workspace).or_default();
             if !layout.all_tabs().contains(&id) {
                 layout.add_tab(id);
@@ -959,8 +964,8 @@ impl TerpApp {
         self.ui.layouts = self
             .layouts
             .iter()
+            // タブが1つも無い枠も残す（すべてタブから外した状態を、開き直しても保つため）
             .map(|(ws, l)| (ws.clone(), l.map_tabs(|t| to_host.get(&t).copied())))
-            .filter(|(_, l)| !l.all_tabs().is_empty())
             .collect();
         if self.saved_ui.as_ref() != Some(&self.ui) {
             match self.ui.save() {
