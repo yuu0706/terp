@@ -26,7 +26,7 @@ use gpui::{
 };
 use std::ops::Range;
 use std::path::{Path, PathBuf};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 actions!(terminal, [Copy, Paste, SelectAll, Clear, Find, FindNext, FindPrev]);
 
@@ -146,6 +146,9 @@ pub struct TerminalView {
     marked_text: Option<String>,
     layout: Layout,
     selecting: bool,
+    // 選びながら枠の端の近くか外へ出たときの、送る向きと深さ（上が負）と、最後の指の位置
+    drag_edge: Option<(f32, Point<Pixels>)>,
+    drag_task: Option<gpui::Task<()>>,
     last_motion_cell: Option<(i32, usize)>,
     scroll_remainder: f32,
     replaying: bool,
@@ -221,6 +224,8 @@ impl TerminalView {
                 marked_text: None,
                 layout: Layout::default(),
                 selecting: false,
+                drag_edge: None,
+                drag_task: None,
                 last_motion_cell: None,
                 scroll_remainder: 0.0,
                 replaying: false,
@@ -991,11 +996,58 @@ impl TerminalView {
             self.report_motion(event);
             return;
         }
-        if !self.selecting || event.pressed_button != Some(MouseButton::Left) {
+    }
+
+    // 選んでいる間の指の動き。枠の外へ出ても届くよう、窓全体の動きから呼ぶ（要素の上の動きは、外へ出ると届かない）
+    fn drag_update(&mut self, position: Point<Pixels>, cx: &mut Context<Self>) {
+        if !self.selecting {
             return;
         }
+        self.extend_selection(position, cx);
+        // 上下の端から1行以内か外にいれば、深く入るほど速く、過去の出力のほうへ送り続ける
+        let l = self.layout;
+        let (top, bottom) = (l.origin.y, l.origin.y + l.line_height * l.rows as f32);
+        let d = if position.y < top + l.line_height {
+            -f32::from(top + l.line_height - position.y)
+        } else if position.y > bottom - l.line_height {
+            f32::from(position.y - (bottom - l.line_height))
+        } else {
+            0.0
+        };
+        if d == 0.0 {
+            self.drag_edge = None;
+            return;
+        }
+        self.drag_edge = Some((d, position));
+        if self.drag_task.is_some() {
+            return;
+        }
+        self.drag_task = Some(cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(Duration::from_millis(40)).await;
+                let go_on = this
+                    .update(cx, |v, cx| {
+                        let Some((d, at)) = v.drag_edge.filter(|_| v.selecting) else {
+                            v.drag_task = None;
+                            return false;
+                        };
+                        let lines = (d.abs() / f32::from(v.layout.line_height).max(1.0)).ceil().clamp(1.0, 6.0) as i32;
+                        // Delta は正で過去の出力（上）へ送る
+                        v.terminal.term.lock().scroll_display(Scroll::Delta(if d < 0.0 { lines } else { -lines }));
+                        v.extend_selection(at, cx);
+                        true
+                    })
+                    .unwrap_or(false);
+                if !go_on {
+                    break;
+                }
+            }
+        }));
+    }
+
+    fn extend_selection(&mut self, position: Point<Pixels>, cx: &mut Context<Self>) {
         let mut term = self.terminal.term.lock();
-        let (point, side) = self.grid_point(event.position, term.grid().display_offset());
+        let (point, side) = self.grid_point(position, term.grid().display_offset());
         if let Some(selection) = term.selection.as_mut() {
             selection.update(point, side);
         }
@@ -1018,6 +1070,8 @@ impl TerminalView {
         }
         if self.selecting {
             self.selecting = false;
+            self.drag_edge = None;
+            self.drag_task = None;
             let mut term = self.terminal.term.lock();
             if term.selection.as_ref().is_some_and(|s| s.is_empty()) {
                 term.selection = None;
@@ -1499,6 +1553,15 @@ impl Element for TerminalElement {
     ) {
         let focus = self.view.read(cx).focus.clone();
         window.handle_input(&focus, ElementInputHandler::new(bounds, self.view.clone()), cx);
+        // 選んでいる間は、枠の外の指の動きも受ける
+        if self.view.read(cx).selecting {
+            let view = self.view.clone();
+            window.on_mouse_event(move |event: &MouseMoveEvent, phase, _, cx| {
+                if phase == gpui::DispatchPhase::Bubble && event.pressed_button == Some(MouseButton::Left) {
+                    view.update(cx, |v, cx| v.drag_update(event.position, cx));
+                }
+            });
+        }
         window.with_content_mask(Some(gpui::ContentMask { bounds }), |window| {
             for quad in frame.quads.drain(..) {
                 window.paint_quad(quad);
