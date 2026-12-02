@@ -179,8 +179,10 @@ pub struct FileEditor {
     rows_cache: Option<(u64, usize, crate::rows::RowMap)>,
     search: Option<Search>,
     completion: Option<Completion>,
-    // 選びながら枠の外へ出たときの送り（上が負）と、最後の指の位置
-    drag_edge: Option<(f32, Point<Pixels>)>,
+    // 選びながら枠の端の近くか外へ出たときの送り（横・縦。左・上が負）と、最後の指の位置
+    drag_edge: Option<(f32, f32, Point<Pixels>)>,
+    // 行番号を押して選んでいるときの、押した行
+    line_select: Option<usize>,
     drag_task: Option<Task<()>>,
     _poll: Task<()>,
 }
@@ -253,6 +255,13 @@ fn from_display(line: &str, display: usize) -> usize {
     line.len()
 }
 
+// a 行目から b 行目までを、行末の改行まで含めて選ぶ（下から上へ選んだら向きを逆にする）
+fn select_lines(b: &mut TextBuffer, a: usize, z: usize) {
+    let (first, last) = (a.min(z), a.max(z));
+    let end = if last + 1 < b.line_count() { b.line_start(last + 1) } else { b.text().len() };
+    b.set_selection(b.line_start(first)..end, z < a);
+}
+
 // 見た目の行を rows だけ上下した位置。桁は見た目の幅で保つ
 fn visual_target(map: &crate::rows::RowMap, b: &TextBuffer, offset: usize, rows: isize) -> usize {
     let line = b.line_of(offset);
@@ -320,6 +329,7 @@ impl FileEditor {
             search: None,
             completion: None,
             drag_edge: None,
+            line_select: None,
             drag_task: None,
             _poll: poll,
         }
@@ -727,6 +737,19 @@ impl FileEditor {
         let count = event.click_count;
         let shift = event.modifiers.shift;
         self.completion = None;
+        self.line_select = None;
+        // 行番号を押したら、その行をまるごと選ぶ（⇧なら今の選択から伸ばす）
+        let in_gutter = self.painted.as_ref().is_some_and(|p| event.position.x < p.text_left);
+        if in_gutter && let Body::Text(b) = &mut self.body {
+            b.clear_extra();
+            let line = b.line_of(at);
+            let anchor = if shift { b.line_of(if b.reversed { b.selected.end } else { b.selected.start }) } else { line };
+            select_lines(b, anchor, line);
+            self.line_select = Some(anchor);
+            self.selecting = true;
+            cx.notify();
+            return;
+        }
         if let Body::Text(b) = &mut self.body {
             // ⌥クリックでカーソルを足す
             if event.modifiers.alt && count == 1 {
@@ -759,35 +782,50 @@ impl FileEditor {
                 cx.notify();
             }
         }
-        if !self.selecting || event.pressed_button != Some(MouseButton::Left) {
+    }
+
+    // 選んでいる間の指の動き。枠の外へ出ても届くよう、窓全体の動きから呼ぶ（要素の上の動きは、外へ出ると届かない）
+    fn drag_update(&mut self, position: Point<Pixels>, cx: &mut Context<Self>) {
+        if !self.selecting {
             return;
         }
-        self.drag_to(event.position, cx);
-        // 枠の上下の外へ出たら、出た分に応じて送り続ける
+        self.drag_to(position, cx);
+        // 枠の端の近く（縦は1行、横は文字4つぶん）か外にいれば、深く入るほど速く送り続ける
         let Some(p) = self.painted.as_ref() else { return };
-        let (top, bottom) = (p.bounds.top(), p.bounds.bottom());
-        let edge = if event.position.y < top {
-            Some(-f32::from(top - event.position.y))
-        } else if event.position.y > bottom {
-            Some(f32::from(event.position.y - bottom))
+        let (vm, hm) = (p.line_height, px(24.0));
+        let dy = if position.y < p.bounds.top() + vm {
+            -f32::from(p.bounds.top() + vm - position.y)
+        } else if position.y > p.bounds.bottom() - vm {
+            f32::from(position.y - (p.bounds.bottom() - vm))
         } else {
-            None
+            0.0
         };
-        match edge {
-            Some(d) => {
-                self.drag_edge = Some((d, event.position));
+        let dx = if self.wrap || self.line_select.is_some() {
+            0.0
+        } else if position.x < p.text_left + hm && position.x >= p.bounds.left() - px(400.0) {
+            -f32::from(p.text_left + hm - position.x)
+        } else if position.x > p.bounds.right() - hm {
+            f32::from(position.x - (p.bounds.right() - hm))
+        } else {
+            0.0
+        };
+        match (dx, dy) {
+            (0.0, 0.0) => self.drag_edge = None,
+            (dx, dy) => {
+                self.drag_edge = Some((dx, dy, position));
                 if self.drag_task.is_none() {
                     self.drag_task = Some(cx.spawn(async move |this, cx| {
                         loop {
                             cx.background_executor().timer(Duration::from_millis(30)).await;
                             let go_on = this
                                 .update(cx, |e, cx| {
-                                    let Some((d, at)) = e.drag_edge.filter(|_| e.selecting) else {
+                                    let Some((dx, dy, at)) = e.drag_edge.filter(|_| e.selecting) else {
                                         e.drag_task = None;
                                         return false;
                                     };
-                                    let step = (d.abs() / 4.0).clamp(2.0, 40.0) * d.signum();
-                                    e.scroll.y = (e.scroll.y + px(step)).max(px(0.0));
+                                    let step = |d: f32| if d == 0.0 { 0.0 } else { (d.abs() / 3.0).clamp(2.0, 48.0) * d.signum() };
+                                    e.scroll.y = (e.scroll.y + px(step(dy))).max(px(0.0));
+                                    e.scroll.x = (e.scroll.x + px(step(dx))).max(px(0.0));
                                     e.drag_to(at, cx);
                                     true
                                 })
@@ -799,23 +837,30 @@ impl FileEditor {
                     }));
                 }
             }
-            None => self.drag_edge = None,
         }
     }
 
     fn drag_to(&mut self, position: Point<Pixels>, cx: &mut Context<Self>) {
         let Some(p) = self.painted.as_ref() else { return };
-        let clamped = point(position.x, position.y.clamp(p.bounds.top(), p.bounds.bottom() - px(1.0)));
+        let clamped = point(position.x.max(p.text_left), position.y.clamp(p.bounds.top(), p.bounds.bottom() - px(1.0)));
+        let line_select = self.line_select;
         if let Some(at) = self.offset_for_point(clamped)
             && let Body::Text(b) = &mut self.body
         {
-            b.move_to(at, true);
+            match line_select {
+                Some(anchor) => {
+                    let line = b.line_of(at);
+                    select_lines(b, anchor, line);
+                }
+                None => b.move_to(at, true),
+            }
             cx.notify();
         }
     }
 
     fn on_mouse_up(&mut self, _: &MouseUpEvent, _: &mut Window, _: &mut Context<Self>) {
         self.selecting = false;
+        self.line_select = None;
         self.drag_edge = None;
         self.drag_task = None;
     }
@@ -1898,6 +1943,15 @@ impl gpui::Element for EditorElement {
     fn paint(&mut self, _: Option<&GlobalElementId>, _: Option<&gpui::InspectorElementId>, bounds: Bounds<Pixels>, _: &mut (), prepaint: &mut EditorPrepaint, window: &mut Window, cx: &mut App) {
         let focus = self.editor.read(cx).focus.clone();
         window.handle_input(&focus, ElementInputHandler::new(bounds, self.editor.clone()), cx);
+        // 選んでいる間は、枠の外の指の動きも受ける
+        if self.editor.read(cx).selecting {
+            let editor = self.editor.clone();
+            window.on_mouse_event(move |event: &MouseMoveEvent, phase, _, cx| {
+                if phase == gpui::DispatchPhase::Bubble && event.pressed_button == Some(MouseButton::Left) {
+                    editor.update(cx, |e, cx| e.drag_update(event.position, cx));
+                }
+            });
+        }
         let line_height = prepaint.line_height;
         let scroll_x = self.editor.read(cx).scroll.x;
         window.with_content_mask(Some(ContentMask { bounds }), |window| {
@@ -1940,6 +1994,16 @@ mod tests {
         assert_eq!(from_display(line, 3), 1);
         assert_eq!(from_display(line, 9), 3);
         assert_eq!(from_display(line, 99), line.len());
+    }
+
+    #[test]
+    fn 行番号で選ぶと行末の改行まで含め_上へ引けば向きが逆になる() {
+        let mut b = TextBuffer::new("a\nbb\nccc");
+        select_lines(&mut b, 1, 1);
+        assert_eq!(b.selected_text(), "bb\n");
+        select_lines(&mut b, 2, 0);
+        assert_eq!(b.selected_text(), "a\nbb\nccc");
+        assert!(b.reversed);
     }
 
     #[test]
