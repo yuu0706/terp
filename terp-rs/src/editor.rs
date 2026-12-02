@@ -162,6 +162,10 @@ pub struct FileEditor {
     preview: bool,
     preview_cache: Option<(u64, Vec<Block>)>,
     preview_scroll: gpui::ScrollHandle,
+    // プレビューで選んでいる範囲（押した所, 指の所）と、選んだ範囲を写すための文書の全体の文字
+    preview_sel: Option<(usize, usize)>,
+    preview_selecting: bool,
+    preview_text: String,
     states_cache: Option<(u64, Vec<bool>)>,
     scroll: Point<Pixels>,
     reveal: bool,
@@ -301,6 +305,9 @@ impl FileEditor {
             preview,
             preview_cache: None,
             preview_scroll: gpui::ScrollHandle::new(),
+            preview_sel: None,
+            preview_selecting: false,
+            preview_text: String::new(),
             states_cache: None,
             scroll: point(px(0.0), px(0.0)),
             reveal: true,
@@ -1062,10 +1069,35 @@ impl FileEditor {
         let blocks = self.preview_cache.as_ref().map(|(_, b)| b.clone()).unwrap_or_default();
         let base = self.base_dir();
         let mut counter = 0usize;
-        let ctx = PreviewCtx { editor: cx.entity().downgrade(), base: base.clone() };
+        let selection = self.preview_sel.map(|(a, b)| a.min(b)..a.max(b)).filter(|r| !r.is_empty());
+        let selection_color = hsla(cx.global::<Appearance>().chrome.selection, 1.0);
+        let ctx = PreviewCtx {
+            editor: cx.entity().downgrade(),
+            base: base.clone(),
+            offset: std::cell::Cell::new(0),
+            segments: std::cell::RefCell::new(Vec::new()),
+            selection,
+            selection_color,
+        };
         let items: Vec<AnyElement> = blocks.iter().map(|block| div().max_w(px(820.0)).child(render_block(block, &ctx, &mut counter, cx)).into_any_element()).collect();
+        // 選んだ範囲を写すための、文書の全体の文字（塊の間は改行1つ）
+        let mut whole = String::new();
+        for (start, text) in ctx.segments.borrow().iter() {
+            while whole.len() < *start {
+                whole.push('\n');
+            }
+            whole.push_str(text);
+        }
+        self.preview_text = whole;
         div()
             .id("md-preview")
+            .on_mouse_down(MouseButton::Left, cx.listener(|e, _: &MouseDownEvent, window, cx| {
+                window.focus(&e.focus, cx);
+                e.preview_sel = None;
+                cx.notify();
+            }))
+            .on_mouse_up(MouseButton::Left, cx.listener(|e, _: &MouseUpEvent, _, _| e.preview_selecting = false))
+            .on_mouse_up_out(MouseButton::Left, cx.listener(|e, _: &MouseUpEvent, _, _| e.preview_selecting = false))
             .size_full()
             .overflow_y_scroll()
             .track_scroll(&self.preview_scroll)
@@ -1118,6 +1150,35 @@ impl FileEditor {
 struct PreviewCtx {
     editor: gpui::WeakEntity<FileEditor>,
     base: PathBuf,
+    // 文書の中の位置。文の塊ごとに、始まりの位置と文字を控え、選んだ範囲を写すときに使う（塊の間は改行1つ）
+    offset: std::cell::Cell<usize>,
+    segments: std::cell::RefCell<Vec<(usize, String)>>,
+    selection: Option<Range<usize>>,
+    selection_color: gpui::Hsla,
+}
+
+// 重なりうる飾りの範囲を、重ならない区切りにして、重なる所は飾りを重ねる
+fn combine_highlights(ranges: Vec<(Range<usize>, HighlightStyle)>) -> Vec<(Range<usize>, HighlightStyle)> {
+    let mut points: Vec<usize> = ranges.iter().flat_map(|(r, _)| [r.start, r.end]).collect();
+    points.sort_unstable();
+    points.dedup();
+    let mut out = Vec::new();
+    for w in points.windows(2) {
+        let piece = w[0]..w[1];
+        let mut style: Option<HighlightStyle> = None;
+        for (r, s) in &ranges {
+            if r.start <= piece.start && piece.end <= r.end {
+                style = Some(match style {
+                    Some(prev) => prev.highlight(*s),
+                    None => *s,
+                });
+            }
+        }
+        if let Some(style) = style {
+            out.push((piece, style));
+        }
+    }
+    out
 }
 
 // GitHub の見出しの id と同じく、小文字にし、記号を除き、空白を - にする。同じ見出しには -1, -2 を付ける
@@ -1177,28 +1238,71 @@ fn inline_element(inline: &Inline, id: usize, ctx: &PreviewCtx, cx: &App) -> Any
         };
         highlights.push((range.clone(), style));
     }
-    // 重なる範囲は描けないため、始まりの順に並べ、前と重なるものは外す
-    highlights.sort_by_key(|(r, _)| r.start);
-    let mut end = 0;
-    highlights.retain(|(r, _)| {
-        let keep = r.start >= end;
-        if keep {
-            end = r.end;
-        }
-        keep
-    });
-    let styled = StyledText::new(inline.text.clone()).with_highlights(highlights);
-    if links.is_empty() {
-        return styled.into_any_element();
+    // この塊の文書の中の位置を控え、選んでいる範囲と重なる所を塗る
+    let start = ctx.offset.get();
+    let len = inline.text.len();
+    ctx.offset.set(start + len + 1);
+    ctx.segments.borrow_mut().push((start, inline.text.clone()));
+    if let Some(sel) = ctx.selection.clone()
+        && sel.start < start + len
+        && sel.end > start
+    {
+        let local = sel.start.max(start) - start..sel.end.min(start + len) - start;
+        highlights.push((local, HighlightStyle { background_color: Some(ctx.selection_color), ..Default::default() }));
     }
-    let ranges: Vec<Range<usize>> = links.iter().map(|(r, _)| r.clone()).collect();
-    let editor = ctx.editor.clone();
-    InteractiveText::new(ElementId::Name(format!("md-text-{id}").into()), styled)
-        .on_click(ranges, move |index, window, cx| {
-            let href = links[index].1.clone();
-            let alternate = window.modifiers().shift;
-            let _ = editor.update(cx, |e, cx| e.open_preview_link(&href, alternate, cx));
+    let styled = StyledText::new(inline.text.clone()).with_highlights(combine_highlights(highlights));
+    // 押して引くと選ぶ。押した所と指の所を、文字の位置に直して文書の中の位置にする
+    let layout = styled.layout().clone();
+    let (down_layout, move_layout) = (layout.clone(), layout);
+    let (down_editor, move_editor) = (ctx.editor.clone(), ctx.editor.clone());
+    let index_of = move |layout: &gpui::TextLayout, position: Point<Pixels>| match layout.index_for_position(position) {
+        Ok(i) | Err(i) => start + i.min(len),
+    };
+    let text: AnyElement = if links.is_empty() {
+        styled.into_any_element()
+    } else {
+        let ranges: Vec<Range<usize>> = links.iter().map(|(r, _)| r.clone()).collect();
+        let editor = ctx.editor.clone();
+        InteractiveText::new(ElementId::Name(format!("md-text-{id}").into()), styled)
+            .on_click(ranges, move |index, window, cx| {
+                let href = links[index].1.clone();
+                let alternate = window.modifiers().shift;
+                let _ = editor.update(cx, |e, cx| e.open_preview_link(&href, alternate, cx));
+            })
+            .into_any_element()
+    };
+    div()
+        .cursor(gpui::CursorStyle::IBeam)
+        .on_mouse_down(MouseButton::Left, move |event: &MouseDownEvent, window, cx| {
+            let at = index_of(&down_layout, event.position);
+            let shift = event.modifiers.shift;
+            let _ = down_editor.update(cx, |e, cx| {
+                window.focus(&e.focus, cx);
+                e.preview_sel = Some(match (shift, e.preview_sel) {
+                    (true, Some((anchor, _))) => (anchor, at),
+                    _ => (at, at),
+                });
+                e.preview_selecting = true;
+                cx.notify();
+            });
+            cx.stop_propagation();
         })
+        .on_mouse_move(move |event: &MouseMoveEvent, _, cx| {
+            if event.pressed_button != Some(MouseButton::Left) {
+                return;
+            }
+            let at = index_of(&move_layout, event.position);
+            let _ = move_editor.update(cx, |e, cx| {
+                if e.preview_selecting
+                    && let Some((anchor, head)) = e.preview_sel
+                    && head != at
+                {
+                    e.preview_sel = Some((anchor, at));
+                    cx.notify();
+                }
+            });
+        })
+        .child(text)
         .into_any_element()
 }
 
@@ -1224,7 +1328,14 @@ fn render_block(block: &Block, ctx: &PreviewCtx, counter: &mut usize, cx: &App) 
                 .into_any_element()
         }
         Block::Para(inline) => div().line_height(relative(1.6)).child(inline_element(inline, id, ctx, cx)).into_any_element(),
-        Block::Code(code) => div().p_3().rounded_md().bg(code_bg).font_family(mono).text_sm().child(code.clone()).into_any_element(),
+        Block::Code(code) => div()
+            .p_3()
+            .rounded_md()
+            .bg(code_bg)
+            .font_family(mono)
+            .text_sm()
+            .child(inline_element(&Inline { text: code.clone(), spans: Vec::new() }, id, ctx, cx))
+            .into_any_element(),
         Block::Quote(blocks) => div()
             .flex()
             .flex_col()
@@ -1454,8 +1565,23 @@ impl Render for FileEditor {
                 }
             }))
             .on_action(cx.listener(|e, _: &Outdent, _, cx| e.edit(cx, |b| b.outdent())))
-            .on_action(cx.listener(|e, _: &SelectAll, _, cx| e.motion(cx, |b| b.select_all())))
+            .on_action(cx.listener(|e, _: &SelectAll, _, cx| {
+                if e.preview {
+                    e.preview_sel = Some((0, e.preview_text.len()));
+                    return cx.notify();
+                }
+                e.motion(cx, |b| b.select_all())
+            }))
             .on_action(cx.listener(|e, _: &Copy, _, cx| {
+                if e.preview {
+                    if let Some((a, b)) = e.preview_sel
+                        && let Some(text) = e.preview_text.get(a.min(b)..a.max(b))
+                        && !text.is_empty()
+                    {
+                        cx.write_to_clipboard(ClipboardItem::new_string(text.to_string()));
+                    }
+                    return;
+                }
                 if let Body::Text(b) = &e.body
                     && let Some(text) = selections_text(b)
                 {
@@ -1814,6 +1940,17 @@ mod tests {
         assert_eq!(from_display(line, 3), 1);
         assert_eq!(from_display(line, 9), 3);
         assert_eq!(from_display(line, 99), line.len());
+    }
+
+    #[test]
+    fn 重なる飾りは区切って重ねる() {
+        let bold = HighlightStyle { font_weight: Some(FontWeight::BOLD), ..Default::default() };
+        let bg = HighlightStyle { background_color: Some(gpui::black()), ..Default::default() };
+        let out = combine_highlights(vec![(0..4, bold), (2..6, bg)]);
+        let ranges: Vec<Range<usize>> = out.iter().map(|(r, _)| r.clone()).collect();
+        assert_eq!(ranges, vec![0..2, 2..4, 4..6]);
+        assert_eq!(out[1].1.font_weight, Some(FontWeight::BOLD));
+        assert!(out[1].1.background_color.is_some());
     }
 
     #[test]
