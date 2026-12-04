@@ -543,11 +543,31 @@ impl TerpApp {
         .detach();
         // 残タスクの取得。タスクの窓を閉じていても裏で続け、1回済むたびに出している窓を新しくする
         let service = app.board.service.clone();
+        let host = app.board.host.clone();
+        // 終了するときは、このアプリが起動した受け口の常駐も止める
+        let stopper = host.clone();
+        cx.on_app_quit(move |_, _| {
+            let stopper = stopper.clone();
+            async move { stopper.stop() }
+        })
+        .detach();
         cx.spawn(async move |this, cx| {
             loop {
                 let worker = service.clone();
+                let host = host.clone();
+                let command = cx.update(|cx| cx.global::<crate::appearance::Appearance>().config.work_inbox_command.clone());
                 cx.background_executor()
                     .spawn(async move {
+                        use crate::tasks::host::HostState;
+                        // 表示のみのとき（以前の常駐か別のこのアプリが担当）は、受け口の常駐も起動しない
+                        if worker.snapshot().status.read_only.is_none() {
+                            let state = host.ensure(&command, crate::git::login_env());
+                            worker.set_host_state(&state);
+                            if state == HostState::Started {
+                                // 起動した直後は接続先がまだ書かれていないため、少し待ってから読む
+                                std::thread::sleep(Duration::from_secs(3));
+                            }
+                        }
                         let cfg = worker.config();
                         worker.poll_once(&crate::tasks::service::ask_claude(&cfg.judge_model, cfg.judge_timeout_sec));
                     })

@@ -3,6 +3,7 @@
 use crate::app::{Palette, TerpApp};
 use crate::tasks::Date;
 use crate::tasks::engine::{self, DecideError};
+use crate::tasks::host::Host;
 use crate::tasks::service::{ReadOnly, Service, ServiceError, Snapshot, TasksConfig};
 use crate::tasks::store::{Task, TermEntry};
 use gpui::{
@@ -25,6 +26,8 @@ const SIDE_W: f32 = 380.0;
 
 pub struct Board {
     pub service: Arc<Service>,
+    // 受け口（work-inbox）の常駐の見張り
+    pub host: Arc<Host>,
     // 出しているときの窓
     pub window: Option<WindowHandle<BoardWindow>>,
     // 最後に置いた位置と大きさと、その画面。次に出すときもそこに出す
@@ -34,7 +37,9 @@ pub struct Board {
 impl Board {
     pub fn restored(saved: Option<&crate::state::SavedQuick>) -> Self {
         let bounds = saved.map(|s| (Bounds::new(point(px(s.x), px(s.y)), size(px(s.width), px(s.height))), s.display.map(DisplayId::from)));
-        Board { service: Arc::new(Service::new(TasksConfig::default())), window: None, bounds }
+        let cfg = TasksConfig::default();
+        let host = Arc::new(Host::new(cfg.inbox_state_dir.clone()));
+        Board { service: Arc::new(Service::new(cfg)), host, window: None, bounds }
     }
 
     pub fn saved(&self) -> Option<crate::state::SavedQuick> {
@@ -131,7 +136,7 @@ fn banner_text(snapshot: &Snapshot) -> Option<(String, Tone)> {
     match s.read_only {
         Some(ReadOnly::Legacy) => Some(("以前のJarvisの常駐が動いているため、この画面は表示のみです。常駐を止めると、ここから操作できます。".into(), Tone::Warning)),
         Some(ReadOnly::OtherInstance) => Some(("先に起動した別のJarvisが取得を担当しているため、この画面は表示のみです。".into(), Tone::Warning)),
-        None => s.inbox_error.as_ref().map(|e| (format!("{e}。今ある一覧は残しています。"), Tone::Warning)),
+        None => s.host_error.as_ref().or(s.inbox_error.as_ref()).map(|e| (format!("{e}。今ある一覧は残しています。"), Tone::Warning)),
     }
 }
 

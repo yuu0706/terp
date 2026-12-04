@@ -54,6 +54,8 @@ impl Default for TasksConfig {
 pub struct Status {
     pub last_poll_at: Option<String>,
     pub inbox_error: Option<String>,
+    /// 受け口の常駐を起動できなかった理由
+    pub host_error: Option<String>,
     pub judge_error: Option<String>,
     pub store_error: Option<String>,
     pub manual_error: Option<String>,
@@ -267,6 +269,14 @@ impl Service {
             Some(e) => Err(ServiceError::Store(e.clone())),
             None => Ok(task),
         }
+    }
+
+    /// 受け口の常駐の起動の結果を、画面に出す状態へ写す。
+    pub fn set_host_state(&self, state: &super::host::HostState) {
+        self.inner.lock().unwrap().status.host_error = match state {
+            super::host::HostState::Failed(e) => Some(e.clone()),
+            _ => None,
+        };
     }
 
     pub fn snapshot(&self) -> Snapshot {
