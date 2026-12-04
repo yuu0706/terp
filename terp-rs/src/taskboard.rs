@@ -496,11 +496,9 @@ impl BoardWindow {
     fn with_links(&self, task: &Task, summary: gpui::Div, indent: f32, p: &Palette) -> AnyElement {
         let all = ordered_links(task);
         let urls: Vec<String> = all.iter().map(|l| related_url(task, l)).collect();
-        let last = all.len().saturating_sub(1);
         let mut links = div().flex().flex_col().pl(px(indent)).pr_3().pb_2();
         for (index, link) in all.iter().enumerate() {
             let url = urls[index].clone();
-            let targets = urls.clone();
             links = links.child(
                 div()
                     .flex()
@@ -525,32 +523,7 @@ impl BoardWindow {
                                 cx.open_url(&url);
                             }),
                     )
-                    .child(div().flex_1())
-                    .when(index == last && all.len() > 1, |d| {
-                        d.child(
-                            div()
-                                .id(SharedString::from(format!("task-{}-open-all", task.id)))
-                                .flex()
-                                .flex_none()
-                                .items_center()
-                                .px_2()
-                                .h(px(22.0))
-                                .rounded_md()
-                                .border_1()
-                                .border_color(p.border)
-                                .text_xs()
-                                .cursor_pointer()
-                                .hover(|s| s.bg(p.hover))
-                                .child("すべて開く")
-                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                                .on_click(move |_: &ClickEvent, _, cx| {
-                                    cx.stop_propagation();
-                                    for url in &targets {
-                                        cx.open_url(url);
-                                    }
-                                }),
-                        )
-                    }),
+                    .child(div().flex_1()),
             );
         }
         div().flex().flex_col().flex_none().border_b_1().border_color(p.border.opacity(0.5)).child(summary).when(!all.is_empty(), |d| d.child(links)).into_any_element()
