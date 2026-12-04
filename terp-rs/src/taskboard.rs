@@ -13,7 +13,6 @@ use gpui::{
 use crate::input::{InputEvent, TextInput};
 use gpui::{ClipboardItem, Entity, FocusHandle, HighlightStyle, MouseDownEvent, MouseMoveEvent, MouseUpEvent, StyledText, Subscription};
 use std::collections::HashMap;
-use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -24,9 +23,10 @@ const TOAST_SECS: u64 = 5;
 const KIND_W: f32 = 84.0;
 const SOURCE_W: f32 = 72.0;
 const DUE_W: f32 = 112.0;
-const LINKS_W: f32 = 60.0;
 // 操作の列は、ボタン2つの最も広い組み合わせ（完了にする・待ちにする）に合わせる
 const ACTIONS_W: f32 = 224.0;
+// リンクの種類の字の幅（最も長い「本文に出てくる課題」に合わせる）
+const LINK_KIND_W: f32 = 112.0;
 const SIDE_W: f32 = 380.0;
 const WIDE_REASON_W: f32 = 280.0;
 const TIGHT_REASON_W: f32 = 150.0;
@@ -34,7 +34,7 @@ const TITLE_MIN_W: f32 = 180.0;
 
 fn table_min_width(with_kind: bool, reason_w: f32) -> f32 {
     // gap_3 は列間 12、px_3 は左右それぞれ 12。
-    TITLE_MIN_W + SOURCE_W + DUE_W + LINKS_W + reason_w + ACTIONS_W + 24.0 + if with_kind { KIND_W + 6.0 * 12.0 } else { 5.0 * 12.0 }
+    TITLE_MIN_W + SOURCE_W + DUE_W + reason_w + ACTIONS_W + 24.0 + if with_kind { KIND_W + 5.0 * 12.0 } else { 4.0 * 12.0 }
 }
 
 pub struct Board {
@@ -85,7 +85,6 @@ pub struct BoardWindow {
     backdrop: crate::app::Backdrop,
     // 文字の範囲の選択。1つの欄の中で選ぶ
     selection: Option<Selection>,
-    expanded: HashSet<String>,
 }
 
 /// 選んでいる範囲。cell は欄の名前、anchor と head は文字列のバイト位置。
@@ -236,7 +235,7 @@ fn ordered_links(task: &Task) -> Vec<&Link> {
 
 impl BoardWindow {
     pub fn new(service: Arc<Service>, cx: &mut Context<Self>) -> Self {
-        let mut board = BoardWindow { snapshot: service.snapshot(), service, toast: None, term_inputs: HashMap::new(), focus: cx.focus_handle(), background: None, backdrop: Default::default(), selection: None, expanded: HashSet::new() };
+        let mut board = BoardWindow { snapshot: service.snapshot(), service, toast: None, term_inputs: HashMap::new(), focus: cx.focus_handle(), background: None, backdrop: Default::default(), selection: None };
         board.sync_term_inputs(cx);
         board
     }
@@ -461,10 +460,9 @@ impl BoardWindow {
             .child(self.title_cell(task, p, cx))
             .child(div().flex_none().w(px(SOURCE_W)).text_sm().child(source_label(&task.key)))
             .child(self.due_cell(task, today, p))
-            .child(self.link_count(task, p))
             .child(self.reason_cell(task, reason_w, p, cx))
             .child(self.actions_cell(task, p, cx));
-        self.expandable(task, summary, p, cx)
+        self.with_links(task, summary, if with_kind { 12.0 + KIND_W + 12.0 } else { 12.0 }, p)
     }
 
     /// 狭い欄の行。件名を上の段に、出どころ・期限・操作を下の段に置く。
@@ -476,10 +474,8 @@ impl BoardWindow {
             .gap_1()
             .px_3()
             .py_2()
-            .border_b_1()
-            .border_color(p.border.opacity(0.5))
             .hover(|s| s.bg(p.hover))
-            .child(div().flex().items_center().gap_2().child(self.title_cell(task, p, cx)).child(self.link_count(task, p)))
+            .child(self.title_cell(task, p, cx))
             .child(
                 div()
                     .flex()
@@ -493,92 +489,71 @@ impl BoardWindow {
                     .child(div().flex_1())
                     .child(self.actions_cell(task, p, cx)),
             );
-        self.expandable(task, summary, p, cx)
+        self.with_links(task, summary, 12.0, p)
     }
 
-    fn link_count(&self, task: &Task, p: &Palette) -> AnyElement {
-        div().flex_none().w(px(LINKS_W)).text_xs().text_color(p.accent).when(!task.links.is_empty(), |d| d.child(format!("リンク {}", task.links.len()))).into_any_element()
-    }
-
-    fn expandable(&self, task: &Task, summary: gpui::Div, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
-        let id = task.id.clone();
-        let open = self.expanded.contains(&task.id);
-        div()
-            .flex()
-            .flex_col()
-            .flex_none()
-            .child(summary.when(open, |d| d.bg(p.accent_fill_dim)).id(SharedString::from(format!("task-{}-row", task.id))).on_click(cx.listener(move |board, _: &ClickEvent, _, cx| {
-                if !board.expanded.remove(&id) {
-                    board.expanded.insert(id.clone());
-                }
-                cx.notify();
-            })))
-            .when(open, |d| d.child(self.details(task, p)))
-            .into_any_element()
-    }
-
-    fn details(&self, task: &Task, p: &Palette) -> AnyElement {
+    /// 行の下に、そのタスクの関連リンクを全部並べる。indent は件名の左端までの字下げ。
+    fn with_links(&self, task: &Task, summary: gpui::Div, indent: f32, p: &Palette) -> AnyElement {
         let all = ordered_links(task);
         let urls: Vec<String> = all.iter().map(|l| related_url(task, l)).collect();
-        let first_group = all.first().and_then(|l| link_group(&l.kind));
-        let mut details = div().flex().flex_col().gap_2().px_3().py_2().border_l_2().border_color(p.accent);
-        if all.is_empty() {
-            return details
-                .text_sm()
-                .text_color(p.muted)
-                .child("関連リンクはありません。リンク用のファイル（~/.local/state/jarvis/links.md）に書くと、ここに出ます。")
-                .into_any_element();
-        }
-        for (group, heading) in [(LinkGroup::Pages, "関連リンク"), (LinkGroup::Issues, "関連課題")] {
-            let links: Vec<&Link> = all.iter().copied().filter(|l| link_group(&l.kind) == Some(group)).collect();
-            if links.is_empty() {
-                continue;
-            }
+        let last = all.len().saturating_sub(1);
+        let mut links = div().flex().flex_col().pl(px(indent)).pr_3().pb_2();
+        for (index, link) in all.iter().enumerate() {
+            let url = urls[index].clone();
             let targets = urls.clone();
-            details = details.child(div().flex().items_center().gap_2().text_sm().child(div().font_weight(gpui::FontWeight::BOLD).child(heading)).child(div().flex_1()).when(
-                first_group == Some(group) && targets.len() > 1,
-                |d| {
-                    d.child(
+            links = links.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .min_h(px(22.0))
+                    .text_sm()
+                    .child(div().flex_none().w(px(LINK_KIND_W)).text_xs().text_color(p.muted).child(kind_label(&link.kind)))
+                    .child(
                         div()
-                            .id(SharedString::from(format!("task-{}-open-all", task.id)))
-                            .flex_none()
-                            .px_2()
-                            .h(px(26.0))
-                            .rounded_md()
-                            .border_1()
-                            .border_color(p.border)
+                            .id(SharedString::from(format!("task-{}-link-{index}", task.id)))
+                            .min_w_0()
+                            .px_1()
+                            .rounded_sm()
+                            .cursor_pointer()
+                            .text_color(p.accent)
                             .hover(|s| s.bg(p.hover))
-                            .child("すべて開く")
+                            .child(link.label.clone())
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                             .on_click(move |_: &ClickEvent, _, cx| {
                                 cx.stop_propagation();
-                                for url in &targets {
-                                    cx.open_url(url);
-                                }
+                                cx.open_url(&url);
                             }),
                     )
-                },
-            ));
-            for (index, link) in links.into_iter().enumerate() {
-                let url = related_url(task, link);
-                details = details.child(
-                    div()
-                        .id(SharedString::from(format!("task-{}-link-{:?}-{index}", task.id, group)))
-                        .flex()
-                        .items_start()
-                        .gap_2()
-                        .py_1()
-                        .text_sm()
-                        .hover(|s| s.text_color(p.accent))
-                        .child(div().flex_none().text_xs().text_color(p.muted).child(kind_label(&link.kind)))
-                        .child(div().flex_1().min_w_0().child(link.label.clone()))
-                        .on_click(move |_: &ClickEvent, _, cx| {
-                            cx.stop_propagation();
-                            cx.open_url(&url);
-                        }),
-                );
-            }
+                    .child(div().flex_1())
+                    .when(index == last && all.len() > 1, |d| {
+                        d.child(
+                            div()
+                                .id(SharedString::from(format!("task-{}-open-all", task.id)))
+                                .flex()
+                                .flex_none()
+                                .items_center()
+                                .px_2()
+                                .h(px(22.0))
+                                .rounded_md()
+                                .border_1()
+                                .border_color(p.border)
+                                .text_xs()
+                                .cursor_pointer()
+                                .hover(|s| s.bg(p.hover))
+                                .child("すべて開く")
+                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                                .on_click(move |_: &ClickEvent, _, cx| {
+                                    cx.stop_propagation();
+                                    for url in &targets {
+                                        cx.open_url(url);
+                                    }
+                                }),
+                        )
+                    }),
+            );
         }
-        details.into_any_element()
+        div().flex().flex_col().flex_none().border_b_1().border_color(p.border.opacity(0.5)).child(summary).when(!all.is_empty(), |d| d.child(links)).into_any_element()
     }
 
     fn term_row(&self, term: &TermEntry, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
@@ -637,7 +612,7 @@ impl BoardWindow {
 }
 
 fn row(p: &Palette) -> gpui::Div {
-    div().flex().items_center().gap_3().min_h(px(40.0)).px_3().py_1().border_b_1().border_color(p.border.opacity(0.5)).hover(|s| s.bg(p.hover))
+    div().flex().items_center().gap_3().min_h(px(40.0)).px_3().py_1().hover(|s| s.bg(p.hover))
 }
 
 fn header_row(columns: &[(&'static str, Option<f32>)], p: &Palette) -> AnyElement {
@@ -734,7 +709,7 @@ impl Render for BoardWindow {
         let active: Vec<AnyElement> = snap.active.iter().map(|t| self.wide_row(t, false, wide_reason, &today, &p, cx)).collect();
         let waiting: Vec<AnyElement> = snap.waiting.iter().map(|t| self.narrow_row(t, &today, &p, cx)).collect();
         let terms: Vec<AnyElement> = snap.terms.iter().map(|t| self.term_row(t, &p, cx)).collect();
-        let columns = |reason_w: f32| [("件名", None), ("出どころ", Some(SOURCE_W)), ("期限", Some(DUE_W)), ("", Some(LINKS_W)), ("理由", Some(reason_w)), ("", Some(ACTIONS_W))];
+        let columns = |reason_w: f32| [("件名", None), ("出どころ", Some(SOURCE_W)), ("期限", Some(DUE_W)), ("理由", Some(reason_w)), ("", Some(ACTIONS_W))];
         let approvals_header = header_row(&[&[("種類", Some(KIND_W))][..], &columns(tight_reason)[..]].concat(), &p);
         let active_header = header_row(&columns(wide_reason), &p);
 
