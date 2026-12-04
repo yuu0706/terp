@@ -193,7 +193,17 @@ pub fn apply_items(state: &mut State, items: &[Item], now: &str, oldest_chat_ts:
         let moved = !open_items.is_empty() && ts_key(&newest) > ts_key(task.seen_ts.as_deref().unwrap_or(""));
         changed += follow(task, &open_items, &newest, now);
         let flagged = check_done && std::mem::take(&mut task.needs_check);
-        if check_done && (moved || flagged) {
+        // リアクションは投稿の時刻を動かさないため、自分の付け外しを別に見る
+        let mine = my_reactions(&open_items);
+        let reacted = check_done && task.extra.get(SEEN_REACTIONS).and_then(|v| v.as_str()).unwrap_or("") != mine;
+        if reacted {
+            if mine.is_empty() {
+                task.extra.remove(SEEN_REACTIONS);
+            } else {
+                task.extra.insert(SEEN_REACTIONS.into(), mine.into());
+            }
+        }
+        if check_done && (moved || flagged || reacted) {
             enqueue_recheck(state, index, key, &open_items, &mut queued, now);
         }
     }
@@ -256,10 +266,20 @@ fn today_of(now: &str) -> Date {
     now.get(..10).and_then(Date::parse_iso).unwrap_or_else(Date::today)
 }
 
-const JUDGE_KEEP: [&str; 16] = [
+const JUDGE_KEEP: [&str; 17] = [
     "id", "source", "kind", "title", "text", "latest_text", "latest_ts", "ts", "permalink", "user_display",
-    "latest_user_display", "group_name", "channel_name", "team_id", "channel_id", "thread_ts",
+    "latest_user_display", "group_name", "channel_name", "team_id", "channel_id", "thread_ts", "reactions",
 ];
+
+const SEEN_REACTIONS: &str = "seen_reactions";
+
+/// 利用者が自分で付けたリアクションの名前（並べ替えて「,」でつなぐ）。付け外しを判定のやり直しのきっかけにする。
+fn my_reactions(items: &[&Item]) -> String {
+    let mut names: Vec<String> = items.iter().flat_map(|it| super::judge::my_reactions(it)).collect();
+    names.sort();
+    names.dedup();
+    names.join(",")
+}
 
 fn enqueue(state: &mut State, it: &Item, key: &str, now: &str, rule_reason: Option<String>, task_id: Option<String>) {
     let item: Item = JUDGE_KEEP.iter().filter_map(|k| it.get(*k).map(|v| (k.to_string(), v.clone()))).collect();

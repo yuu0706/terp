@@ -15,6 +15,10 @@ pub const SYSTEM_PROMPT: &str = concat!(
     "各メッセージの first は最初の投稿、latest はその後の最新の投稿です（無ければ first のみ）。",
     "done は、latest で依頼への答え・対応の報告・お礼・日程の決定などが済んでいると読めるときだけ true にし、",
     "片付いたか分からなければ false にします。",
+    "my_reactions は、受け取った本人がその投稿に付けたリアクションの名前です。",
+    "了解・確認済み・対応済みを表すもの（+1・ok・ok_hand・white_check_mark・pray・承知や了解を表す独自の絵文字など）があれば、",
+    "本人がリアクションで返事を済ませたものとして done を true にします。",
+    "確認中・後で見ることを表すもの（eyes など）だけなら、済んだとは扱いません。",
     "入力の glossary は利用者が答えた業務用語の意味であり、必ずその意味で読みます。",
     "glossary に無い業務用語（社内の略語・案件名・独自の呼び名など）の意味を推して判定に使ったら、",
     "terms に {\"term\": 用語, \"guess\": 推した意味（30字以内）} を入れます。一般の語は入れません。無ければ空の配列にします。",
@@ -34,6 +38,12 @@ pub struct Judgement {
     pub terms: Vec<(String, String)>,
 }
 
+/// 受け取った本人がその投稿に付けたリアクションの名前。
+pub fn my_reactions(item: &Item) -> Vec<String> {
+    let Some(list) = item.get("reactions").and_then(Value::as_array) else { return Vec::new() };
+    list.iter().filter(|r| r.get("mine").and_then(Value::as_bool) == Some(true)).filter_map(|r| r.get("name").and_then(Value::as_str)).map(str::to_string).collect()
+}
+
 fn first_of<'a>(item: &'a Item, keys: [&str; 2]) -> &'a str {
     let a = text(item, keys[0]);
     if a.is_empty() { text(item, keys[1]) } else { a }
@@ -51,6 +61,10 @@ pub fn build_input(items: &[&Item], today: Date, glossary: &[(String, String)]) 
                 "kind": it.get("kind").cloned().unwrap_or(Value::Null),
                 "first": {"from": first_of(it, ["user_display", "latest_user_display"]), "text": take_chars(first, TEXT_LIMIT)},
             });
+            let mine = my_reactions(it);
+            if !mine.is_empty() {
+                row["my_reactions"] = json!(mine);
+            }
             let latest = text(it, "latest_text");
             if !latest.is_empty() && latest != first {
                 row["latest"] = json!({"from": text(it, "latest_user_display"), "text": take_chars(latest, TEXT_LIMIT)});
@@ -131,6 +145,17 @@ mod tests {
         assert_eq!(out["x"].terms, vec![("HK".to_string(), "略語".to_string())]);
         let out = parse_result("判定です [{\"id\": \"x\", \"is_task\": false}] 以上", &ids(&["x"])).unwrap();
         assert!(out["x"].terms.is_empty() && !out["x"].done && !out["x"].is_task);
+    }
+
+    #[test]
+    fn input_has_only_my_own_reactions() {
+        let a = item(json!({"id": "x", "text": "確認をお願いします", "reactions": [
+            {"name": "eyes", "count": 2, "mine": false}, {"name": "ok_hand", "count": 1, "mine": true}]}));
+        let b = item(json!({"id": "y", "text": "共有です", "reactions": [{"name": "+1", "count": 3, "mine": false}]}));
+        let sent = build_input(&[&a, &b], Date::new(2026, 12, 3).unwrap(), &[]);
+        let rows = serde_json::from_str::<Value>(sent.split_once('\n').unwrap().1).unwrap()["messages"].clone();
+        assert_eq!(rows[0]["my_reactions"], json!(["ok_hand"]));
+        assert!(rows[1].get("my_reactions").is_none());
     }
 
     #[test]
