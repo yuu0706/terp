@@ -142,6 +142,9 @@ pub struct TerminalView {
     input_selection: Option<String>,
     blink_on: bool,
     _blink: Task<()>,
+    // 出力での描き直しを最後に知らせた時刻と、待ってから知らせる予約
+    output_notified: Instant,
+    output_pending: Option<Task<()>>,
     title_working: bool,
     marked_text: Option<String>,
     layout: Layout,
@@ -201,6 +204,8 @@ impl TerminalView {
                 ai_title_screen: None,
                 input_selection: None,
                 blink_on: true,
+                output_notified: Instant::now(),
+                output_pending: None,
                 _blink: cx.spawn(async move |this, cx| {
                     loop {
                         cx.background_executor().timer(std::time::Duration::from_millis(530)).await;
@@ -267,7 +272,25 @@ impl TerminalView {
                 if self.search.as_ref().is_some_and(|s| s.refreshed.elapsed().as_millis() >= 300) {
                     self.refresh_matches(false, cx);
                 }
-                cx.notify();
+                // 出力での描き直しは毎秒30回までにする。打った直後は、文字の表示を遅らせないためすぐ描く
+                match output_redraw(self.output_notified.elapsed(), self.typed_recently(), self.output_pending.is_some()) {
+                    OutputRedraw::Now => {
+                        self.output_pending = None;
+                        self.output_notified = Instant::now();
+                        cx.notify();
+                    }
+                    OutputRedraw::After(wait) => {
+                        self.output_pending = Some(cx.spawn(async move |this, cx| {
+                            cx.background_executor().timer(wait).await;
+                            let _ = this.update(cx, |view, cx| {
+                                view.output_pending = None;
+                                view.output_notified = Instant::now();
+                                cx.notify();
+                            });
+                        }));
+                    }
+                    OutputRedraw::Pending => {}
+                }
             }
             TermEvent::Title(title) => {
                 let parsed = agent::parse_title(&title);
@@ -1611,9 +1634,40 @@ pub fn terminal_paths(paths: &[PathBuf]) -> String {
     text
 }
 
+// 出力での描き直しの間隔
+const OUTPUT_REDRAW_GAP: Duration = Duration::from_millis(33);
+
+#[derive(Debug, PartialEq)]
+enum OutputRedraw {
+    Now,
+    After(Duration),
+    Pending,
+}
+
+// since は最後に描き直しを知らせてからの時間。間隔の中の出力は、残りの時間を待って1回にまとめる
+fn output_redraw(since: Duration, typed_recently: bool, pending: bool) -> OutputRedraw {
+    if typed_recently || since >= OUTPUT_REDRAW_GAP {
+        OutputRedraw::Now
+    } else if pending {
+        OutputRedraw::Pending
+    } else {
+        OutputRedraw::After(OUTPUT_REDRAW_GAP - since)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn 出力での描き直しは間隔の中で1回にまとめる() {
+        let ms = Duration::from_millis;
+        assert_eq!(output_redraw(ms(40), false, false), OutputRedraw::Now);
+        assert_eq!(output_redraw(ms(10), false, false), OutputRedraw::After(ms(23)));
+        assert_eq!(output_redraw(ms(10), false, true), OutputRedraw::Pending);
+        // 打った直後は待たない
+        assert_eq!(output_redraw(ms(10), true, true), OutputRedraw::Now);
+    }
 
     fn cells_of(line: i32, text: &str) -> Vec<(i32, usize, usize)> {
         text.chars().enumerate().map(|(i, _)| (line, i, i + 1)).collect()

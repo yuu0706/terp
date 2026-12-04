@@ -13,7 +13,8 @@ pub const PET_MAX: usize = 6;
 const DONE_JUMP: Duration = Duration::from_millis(3000);
 const HOP_HEIGHT: f32 = 7.0;
 // 1秒に60回動かす。Electron 版の requestAnimationFrame に合わせる
-const TICK: Duration = Duration::from_micros(16_667);
+// 毎秒30回。動く速さは経過時間で決めるため、刻みを粗くしても変わらない
+const TICK: Duration = Duration::from_micros(33_333);
 
 struct Kind {
     sheet: &'static str,
