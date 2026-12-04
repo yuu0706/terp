@@ -11,7 +11,7 @@ use gpui::{
     WindowKind, WindowOptions, div, point, prelude::*, px, relative, size,
 };
 use crate::input::{InputEvent, TextInput};
-use gpui::{Entity, Subscription};
+use gpui::{ClipboardItem, Entity, FocusHandle, HighlightStyle, MouseDownEvent, MouseMoveEvent, MouseUpEvent, StyledText, Subscription};
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -69,6 +69,33 @@ pub struct BoardWindow {
     toast: Option<(String, Tone, Instant)>,
     // 確かめたい用語ごとの、意味の入力欄。鍵は用語
     term_inputs: HashMap<String, (Entity<TextInput>, Subscription)>,
+    focus: FocusHandle,
+    // 文字の範囲の選択。1つの欄の中で選ぶ
+    selection: Option<Selection>,
+}
+
+/// 選んでいる範囲。cell は欄の名前、anchor と head は文字列のバイト位置。
+struct Selection {
+    cell: String,
+    text: String,
+    anchor: usize,
+    head: usize,
+    dragging: bool,
+}
+
+impl Selection {
+    fn range(&self) -> std::ops::Range<usize> {
+        self.anchor.min(self.head)..self.anchor.max(self.head)
+    }
+}
+
+/// 文字の境目に合わない位置を、手前の境目へ寄せる。
+fn char_floor(text: &str, index: usize) -> usize {
+    let mut index = index.min(text.len());
+    while !text.is_char_boundary(index) {
+        index -= 1;
+    }
+    index
 }
 
 /// 行の操作。label は押した結果が分かる動詞、done は成功の知らせの文。
@@ -147,7 +174,7 @@ fn banner_text(snapshot: &Snapshot) -> Option<(String, Tone)> {
 
 impl BoardWindow {
     pub fn new(service: Arc<Service>, cx: &mut Context<Self>) -> Self {
-        let mut board = BoardWindow { snapshot: service.snapshot(), service, toast: None, term_inputs: HashMap::new() };
+        let mut board = BoardWindow { snapshot: service.snapshot(), service, toast: None, term_inputs: HashMap::new(), focus: cx.focus_handle(), selection: None };
         board.sync_term_inputs(cx);
         board
     }
@@ -226,6 +253,55 @@ impl BoardWindow {
         self.show_toast(text, tone, cx);
     }
 
+    /// 範囲を選べる文字。押して引くと選び、2回押すと欄の全部を選ぶ。⌘C で写す。
+    fn selectable(&self, cell: String, text: String, p: &Palette, cx: &mut Context<Self>) -> gpui::Stateful<gpui::Div> {
+        let range = self.selection.as_ref().filter(|s| s.cell == cell && s.text == text).map(Selection::range).filter(|r| !r.is_empty());
+        let styled = StyledText::new(text.clone())
+            .with_highlights(range.map(|r| (r, HighlightStyle { background_color: Some(p.accent.opacity(0.35)), ..Default::default() })));
+        let layout = styled.layout().clone();
+        let at = move |position| match layout.index_for_position(position) {
+            Ok(index) | Err(index) => index,
+        };
+        let (down_at, move_at) = (at.clone(), at);
+        let (down_cell, move_cell, down_text) = (cell.clone(), cell.clone(), text);
+        div()
+            .id(SharedString::from(format!("select-{cell}")))
+            .cursor_text()
+            .child(styled)
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |board, event: &MouseDownEvent, window, cx| {
+                    let index = char_floor(&down_text, down_at(event.position));
+                    let (anchor, head) = if event.click_count >= 2 { (0, down_text.len()) } else { (index, index) };
+                    board.selection = Some(Selection { cell: down_cell.clone(), text: down_text.clone(), anchor, head, dragging: event.click_count < 2 });
+                    window.focus(&board.focus, cx);
+                    cx.notify();
+                }),
+            )
+            .on_mouse_move(cx.listener(move |board, event: &MouseMoveEvent, _, cx| {
+                let Some(selection) = board.selection.as_mut().filter(|s| s.dragging && s.cell == move_cell) else { return };
+                if event.pressed_button != Some(MouseButton::Left) {
+                    selection.dragging = false;
+                    return;
+                }
+                let head = char_floor(&selection.text, move_at(event.position));
+                if head != selection.head {
+                    selection.head = head;
+                    cx.notify();
+                }
+            }))
+    }
+
+    /// 選んでいる範囲があるか。件名を押して開く動きと、引いて選ぶ動きを分けるために見る。
+    fn has_selection(&self, cell: &str) -> bool {
+        self.selection.as_ref().is_some_and(|s| s.cell == cell && !s.range().is_empty())
+    }
+
+    fn copy_selection(&mut self, cx: &mut Context<Self>) {
+        let Some(selection) = self.selection.as_ref().filter(|s| !s.range().is_empty()) else { return };
+        cx.write_to_clipboard(ClipboardItem::new_string(selection.text[selection.range()].to_string()));
+    }
+
     fn can_act(&self) -> bool {
         self.snapshot.status.read_only.is_none() && self.snapshot.status.store_error.is_none()
     }
@@ -255,13 +331,19 @@ impl BoardWindow {
             .into_any_element()
     }
 
-    fn title_cell(&self, task: &Task, p: &Palette) -> AnyElement {
-        let cell = div().id(SharedString::from(format!("task-{}-title", task.id))).flex_1().min_w_0().text_sm().child(task.title.clone());
+    fn title_cell(&self, task: &Task, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
+        let name = format!("task-{}-title", task.id);
+        let cell = div().id(SharedString::from(name.clone())).flex_1().min_w_0().text_sm().child(self.selectable(name.clone(), task.title.clone(), p, cx));
         match link_of(task) {
             Some(url) => cell
                 .hover(|s| s.text_color(p.accent))
-                .tooltip(|_, cx| crate::tooltip::text("元の投稿・課題を開く", cx))
-                .on_click(move |_: &ClickEvent, _, cx| cx.open_url(&url))
+                .tooltip(|_, cx| crate::tooltip::text("元の投稿・課題を開く（引くと文字を選ぶ）", cx))
+                // 引いて文字を選んだ後の離す動きでは開かない
+                .on_click(cx.listener(move |board, _: &ClickEvent, _, cx| {
+                    if !board.has_selection(&name) {
+                        cx.open_url(&url);
+                    }
+                }))
                 .into_any_element(),
             None => cell.into_any_element(),
         }
@@ -285,7 +367,7 @@ impl BoardWindow {
         div().flex().flex_none().items_center().justify_end().gap_2().w(px(ACTIONS_W)).children(acts(&task.state).iter().map(|act| self.act_button(task, act, p, cx))).into_any_element()
     }
 
-    fn reason_cell(&self, task: &Task, width: f32, p: &Palette) -> AnyElement {
+    fn reason_cell(&self, task: &Task, width: f32, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
         div()
             .flex()
             .flex_none()
@@ -295,7 +377,7 @@ impl BoardWindow {
             .text_xs()
             .text_color(p.muted)
             .when(task.decided_by == "ai", |d| d.child(div().flex_none().text_color(p.info).child("AI")))
-            .child(div().min_w_0().child(task.reason.clone()))
+            .child(div().min_w_0().child(self.selectable(format!("task-{}-reason", task.id), task.reason.clone(), p, cx)))
             .into_any_element()
     }
 
@@ -304,10 +386,10 @@ impl BoardWindow {
         let kind = if task.state == engine::DONE_SUGGESTED { ("完了の候補", p.success) } else { ("候補", p.accent) };
         row(p)
             .when(with_kind, |d| d.child(div().flex_none().w(px(KIND_W)).text_xs().text_color(kind.1).child(kind.0)))
-            .child(self.title_cell(task, p))
+            .child(self.title_cell(task, p, cx))
             .child(div().flex_none().w(px(SOURCE_W)).text_sm().child(source_label(&task.key)))
             .child(self.due_cell(task, today, p))
-            .child(self.reason_cell(task, reason_w, p))
+            .child(self.reason_cell(task, reason_w, p, cx))
             .child(self.actions_cell(task, p, cx))
             .into_any_element()
     }
@@ -323,7 +405,7 @@ impl BoardWindow {
             .py_2()
             .border_b_1()
             .border_color(p.border.opacity(0.5))
-            .child(div().flex().child(self.title_cell(task, p)))
+            .child(div().flex().child(self.title_cell(task, p, cx)))
             .child(
                 div()
                     .flex()
@@ -358,11 +440,11 @@ impl BoardWindow {
                     .items_center()
                     .gap_2()
                     .text_sm()
-                    .child(div().flex_none().font_weight(gpui::FontWeight::BOLD).child(term.term.clone()))
+                    .child(div().flex_none().font_weight(gpui::FontWeight::BOLD).child(self.selectable(format!("term-{}-name", term.term), term.term.clone(), p, cx)))
                     .child(div().flex_1())
                     .child(div().flex_none().text_xs().text_color(p.muted).child(format!("{}回", term.count))),
             )
-            .when(!example.is_empty(), |d| d.child(div().text_xs().text_color(p.muted).child(example)))
+            .when(!example.is_empty(), |d| d.child(div().text_xs().text_color(p.muted).child(self.selectable(format!("term-{}-example", term.term), example, p, cx))))
             .when_some(self.term_inputs.get(&term.term).map(|(input, _)| input.clone()), |d, input| {
                 d.child(
                     div()
@@ -482,6 +564,17 @@ impl Render for BoardWindow {
             .bg(p.solid_bg)
             .text_color(p.text)
             .font_family(font.family)
+            .key_context("TaskBoard")
+            .track_focus(&self.focus)
+            .on_action(cx.listener(|board, _: &crate::terminal_view::Copy, _, cx| board.copy_selection(cx)))
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|board, _: &MouseUpEvent, _, _| {
+                    if let Some(selection) = board.selection.as_mut() {
+                        selection.dragging = false;
+                    }
+                }),
+            )
             .child(
                 div()
                     .id("board-bar")
@@ -648,6 +741,16 @@ fn remember(app: &WeakEntity<TerpApp>, w: &mut Window, cx: &mut gpui::App, closi
 mod tests {
     use super::*;
     use crate::tasks::store::Source;
+
+    #[test]
+    fn selection_range_is_ordered_and_stays_on_char_boundaries() {
+        let text = "設定を直す";
+        // 「定」の途中（4バイト目）は、手前の境目（3）へ寄せる
+        assert_eq!(char_floor(text, 4), 3);
+        assert_eq!(char_floor(text, 99), text.len());
+        let back = Selection { cell: "c".into(), text: text.into(), anchor: 9, head: 3, dragging: false };
+        assert_eq!(&text[back.range()], "定を");
+    }
 
     fn task(key: &str, sources: Vec<Source>) -> Task {
         serde_json::from_value(serde_json::json!({"id": "t1", "key": key, "state": "proposed", "title": "設定", "sources": sources})).unwrap()

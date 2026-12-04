@@ -125,6 +125,7 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("alt-cmd-h", HideOthers, None),
         KeyBinding::new("ctrl-cmd-f", ToggleFullScreen, None),
         KeyBinding::new("cmd-c", Copy, Some("Terminal")),
+        KeyBinding::new("cmd-c", Copy, Some("TaskBoard")),
         KeyBinding::new("cmd-v", Paste, Some("Terminal")),
         // ＋ を直接打つ配列のための別名
         KeyBinding::new("cmd-+", FontBigger, None),
