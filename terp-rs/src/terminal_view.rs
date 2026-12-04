@@ -142,8 +142,7 @@ pub struct TerminalView {
     input_selection: Option<String>,
     blink_on: bool,
     _blink: Task<()>,
-    // 出力での描き直しを最後に知らせた時刻と、待ってから知らせる予約
-    output_notified: Instant,
+    // 出力での描き直しを、次の刻みまで待ってから知らせる予約
     output_pending: Option<Task<()>>,
     title_working: bool,
     marked_text: Option<String>,
@@ -204,7 +203,6 @@ impl TerminalView {
                 ai_title_screen: None,
                 input_selection: None,
                 blink_on: true,
-                output_notified: Instant::now(),
                 output_pending: None,
                 _blink: cx.spawn(async move |this, cx| {
                     loop {
@@ -272,11 +270,12 @@ impl TerminalView {
                 if self.search.as_ref().is_some_and(|s| s.refreshed.elapsed().as_millis() >= 300) {
                     self.refresh_matches(false, cx);
                 }
-                // 出力での描き直しは毎秒30回までにする。打った直後は、文字の表示を遅らせないためすぐ描く
-                match output_redraw(self.output_notified.elapsed(), self.typed_recently(), self.output_pending.is_some()) {
+                // 出力での描き直しは、全部の端末で共通の刻みにそろえる。打った直後は、文字の表示を遅らせないためすぐ描く
+                let gap = if APP_ACTIVE.load(std::sync::atomic::Ordering::Relaxed) { OUTPUT_REDRAW_GAP } else { OUTPUT_REDRAW_GAP_INACTIVE };
+                let epoch = *OUTPUT_EPOCH.get_or_init(Instant::now);
+                match output_redraw(epoch.elapsed(), gap, self.typed_recently(), self.output_pending.is_some()) {
                     OutputRedraw::Now => {
                         self.output_pending = None;
-                        self.output_notified = Instant::now();
                         cx.notify();
                     }
                     OutputRedraw::After(wait) => {
@@ -284,7 +283,6 @@ impl TerminalView {
                             cx.background_executor().timer(wait).await;
                             let _ = this.update(cx, |view, cx| {
                                 view.output_pending = None;
-                                view.output_notified = Instant::now();
                                 cx.notify();
                             });
                         }));
@@ -1634,8 +1632,13 @@ pub fn terminal_paths(paths: &[PathBuf]) -> String {
     text
 }
 
-// 出力での描き直しの間隔
+// 出力での描き直しの刻み。このアプリのどの窓も前面に無い間は粗くする
 const OUTPUT_REDRAW_GAP: Duration = Duration::from_millis(33);
+const OUTPUT_REDRAW_GAP_INACTIVE: Duration = Duration::from_millis(200);
+// 刻みの起点。全部の端末で共通にし、同じフレームで描き直す
+static OUTPUT_EPOCH: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+// このアプリのどれかの窓が前面にあるか。TerpApp が1秒ごとに書く
+pub(crate) static APP_ACTIVE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
 
 #[derive(Debug, PartialEq)]
 enum OutputRedraw {
@@ -1644,14 +1647,15 @@ enum OutputRedraw {
     Pending,
 }
 
-// since は最後に描き直しを知らせてからの時間。間隔の中の出力は、残りの時間を待って1回にまとめる
-fn output_redraw(since: Duration, typed_recently: bool, pending: bool) -> OutputRedraw {
-    if typed_recently || since >= OUTPUT_REDRAW_GAP {
+// since_epoch は刻みの起点からの時間。出力は次の刻みまで待って1回にまとめる
+fn output_redraw(since_epoch: Duration, gap: Duration, typed_recently: bool, pending: bool) -> OutputRedraw {
+    if typed_recently {
         OutputRedraw::Now
     } else if pending {
         OutputRedraw::Pending
     } else {
-        OutputRedraw::After(OUTPUT_REDRAW_GAP - since)
+        let into = Duration::from_nanos((since_epoch.as_nanos() % gap.as_nanos()) as u64);
+        OutputRedraw::After(gap - into)
     }
 }
 
@@ -1660,13 +1664,15 @@ mod tests {
     use super::*;
 
     #[test]
-    fn 出力での描き直しは間隔の中で1回にまとめる() {
+    fn 出力での描き直しは次の刻みで1回にまとめる() {
         let ms = Duration::from_millis;
-        assert_eq!(output_redraw(ms(40), false, false), OutputRedraw::Now);
-        assert_eq!(output_redraw(ms(10), false, false), OutputRedraw::After(ms(23)));
-        assert_eq!(output_redraw(ms(10), false, true), OutputRedraw::Pending);
+        assert_eq!(output_redraw(ms(10), ms(33), false, false), OutputRedraw::After(ms(23)));
+        assert_eq!(output_redraw(ms(76), ms(33), false, false), OutputRedraw::After(ms(23)));
+        assert_eq!(output_redraw(ms(10), ms(33), false, true), OutputRedraw::Pending);
+        // 前面に無い間の粗い刻み
+        assert_eq!(output_redraw(ms(250), ms(200), false, false), OutputRedraw::After(ms(150)));
         // 打った直後は待たない
-        assert_eq!(output_redraw(ms(10), true, true), OutputRedraw::Now);
+        assert_eq!(output_redraw(ms(10), ms(33), true, true), OutputRedraw::Now);
     }
 
     fn cells_of(line: i32, text: &str) -> Vec<(i32, usize, usize)> {

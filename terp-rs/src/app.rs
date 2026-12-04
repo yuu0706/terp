@@ -703,6 +703,9 @@ impl TerpApp {
         self.update_dock(cx);
         self.persist(cx);
         self.update_pets(window, cx);
+        // この窓かタスクの窓が前面にあるか。端末は、どちらも前面に無い間は描き直しを粗くする
+        let board_active = self.board.window.as_ref().is_some_and(|w| w.update(cx, |_, w, _| w.is_window_active()).unwrap_or(false));
+        crate::terminal_view::APP_ACTIVE.store(window.is_window_active() || board_active, std::sync::atomic::Ordering::Relaxed);
         self.poll_count += 1;
         if self.poll_count % 5 == 0 {
             self.refresh_repos(cx);
