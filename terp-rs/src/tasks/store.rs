@@ -9,7 +9,7 @@ use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 
 pub const STATE_FILE: &str = "tasks.json";
-pub const STATE_VERSION: u32 = 3;
+pub const STATE_VERSION: u32 = 4;
 
 fn current_version() -> u32 {
     STATE_VERSION
@@ -35,6 +35,14 @@ pub struct Source {
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct Link {
+    pub url: String,
+    pub label: String,
+    /// source・text・issue・pr・parent・child・sibling（画面への追加時は manual）
+    pub kind: String,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct Task {
     pub id: String,
     pub key: String,
@@ -42,6 +50,8 @@ pub struct Task {
     pub title: String,
     #[serde(default)]
     pub sources: Vec<Source>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub links: Vec<Link>,
     #[serde(default)]
     pub due: Option<String>,
     #[serde(default)]
@@ -77,6 +87,9 @@ pub struct QueueEntry {
     /// 判定し直す候補のタスク
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub task_id: Option<String>,
+    /// 判定を待つ間も、一覧の課題との関連を控えておく。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub links: Vec<Link>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
@@ -171,7 +184,9 @@ fn load_file(path: &Path) -> Result<State, String> {
     let body = match std::fs::read_to_string(path) {
         Ok(body) => body,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(State::default()),
-        Err(e) => return Err(format!("タスクの状態を読めません: {} ({e})", path.display())),
+        Err(e) => {
+            return Err(format!("タスクの状態を読めません: {} ({e})", path.display()));
+        }
     };
     serde_json::from_str(&body).map_err(|e| format!("タスクの状態の形が違います: {} ({e})", path.display()))
 }
@@ -214,8 +229,10 @@ mod tests {
         std::fs::write(store.path(), old).unwrap();
         let state = store.load().unwrap();
         assert_eq!((state.version, state.tasks[0].extra["memo"].as_str()), (1, Some("残す欄")));
+        assert!(state.tasks[0].links.is_empty());
         store.save(&state).unwrap();
         let again: Value = serde_json::from_str(&std::fs::read_to_string(store.path()).unwrap()).unwrap();
+        assert!(again["tasks"][0].get("links").is_none());
         assert_eq!((again["later"].as_bool(), again["tasks"][0]["memo"].as_str()), (Some(true), Some("残す欄")));
         let _ = std::fs::remove_dir_all(&store.directory);
     }

@@ -4,7 +4,7 @@
 use super::engine::{self, DecideError};
 use super::glossary::{self, Glossary};
 use super::store::{State, Store, Task, TermEntry};
-use super::{Date, Item, inbox, judge, now_iso, now_ts, rules};
+use super::{Date, Item, inbox, judge, links, now_iso, now_ts, rules};
 use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::Mutex;
@@ -19,6 +19,7 @@ pub struct TasksConfig {
     pub inbox_state_dir: PathBuf,
     pub manual_file: PathBuf,
     pub glossary_file: PathBuf,
+    pub links_file: PathBuf,
     pub judge_enabled: bool,
     pub judge_batch_size: usize,
     pub judge_max_wait_sec: f64,
@@ -40,6 +41,7 @@ impl Default for TasksConfig {
             inbox_state_dir: state.join("work-inbox"),
             manual_file: state.join("tasks/manual.md"),
             glossary_file: state.join("jarvis/glossary.md"),
+            links_file: state.join("jarvis/links.md"),
             judge_enabled: true,
             judge_batch_size: 5,
             judge_max_wait_sec: 600.0,
@@ -60,6 +62,7 @@ pub struct Status {
     pub store_error: Option<String>,
     pub manual_error: Option<String>,
     pub glossary_error: Option<String>,
+    pub links_error: Option<String>,
     /// 読むのみにしている理由。書き手であれば None
     pub read_only: Option<ReadOnly>,
     pub judge_queue: usize,
@@ -148,8 +151,12 @@ impl Service {
         match self.store.load() {
             Ok(mut state) => {
                 inner.status.store_error = None;
-                if read_only.is_none() && engine::migrate(&mut state, Date::today()) > 0 {
-                    inner.status.store_error = self.store.save(&state).err();
+                if read_only.is_none() {
+                    let previous_version = state.version;
+                    engine::migrate(&mut state, Date::today());
+                    if previous_version != state.version {
+                        inner.status.store_error = self.store.save(&state).err();
+                    }
                 }
                 inner.state = Some(state);
             }
@@ -195,7 +202,9 @@ impl Service {
         let batch: Vec<Item> = {
             let mut guard = self.inner.lock().unwrap();
             let inner = &mut *guard;
-            let Some(state) = inner.state.as_mut() else { return };
+            let Some(state) = inner.state.as_mut() else {
+                return;
+            };
             match book {
                 Ok(book) => {
                     engine::prune_terms(state, &book.keys().cloned().collect());
@@ -239,7 +248,9 @@ impl Service {
         let answered = ask(judge::SYSTEM_PROMPT, &judge::build_input(&refs, Date::today(), &relevant)).and_then(|body| judge::parse_result(&body, &ids));
         let mut guard = self.inner.lock().unwrap();
         let inner = &mut *guard;
-        let Some(state) = inner.state.as_mut() else { return };
+        let Some(state) = inner.state.as_mut() else {
+            return;
+        };
         let (results, error) = match answered {
             Ok(results) => (results, None),
             Err(e) => (Default::default(), Some(e)),
@@ -282,9 +293,26 @@ impl Service {
     pub fn snapshot(&self) -> Snapshot {
         let inner = self.inner.lock().unwrap();
         let mut status = inner.status.clone();
-        let Some(state) = &inner.state else { return Snapshot { status, ..Default::default() } };
+        // create_new は、見本を置く間に利用者が作ったファイルも上書きしない。
+        let manual = load_links(&self.cfg.links_file);
+        status.links_error = manual.as_ref().err().cloned();
+        let manual = manual.unwrap_or_default();
+        let Some(state) = &inner.state else {
+            return Snapshot { status, ..Default::default() };
+        };
         status.judge_queue = state.judge_queue.len();
-        let pick = |states: &[&str]| engine::sorted(state, states).into_iter().cloned().collect();
+        let pick = |states: &[&str]| {
+            engine::sorted(state, states)
+                .into_iter()
+                .cloned()
+                .map(|mut task| {
+                    if let Some(added) = manual.get(&task.key) {
+                        links::merge(&mut task.links, added.iter().cloned(), usize::MAX);
+                    }
+                    task
+                })
+                .collect()
+        };
         Snapshot {
             approvals: pick(&[engine::PROPOSED, engine::DONE_SUGGESTED]),
             active: pick(&[engine::ACTIVE]),
@@ -293,6 +321,16 @@ impl Service {
             status,
         }
     }
+}
+
+fn load_links(path: &std::path::Path) -> Result<links::ManualLinks, String> {
+    use std::io::Write;
+    match std::fs::OpenOptions::new().write(true).create_new(true).open(path) {
+        Ok(mut file) => file.write_all(links::TEMPLATE.as_bytes()).map_err(|e| format!("リンク用のファイルの見本を置けません: {}", e.kind()))?,
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => (),
+        Err(e) => return Err(format!("リンク用のファイルを読めません: {}", e.kind())),
+    }
+    links::load(path)
 }
 
 /// 残タスクの判定に使う claude の呼び出し。
@@ -326,6 +364,7 @@ mod tests {
         fake_inbox(&inbox_dir, body.clone());
         let cfg = TasksConfig {
             glossary_file: state_dir.join("glossary.md"),
+            links_file: state_dir.join("links.md"),
             manual_file: root.join("manual.md"),
             state_dir,
             inbox_state_dir: inbox_dir,
@@ -360,15 +399,15 @@ mod tests {
         std::fs::write(b.root.join("manual.md"), "- [ ] 見積もりの返事を送る\n").unwrap();
         b.service.poll_once(&no_ai);
         let snap = b.service.snapshot();
-        assert_eq!(snap.approvals.iter().map(|t| t.title.as_str()).collect::<Vec<_>>(), vec!["検索の速度を直す"]);
-        assert_eq!(snap.active.iter().map(|t| t.title.as_str()).collect::<Vec<_>>(), vec!["見積もりの返事を送る"]);
+        assert!(snap.approvals.is_empty());
+        assert_eq!(snap.active.iter().map(|t| t.title.as_str()).collect::<Vec<_>>(), vec!["検索の速度を直す", "見積もりの返事を送る"]);
         assert!(snap.status.inbox_error.is_none() && snap.status.last_poll_at.is_some() && snap.status.read_only.is_none());
         assert_eq!(saved(&b).tasks.len(), 2);
         assert_eq!(std::fs::read_to_string(b.root.join("jarvis/glossary.md")).unwrap(), glossary::TEMPLATE);
-        let id = snap.approvals[0].id.clone();
-        assert_eq!(b.service.decide(&id, "approve", Some(engine::PROPOSED)).unwrap().state, engine::ACTIVE);
-        assert_eq!(b.service.decide(&id, "approve", Some(engine::PROPOSED)), Err(ServiceError::Decide(DecideError::Stale)));
-        assert_eq!(saved(&b).tasks.iter().filter(|t| t.state == engine::ACTIVE).count(), 2);
+        let id = snap.active[0].id.clone();
+        assert_eq!(b.service.decide(&id, "wait", Some(engine::ACTIVE)).unwrap().state, engine::WAITING);
+        assert_eq!(b.service.decide(&id, "wait", Some(engine::ACTIVE)), Err(ServiceError::Decide(DecideError::Stale)));
+        assert_eq!(saved(&b).tasks.iter().filter(|t| t.state == engine::ACTIVE).count(), 1);
         let _ = std::fs::remove_dir_all(&b.root);
     }
 
@@ -432,7 +471,8 @@ mod tests {
         b.service.poll_once(&no_ai);
         let snap = b.service.snapshot();
         assert_eq!(snap.status.read_only, None);
-        assert_eq!(b.service.decide("t1", "approve", None).unwrap().state, engine::ACTIVE);
+        assert_eq!(snap.active[0].id, "t1");
+        assert_eq!(b.service.decide("t1", "wait", None).unwrap().state, engine::WAITING);
         assert_eq!(saved(&b).version, crate::tasks::store::STATE_VERSION);
         let _ = std::fs::remove_dir_all(&b.root);
     }
@@ -479,7 +519,51 @@ mod tests {
         b.service.poll_once(&no_ai);
         let snap = b.service.snapshot();
         assert!(snap.status.inbox_error.as_deref().unwrap().contains("常駐が止まっています"));
-        assert_eq!(snap.approvals.len(), 1);
+        assert_eq!(snap.active.len(), 1);
+        let _ = std::fs::remove_dir_all(&b.root);
+    }
+
+    #[test]
+    fn migration_saves_the_new_version_even_without_changed_tasks() {
+        let b = bench("migration-version", Some(r#"{"version":3,"tasks":[]}"#));
+        assert_eq!(saved(&b).version, 4);
+        let _ = std::fs::remove_dir_all(&b.root);
+    }
+
+    #[test]
+    fn manual_links_are_live_in_snapshots_and_never_saved_in_state() {
+        let b = bench("manual-links", None);
+        let path = b.root.join("jarvis/links.md");
+        assert!(b.service.snapshot().status.links_error.is_none());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), links::TEMPLATE);
+        *b.body.lock().unwrap() =
+            json!([{"id": "backlog:x:PROJ-1", "source": "backlog", "kind": "assigned", "issue_key": "PROJ-1", "title": "設定", "permalink": "https://example.com/view/PROJ-1"}])
+                .to_string();
+        b.service.poll_once(&no_ai);
+        let auto = b.service.snapshot().active[0].links.clone();
+        std::fs::write(
+            &path,
+            "## backlog:PROJ-1\n- [課題の資料](https://example.com/view/PROJ-1)\n- [資料](https://example.com/doc)\n## backlog:PROJ-2\n- https://example.com/other\n",
+        )
+        .unwrap();
+        let snap = b.service.snapshot();
+        assert_eq!(snap.active[0].links.len(), 2);
+        assert_eq!((&*snap.active[0].links[0].label, &*snap.active[0].links[0].kind), ("課題の資料", "manual"));
+        b.service.poll_once(&no_ai);
+        assert_eq!(saved(&b).tasks[0].links, auto);
+        let stored = std::fs::read_to_string(b.root.join("jarvis/tasks.json")).unwrap();
+        assert!(!stored.contains("https://example.com/doc") && !stored.contains("課題の資料"));
+        // 表示のみでもリンク用のファイルを読み直す。
+        std::fs::write(b.root.join("jarvis/writer.pid"), unsafe { libc::getppid() }.to_string()).unwrap();
+        b.service.poll_once(&no_ai);
+        assert_eq!(b.service.snapshot().active[0].links.len(), 2);
+        std::fs::write(&path, "## backlog:PROJ-1\n").unwrap();
+        assert_eq!(b.service.snapshot().active[0].links, auto);
+        std::fs::remove_file(&path).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        let snap = b.service.snapshot();
+        assert!(snap.status.links_error.is_some());
+        assert_eq!(snap.active[0].links, auto);
         let _ = std::fs::remove_dir_all(&b.root);
     }
 
