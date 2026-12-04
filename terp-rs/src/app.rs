@@ -579,9 +579,8 @@ impl TerpApp {
             }
         })
         .detach();
-        if app.ui.board_open {
-            app.show_board(window, cx);
-        }
+        // タスクの窓は、起動のたびに出す。前に閉じていても出し、位置と大きさは前のものを使う
+        app.show_board(window, cx);
         app
     }
 
@@ -993,7 +992,6 @@ impl TerpApp {
         // ファイルのタブは、シェルの番号と重ならない大きな番号で枠の並びに残す
         self.ui.quick = self.quick.saved();
         self.ui.board = self.board.saved();
-        self.ui.board_open = self.board.window.is_some();
         self.ui.files = self
             .files
             .iter()
