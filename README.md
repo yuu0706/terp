@@ -34,7 +34,7 @@ macOS（Apple Silicon）・Rust・Xcode が要る。本体は `terp-rs/` にあ�
 terp-rs/scripts/bundle.sh
 ```
 
-`terp-rs/target/release/bundle/Jarvis.app` ができる。`/Applications/Jarvis.app` が同じバンドル ID（`local.terp.gpui`）なら、作った版をそこへ写す。旧名の `/Applications/terp.app` が同じバンドル ID なら、名前を `Jarvis.app` に変えてから写す。写さないときは `TERP_INSTALL=0` を付ける。初めて入れるときは、できた `Jarvis.app` を `/Applications` へ写す。
+`terp-rs/target/release/bundle/Jarvis.app` ができる。`/Applications/Jarvis.app` が同じバンドル ID（`local.terp.gpui`）なら、作った版をそこへ写し、出力先の `Jarvis.app` は消す（同じアプリが2か所にあると、Spotlight や Dock が出力先の側を開くことがあるため）。旧名の `/Applications/terp.app` が同じバンドル ID なら、名前を `Jarvis.app` に変えてから写す。写さないときは `TERP_INSTALL=0` を付ける。初めて入れるときは、できた `Jarvis.app` を `/Applications` へ写す。
 
 手元の証明書「terp local signing」があればそれで署名し、無ければ ad-hoc 署名にする。ad-hoc 署名は作り直すたびに別のアプリとみなされ、macOS の許可を毎回求められる。
 

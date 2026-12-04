@@ -2,7 +2,7 @@
 # Rust 版を .app にまとめる。macOS の通知は .app から起動したときだけ届く。
 # 出力: terp-rs/target/release/bundle/Jarvis.app（CARGO_TARGET_DIR があればその下。手元の証明書か ad-hoc で署名）
 # 表示名は Jarvis。バンドル ID（local.terp.gpui）と実行ファイルの名前（terp）は変えず、macOS の許可と設定を引き継ぐ
-# /Applications/Jarvis.app が同じバンドル ID なら、作った版をそこへ写す。旧名の /Applications/terp.app が同じバンドル ID なら、名前を変えてから写す。TERP_INSTALL=0 で写さない
+# /Applications/Jarvis.app が同じバンドル ID なら、作った版をそこへ写し、出力先の側は消す。旧名の /Applications/terp.app が同じバンドル ID なら、名前を変えてから写す。TERP_INSTALL=0 で写さない
 set -eu
 
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
@@ -72,6 +72,8 @@ if [ "${TERP_INSTALL:-1}" = "1" ] && [ -d "$DEST" ]; then
     mv "$DEST.new" "$DEST"
     rm -rf "$DEST.old"
     echo "写した: ${DEST}（次に開いたときから新しい版）"
+    # 同じ名前とバンドル ID のアプリが2か所にあると、Spotlight や Dock が出力先の側を開くことがある。写した後は出力先の側を消す
+    rm -rf "$APP"
   else
     echo "写さない: ${DEST} は Rust 版ではない（${CURRENT}）" >&2
   fi
