@@ -37,6 +37,17 @@ pub fn login_env() -> &'static HashMap<String, String> {
     })
 }
 
+// 名前だけで起動すると、PATH を差し替えているため標準ライブラリが fork で起動する。
+// 窓を持つ大きなプロセスの fork は重いので、場所を一度だけ探して絶対パスで起動する
+pub fn git_program() -> &'static Path {
+    static PROGRAM: OnceLock<PathBuf> = OnceLock::new();
+    PROGRAM.get_or_init(|| find_program("git", login_env().get("PATH").map(String::as_str).unwrap_or(FALLBACK_PATH)))
+}
+
+fn find_program(name: &str, path: &str) -> PathBuf {
+    path.split(':').filter(|dir| dir.starts_with('/')).map(|dir| Path::new(dir).join(name)).find(|file| file.is_file()).unwrap_or_else(|| PathBuf::from(name))
+}
+
 pub struct Output {
     pub status: Option<i32>,
     pub stdout: Vec<u8>,
@@ -77,7 +88,7 @@ pub fn run_with_timeout(cmd: &mut Command, input: Option<&[u8]>, timeout: Durati
 }
 
 pub fn git_with(args: &[&str], dir: &Path, input: Option<&[u8]>, timeout: Duration) -> anyhow::Result<String> {
-    let mut cmd = Command::new("git");
+    let mut cmd = Command::new(git_program());
     cmd.args(args).current_dir(dir).env_clear().envs(login_env()).env("GIT_TERMINAL_PROMPT", "0").env("GIT_OPTIONAL_LOCKS", "0");
     let out = run_with_timeout(&mut cmd, input, timeout)?;
     if out.status != Some(0) {
@@ -188,6 +199,16 @@ pub fn remove_worktree(repo: &Path, dir: &Path) -> anyhow::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn 起動するプログラムは_path_の先頭から絶対パスで探す() {
+        assert_eq!(find_program("sh", "relative:/nonexistent-dir:/bin:/usr/bin"), PathBuf::from("/bin/sh"));
+    }
+
+    #[test]
+    fn 見つからないプログラムは名前のまま返す() {
+        assert_eq!(find_program("no-such-program-xyz", "/bin:/usr/bin"), PathBuf::from("no-such-program-xyz"));
+    }
 
     #[test]
     fn worktree_の一覧を読む() {
