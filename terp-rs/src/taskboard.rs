@@ -1,0 +1,593 @@
+// 残タスクの画面。承認を待つもの・今動かすもの・待ち・意味を確かめたい用語を1枚に出し、行のボタンで決める。
+// 端末の窓とは別の窓にし、別の画面に出したままにできる。閉じても取得は裏で続く。
+use crate::app::{Palette, TerpApp};
+use crate::tasks::Date;
+use crate::tasks::engine::{self, DecideError};
+use crate::tasks::service::{ReadOnly, Service, ServiceError, Snapshot, TasksConfig};
+use crate::tasks::store::{Task, TermEntry};
+use gpui::{
+    AnyElement, Bounds, ClickEvent, Context, DisplayId, Hsla, MouseButton, Pixels, Render, SharedString, TitlebarOptions, WeakEntity, Window, WindowBounds, WindowHandle,
+    WindowKind, WindowOptions, div, point, prelude::*, px, size,
+};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+const BOARD_WIDTH: f32 = 1280.0;
+const BOARD_HEIGHT: f32 = 800.0;
+const TOAST_SECS: u64 = 5;
+
+pub struct Board {
+    pub service: Arc<Service>,
+    // 出しているときの窓
+    pub window: Option<WindowHandle<BoardWindow>>,
+    // 最後に置いた位置と大きさと、その画面。次に出すときもそこに出す
+    pub bounds: Option<(Bounds<Pixels>, Option<DisplayId>)>,
+}
+
+impl Board {
+    pub fn restored(saved: Option<&crate::state::SavedQuick>) -> Self {
+        let bounds = saved.map(|s| (Bounds::new(point(px(s.x), px(s.y)), size(px(s.width), px(s.height))), s.display.map(DisplayId::from)));
+        Board { service: Arc::new(Service::new(TasksConfig::default())), window: None, bounds }
+    }
+
+    pub fn saved(&self) -> Option<crate::state::SavedQuick> {
+        self.bounds.map(|(b, d)| crate::state::SavedQuick {
+            x: f32::from(b.origin.x),
+            y: f32::from(b.origin.y),
+            width: f32::from(b.size.width),
+            height: f32::from(b.size.height),
+            display: d.map(u64::from),
+        })
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Tone {
+    Success,
+    Warning,
+    Danger,
+}
+
+pub struct BoardWindow {
+    service: Arc<Service>,
+    snapshot: Snapshot,
+    toast: Option<(String, Tone, Instant)>,
+}
+
+/// 行の操作。label は押した結果が分かる動詞、done は成功の知らせの文。
+struct Act {
+    action: &'static str,
+    label: &'static str,
+    icon: &'static str,
+    done: &'static str,
+}
+
+fn acts(state: &str) -> &'static [Act] {
+    match state {
+        engine::PROPOSED => &[
+            Act { action: "approve", label: "承認する", icon: "check", done: "承認しました" },
+            Act { action: "dismiss", label: "却下する", icon: "close", done: "却下しました" },
+        ],
+        engine::DONE_SUGGESTED => &[
+            Act { action: "approve", label: "完了にする", icon: "check", done: "完了にしました" },
+            Act { action: "dismiss", label: "戻す", icon: "undo", done: "今動かすものに戻しました" },
+        ],
+        engine::ACTIVE => &[
+            Act { action: "done", label: "完了にする", icon: "check", done: "完了にしました" },
+            Act { action: "wait", label: "待ちにする", icon: "minus", done: "待ちにしました" },
+        ],
+        engine::WAITING => &[
+            Act { action: "resume", label: "再開する", icon: "play", done: "再開しました" },
+            Act { action: "done", label: "完了にする", icon: "check", done: "完了にしました" },
+        ],
+        _ => &[],
+    }
+}
+
+/// タスクの出どころ。鍵の先頭から決める。
+pub fn source_label(key: &str) -> &'static str {
+    match key.split(':').collect::<Vec<_>>().as_slice() {
+        ["backlog", ..] => "Backlog",
+        ["github", ..] => "GitHub",
+        ["manual", ..] => "手動",
+        ["inbox", "slack", ..] => "Slack",
+        ["inbox", "chatwork", ..] => "Chatwork",
+        _ => "",
+    }
+}
+
+/// 件名を押したときに開く先。Slack はアプリで直接開くリンクを優先する。
+pub fn link_of(task: &Task) -> Option<String> {
+    task.sources.iter().find_map(|s| s.app_url.clone()).or_else(|| task.sources.iter().find_map(|s| s.url.clone()))
+}
+
+/// 期限の表示（月/日）と、期限切れ・今日までの札。
+pub fn due_label(due: Option<&str>, today: &str) -> (String, Option<(&'static str, bool)>) {
+    let Some(date) = due.and_then(Date::parse_iso) else { return ("—".into(), None) };
+    let text = format!("{}/{}", date.month, date.day);
+    let due = due.unwrap_or_default();
+    let mark = if due < today {
+        Some(("期限切れ", true))
+    } else if due == today {
+        Some(("今日まで", false))
+    } else {
+        None
+    };
+    (text, mark)
+}
+
+fn banner_text(snapshot: &Snapshot) -> Option<(String, Tone)> {
+    let s = &snapshot.status;
+    if let Some(e) = &s.store_error {
+        return Some((format!("タスクの記録を読めません。直るまで操作できません。（{e}）"), Tone::Danger));
+    }
+    match s.read_only {
+        Some(ReadOnly::Legacy) => Some(("以前のJarvisの常駐が動いているため、この画面は表示のみです。常駐を止めると、ここから操作できます。".into(), Tone::Warning)),
+        Some(ReadOnly::OtherInstance) => Some(("先に起動した別のJarvisが取得を担当しているため、この画面は表示のみです。".into(), Tone::Warning)),
+        None => s.inbox_error.as_ref().map(|e| (format!("{e}。今ある一覧は残しています。"), Tone::Warning)),
+    }
+}
+
+impl BoardWindow {
+    pub fn refresh(&mut self, cx: &mut Context<Self>) {
+        self.snapshot = self.service.snapshot();
+        cx.notify();
+    }
+
+    fn show_toast(&mut self, text: String, tone: Tone, cx: &mut Context<Self>) {
+        let at = Instant::now();
+        self.toast = Some((text, tone, at));
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(Duration::from_secs(TOAST_SECS)).await;
+            let _ = this.update(cx, |board, cx| {
+                if board.toast.as_ref().is_some_and(|t| t.2 == at) {
+                    board.toast = None;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn decide(&mut self, task_id: &str, state: &str, title: &str, act: &Act, cx: &mut Context<Self>) {
+        let (text, tone) = match self.service.decide(task_id, act.action, Some(state)) {
+            Ok(_) => (format!("{}：{title}", act.done), Tone::Success),
+            Err(ServiceError::Decide(DecideError::Stale | DecideError::NotFound)) => ("ほかの画面で状態が変わったため、反映しませんでした。一覧を読み直しました。".into(), Tone::Warning),
+            Err(ServiceError::Decide(_)) => ("今の状態ではこの操作はできません。一覧を読み直しました。".into(), Tone::Warning),
+            Err(ServiceError::ReadOnly) => ("この画面は表示のみのため、操作できません。".into(), Tone::Warning),
+            Err(ServiceError::Store(e)) => (format!("保存できませんでした。（{e}）"), Tone::Danger),
+        };
+        self.snapshot = self.service.snapshot();
+        self.show_toast(text, tone, cx);
+    }
+
+    fn can_act(&self) -> bool {
+        self.snapshot.status.read_only.is_none() && self.snapshot.status.store_error.is_none()
+    }
+
+    fn act_button(&self, task: &Task, act: &'static Act, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
+        let enabled = self.can_act();
+        let (id, state, title) = (task.id.clone(), task.state.clone(), task.title.clone());
+        div()
+            .id(SharedString::from(format!("task-{}-{}", task.id, act.action)))
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap_1()
+            .h(px(26.0))
+            .px_2()
+            .rounded_md()
+            .border_1()
+            .border_color(p.border)
+            .text_xs()
+            .text_color(if enabled { p.text } else { p.muted })
+            .when(!enabled, |d| d.opacity(0.5))
+            .when(enabled, |d| {
+                d.hover(|s| s.bg(p.hover)).on_click(cx.listener(move |board, _: &ClickEvent, _, cx| board.decide(&id, &state, &title, act, cx)))
+            })
+            .child(crate::ui::icon(act.icon, 12.0, if enabled { p.text } else { p.muted }))
+            .child(act.label)
+            .into_any_element()
+    }
+
+    fn title_cell(&self, task: &Task, p: &Palette) -> AnyElement {
+        let cell = div().id(SharedString::from(format!("task-{}-title", task.id))).flex_1().min_w_0().text_sm().child(task.title.clone());
+        match link_of(task) {
+            Some(url) => cell
+                .hover(|s| s.text_color(p.accent))
+                .tooltip(|_, cx| crate::tooltip::text("元の投稿・課題を開く", cx))
+                .on_click(move |_: &ClickEvent, _, cx| cx.open_url(&url))
+                .into_any_element(),
+            None => cell.into_any_element(),
+        }
+    }
+
+    fn due_cell(&self, task: &Task, today: &str, p: &Palette) -> AnyElement {
+        let (text, mark) = due_label(task.due.as_deref(), today);
+        div()
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap_2()
+            .w(px(128.0))
+            .text_sm()
+            .child(text)
+            .when_some(mark, |d, (label, overdue)| d.child(div().text_xs().text_color(if overdue { p.danger } else { p.warning }).child(label)))
+            .into_any_element()
+    }
+
+    fn actions_cell(&self, task: &Task, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
+        div().flex().flex_none().items_center().gap_2().children(acts(&task.state).iter().map(|act| self.act_button(task, act, p, cx))).into_any_element()
+    }
+
+    fn reason_cell(&self, task: &Task, p: &Palette) -> AnyElement {
+        div()
+            .flex()
+            .items_center()
+            .gap_2()
+            .w(px(260.0))
+            .flex_shrink(1.0)
+            .min_w_0()
+            .text_xs()
+            .text_color(p.muted)
+            .when(task.decided_by == "ai", |d| d.child(div().flex_none().text_color(p.info).child("AI")))
+            .child(div().min_w_0().child(task.reason.clone()))
+            .into_any_element()
+    }
+
+    /// 広い欄の行。種類の列は、承認を待つものだけに出す。
+    fn wide_row(&self, task: &Task, with_kind: bool, today: &str, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
+        let kind = if task.state == engine::DONE_SUGGESTED { ("完了の候補", p.success) } else { ("候補", p.accent) };
+        row(p)
+            .when(with_kind, |d| d.child(div().flex_none().w(px(84.0)).text_xs().text_color(kind.1).child(kind.0)))
+            .child(self.title_cell(task, p))
+            .child(div().flex_none().w(px(76.0)).text_sm().child(source_label(&task.key)))
+            .child(self.due_cell(task, today, p))
+            .child(self.reason_cell(task, p))
+            .child(self.actions_cell(task, p, cx))
+            .into_any_element()
+    }
+
+    /// 狭い欄の行。件名を上の段に、出どころ・期限・操作を下の段に置く。
+    fn narrow_row(&self, task: &Task, today: &str, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
+        let (due, mark) = due_label(task.due.as_deref(), today);
+        div()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .px_3()
+            .py_2()
+            .border_b_1()
+            .border_color(p.border.opacity(0.5))
+            .child(div().flex().child(self.title_cell(task, p)))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .text_xs()
+                    .text_color(p.muted)
+                    .child(source_label(&task.key))
+                    .child(due)
+                    .when_some(mark, |d, (label, overdue)| d.child(div().text_color(if overdue { p.danger } else { p.warning }).child(label)))
+                    .child(div().flex_1())
+                    .child(self.actions_cell(task, p, cx)),
+            )
+            .into_any_element()
+    }
+
+    fn term_row(&self, term: &TermEntry, p: &Palette) -> AnyElement {
+        let example = term.examples.last().map(|e| e.excerpt.clone()).unwrap_or_default();
+        div()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .px_3()
+            .py_2()
+            .border_b_1()
+            .border_color(p.border.opacity(0.5))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .text_sm()
+                    .child(div().flex_none().font_weight(gpui::FontWeight::BOLD).child(term.term.clone()))
+                    .child(div().flex_1().min_w_0().child(term.guess.clone()))
+                    .child(div().flex_none().text_xs().text_color(p.muted).child(format!("{}回", term.count))),
+            )
+            .when(!example.is_empty(), |d| d.child(div().text_xs().text_color(p.muted).child(example)))
+            .into_any_element()
+    }
+}
+
+fn row(p: &Palette) -> gpui::Div {
+    div().flex().items_center().gap_3().min_h(px(40.0)).px_3().py_1().border_b_1().border_color(p.border.opacity(0.5)).hover(|s| s.bg(p.hover))
+}
+
+fn header_row(columns: &[(&'static str, Option<f32>)], p: &Palette) -> AnyElement {
+    div()
+        .flex()
+        .flex_none()
+        .items_center()
+        .gap_3()
+        .h(px(30.0))
+        .px_3()
+        .border_b_1()
+        .border_color(p.border)
+        .text_xs()
+        .text_color(p.muted)
+        .children(columns.iter().map(|(label, width)| match width {
+            Some(w) => div().flex_none().w(px(*w)).child(*label),
+            None => div().flex_1().min_w_0().child(*label),
+        }))
+        .into_any_element()
+}
+
+/// 紙。1枚に1つの問い（承認を待つもの・今動かすもの・待ち・確かめたい用語）を置く。
+fn paper(id: &'static str, title: &'static str, count: usize, note: Option<&'static str>, header: Option<AnyElement>, rows: Vec<AnyElement>, empty: &'static str, p: &Palette) -> gpui::Div {
+    let body = div().id(id).flex_1().min_h_0().overflow_y_scroll();
+    div()
+        .flex()
+        .flex_col()
+        .min_w_0()
+        .min_h_0()
+        .rounded_lg()
+        .border_1()
+        .border_color(p.border)
+        .bg(p.card)
+        .child(
+            div()
+                .flex()
+                .flex_none()
+                .items_center()
+                .gap_2()
+                .px_4()
+                .py_2()
+                .border_b_1()
+                .border_color(p.border)
+                .child(div().font_weight(gpui::FontWeight::BOLD).child(title))
+                .child(div().text_xs().text_color(p.muted).child(format!("{count}件"))),
+        )
+        .when_some(note, |d, note| d.child(div().flex_none().px_4().py_1().border_b_1().border_color(p.border.opacity(0.5)).text_xs().text_color(p.muted).child(note)))
+        .when_some(header.filter(|_| !rows.is_empty()), |d, header| d.child(header))
+        .child(if rows.is_empty() { body.child(div().px_4().py_6().text_sm().text_color(p.muted).child(empty)) } else { body.children(rows) })
+}
+
+fn tone_color(tone: Tone, p: &Palette) -> Hsla {
+    match tone {
+        Tone::Success => p.success,
+        Tone::Warning => p.warning,
+        Tone::Danger => p.danger,
+    }
+}
+
+impl Render for BoardWindow {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let p = crate::app::palette(cx);
+        let font = cx.global::<crate::appearance::Appearance>().font.clone();
+        let today = Date::today().iso();
+        let snap = self.snapshot.clone();
+        let status = &snap.status;
+        let updated = status.last_poll_at.as_deref().and_then(|t| t.get(11..16)).map(|t| format!("{t}に更新"));
+
+        let approvals: Vec<AnyElement> = snap.approvals.iter().map(|t| self.wide_row(t, true, &today, &p, cx)).collect();
+        let active: Vec<AnyElement> = snap.active.iter().map(|t| self.wide_row(t, false, &today, &p, cx)).collect();
+        let waiting: Vec<AnyElement> = snap.waiting.iter().map(|t| self.narrow_row(t, &today, &p, cx)).collect();
+        let terms: Vec<AnyElement> = snap.terms.iter().map(|t| self.term_row(t, &p)).collect();
+        let tail: [(&'static str, Option<f32>); 4] = [("件名", None), ("出どころ", Some(76.0)), ("期限", Some(128.0)), ("理由", Some(260.0))];
+        let approvals_header = header_row(&[&[("種類", Some(84.0))][..], &tail[..]].concat(), &p);
+        let active_header = header_row(&tail, &p);
+
+        div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .bg(p.solid_bg)
+            .text_color(p.text)
+            .font_family(font.family)
+            .child(
+                div()
+                    .id("board-bar")
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .gap_3()
+                    .h(px(40.0))
+                    .pl(px(84.0))
+                    .pr_4()
+                    .border_b_1()
+                    .border_color(p.border)
+                    .map(crate::ui::titlebar)
+                    .child(div().font_weight(gpui::FontWeight::BOLD).child("タスク"))
+                    .child(div().flex_1())
+                    .when(status.judge_error.is_some(), |d| d.child(div().text_xs().text_color(p.warning).child("AIの判定に失敗しています")))
+                    .when(status.judge_queue > 0, |d| d.child(div().text_xs().text_color(p.muted).child(format!("判定待ち{}件", status.judge_queue))))
+                    .when_some(updated, |d, text| d.child(div().text_xs().text_color(p.muted).child(text)))
+                    .child(
+                        crate::ui::icon_button("board-refresh", "refresh", "表示を読み直す", p.muted, p.hover, p.text)
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .on_click(cx.listener(|board, _: &ClickEvent, _, cx| board.refresh(cx))),
+                    ),
+            )
+            .when_some(banner_text(&snap), |d, (text, tone)| {
+                d.child(div().flex_none().px_4().py_2().border_b_1().border_color(p.border).text_sm().text_color(tone_color(tone, &p)).child(text))
+            })
+            .child(
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .flex()
+                    .flex_col()
+                    .gap_3()
+                    .p_3()
+                    .child(paper("board-approvals", "承認を待つもの", snap.approvals.len(), None, Some(approvals_header), approvals, "承認を待つものはありません", &p).flex_1())
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_h_0()
+                            .flex()
+                            .gap_3()
+                            .child(paper("board-active", "今動かすもの", snap.active.len(), None, Some(active_header), active, "今動かすものはありません", &p).flex_1())
+                            .child(
+                                div()
+                                    .w(px(420.0))
+                                    .flex_none()
+                                    .min_h_0()
+                                    .flex()
+                                    .flex_col()
+                                    .gap_3()
+                                    .child(paper("board-waiting", "待ち", snap.waiting.len(), None, None, waiting, "待ちのものはありません", &p).flex_1())
+                                    .child(
+                                        paper(
+                                            "board-terms",
+                                            "意味を確かめたい用語",
+                                            snap.terms.len(),
+                                            Some("用語集（~/.local/state/jarvis/glossary.md）に意味を書くと、ここから消えます。"),
+                                            None,
+                                            terms,
+                                            "確かめたい用語はありません",
+                                            &p,
+                                        )
+                                        .flex_1(),
+                                    ),
+                            ),
+                    ),
+            )
+            .when_some(self.toast.clone(), |d, (text, tone, _)| {
+                d.child(
+                    div().absolute().right(px(16.0)).bottom(px(16.0)).max_w(px(480.0)).px_3().py_2().rounded_md().border_1().border_color(tone_color(tone, &p)).bg(p.solid_bg).shadow_md().text_sm().child(text),
+                )
+            })
+    }
+}
+
+impl TerpApp {
+    // メニューと ⌘⇧K。タスクの窓を出し入れする
+    pub(crate) fn toggle_board(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.board.window.is_some() {
+            self.hide_board(cx);
+        } else {
+            self.show_board(window, cx);
+        }
+    }
+
+    pub(crate) fn show_board(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(handle) = &self.board.window {
+            let _ = handle.update(cx, |_, w, _| w.activate_window());
+            return;
+        }
+        let (bounds, display_id) = self.board.bounds.filter(|(_, d)| d.is_none_or(|d| cx.find_display(d).is_some())).unwrap_or_else(|| {
+            let main = window.bounds();
+            (Bounds::new(point(main.origin.x + px(40.0), main.origin.y + px(40.0)), size(px(BOARD_WIDTH), px(BOARD_HEIGHT))), window.display(cx).map(|d| d.id()))
+        });
+        let options = WindowOptions {
+            window_bounds: Some(WindowBounds::Windowed(bounds)),
+            titlebar: Some(TitlebarOptions { title: Some("タスク".into()), appears_transparent: true, traffic_light_position: Some(point(px(12.0), px(12.0))) }),
+            kind: WindowKind::Normal,
+            display_id,
+            window_min_size: Some(size(px(960.0), px(560.0))),
+            ..Default::default()
+        };
+        let app = cx.entity().downgrade();
+        let service = self.board.service.clone();
+        let opened = cx.open_window(options, |w, cx| {
+            // 閉じるボタンは、隠すのと同じにする。取得は裏で続く
+            let back = app.clone();
+            w.on_window_should_close(cx, move |w, cx| {
+                remember(&back, w, cx, true);
+                true
+            });
+            cx.new(|cx| {
+                let back = app.clone();
+                cx.observe_window_bounds(w, move |_: &mut BoardWindow, w, cx| remember(&back, w, cx, false)).detach();
+                BoardWindow { snapshot: service.snapshot(), service, toast: None }
+            })
+        });
+        match opened {
+            Ok(handle) => self.board.window = Some(handle),
+            Err(err) => self.show_toast(format!("タスクの画面を開けない: {err}"), cx),
+        }
+        self.persist(cx);
+        cx.notify();
+    }
+
+    pub(crate) fn hide_board(&mut self, cx: &mut Context<Self>) {
+        if let Some(handle) = self.board.window.take() {
+            let _ = handle
+                .update(cx, |_, w, cx| {
+                    let bounds = (w.bounds(), w.display(cx).map(|d| d.id()));
+                    w.remove_window();
+                    bounds
+                })
+                .map(|b| self.board.bounds = Some(b));
+            self.persist(cx);
+        }
+        cx.notify();
+    }
+
+    // 取得が1回済むたびに、出している窓の表示を新しくする
+    pub(crate) fn refresh_board(&mut self, cx: &mut Context<Self>) {
+        if let Some(handle) = &self.board.window {
+            let _ = handle.update(cx, |board, _, cx| board.refresh(cx));
+        }
+    }
+}
+
+// 窓の位置と大きさを覚える。closing なら、窓を閉じたことも覚える
+fn remember(app: &WeakEntity<TerpApp>, w: &mut Window, cx: &mut gpui::App, closing: bool) {
+    let bounds = (w.bounds(), w.display(cx).map(|d| d.id()));
+    if let Some(app) = app.upgrade() {
+        app.update(cx, |app, cx| {
+            app.board.bounds = Some(bounds);
+            if closing {
+                app.board.window = None;
+            }
+            app.persist(cx);
+        });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tasks::store::Source;
+
+    fn task(key: &str, sources: Vec<Source>) -> Task {
+        serde_json::from_value(serde_json::json!({"id": "t1", "key": key, "state": "proposed", "title": "設定", "sources": sources})).unwrap()
+    }
+
+    #[test]
+    fn source_and_link_come_from_the_task() {
+        assert_eq!(source_label("backlog:PROJ-1"), "Backlog");
+        assert_eq!(source_label("github:owner/repo#12"), "GitHub");
+        assert_eq!(source_label("inbox:slack:example:C1:1.0"), "Slack");
+        assert_eq!(source_label("inbox:chatwork:1:2"), "Chatwork");
+        assert_eq!(source_label("manual:0123456789abcdef"), "手動");
+        let web = Source { kind: "work-inbox".into(), reference: None, url: Some("https://example.com/a".into()), app_url: None };
+        let app = Source { app_url: Some("slack://channel?team=T1&id=C1".into()), ..web.clone() };
+        assert_eq!(link_of(&task("inbox:slack:example:C1:1.0", vec![web.clone(), app])).as_deref(), Some("slack://channel?team=T1&id=C1"));
+        assert_eq!(link_of(&task("backlog:PROJ-1", vec![web])).as_deref(), Some("https://example.com/a"));
+        assert_eq!(link_of(&task("manual:0123456789abcdef", vec![])), None);
+    }
+
+    #[test]
+    fn due_is_marked_when_overdue_or_today() {
+        assert_eq!(due_label(Some("2026-12-02"), "2026-12-03"), ("12/2".into(), Some(("期限切れ", true))));
+        assert_eq!(due_label(Some("2026-12-03"), "2026-12-03"), ("12/3".into(), Some(("今日まで", false))));
+        assert_eq!(due_label(Some("2026-12-10"), "2026-12-03"), ("12/10".into(), None));
+        assert_eq!(due_label(None, "2026-12-03"), ("—".into(), None));
+    }
+
+    #[test]
+    fn every_open_state_has_actions_the_engine_allows() {
+        for state in [engine::PROPOSED, engine::DONE_SUGGESTED, engine::ACTIVE, engine::WAITING] {
+            assert_eq!(acts(state).len(), 2, "{state}");
+            for act in acts(state) {
+                assert!(engine::transition(act.action, state).is_some(), "{state} {}", act.action);
+            }
+        }
+        assert!(acts(engine::DONE).is_empty());
+    }
+}

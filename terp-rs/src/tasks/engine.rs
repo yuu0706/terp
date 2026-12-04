@@ -80,10 +80,6 @@ pub fn find(state: &State, key: &str) -> Option<usize> {
     state.tasks.iter().position(|t| t.key == key)
 }
 
-pub fn get<'a>(state: &'a State, task_id: &str) -> Option<&'a Task> {
-    state.tasks.iter().find(|t| t.id == task_id)
-}
-
 fn set_state(task: &mut Task, new_state: &str, reason: &str, now: &str) {
     task.state = new_state.into();
     task.reason = reason.into();

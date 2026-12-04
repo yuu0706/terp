@@ -66,13 +66,6 @@ fn is_due(s: &str) -> bool {
     s.len() == 10 && s.starts_with("20") && s.bytes().enumerate().all(|(i, b)| if i == 4 || i == 7 { b == b'-' } else { b.is_ascii_digit() })
 }
 
-/// claude -p --output-format json の出力から、id ごとの判定を読む。
-pub fn parse_output(stdout: &str, ids: &HashSet<String>) -> Result<HashMap<String, Judgement>, String> {
-    let envelope: Value = serde_json::from_str(stdout).unwrap_or(Value::Null);
-    let body = envelope.get("result").and_then(Value::as_str).ok_or("claude -p の出力に result がありません")?;
-    parse_result(body, ids)
-}
-
 /// claude の返答の本文から、id ごとの判定を読む。判定の無い id は返さない（呼び出し側が再試行する）。
 pub fn parse_result(body: &str, ids: &HashSet<String>) -> Result<HashMap<String, Judgement>, String> {
     let (start, end) = body.find('[').zip(body.rfind(']')).filter(|(s, e)| s < e).ok_or("判定の結果に JSON の配列がありません")?;
@@ -119,7 +112,7 @@ mod tests {
     }
 
     fn result(rows: Value) -> String {
-        json!({"result": rows.to_string()}).to_string()
+        rows.to_string()
     }
 
     #[test]
@@ -129,14 +122,14 @@ mod tests {
         assert!(sent.starts_with("今日は 2026-12-03 です。"));
         let sent: Value = serde_json::from_str(sent.split_once('\n').unwrap().1).unwrap();
         assert_eq!(sent["glossary"], json!([{"term": "ZX-01", "meaning": "全社の定例"}]));
-        let out = parse_output(
+        let out = parse_result(
             &result(json!([{"id": "x", "is_task": true, "title": "t", "due": null, "reason": "r",
                 "terms": [{"term": " HK ", "guess": "略語"}, {"term": ""}, "bad"]}])),
             &ids(&["x"]),
         )
         .unwrap();
         assert_eq!(out["x"].terms, vec![("HK".to_string(), "略語".to_string())]);
-        let out = parse_output(&json!({"result": "判定です [{\"id\": \"x\", \"is_task\": false}] 以上"}).to_string(), &ids(&["x"])).unwrap();
+        let out = parse_result("判定です [{\"id\": \"x\", \"is_task\": false}] 以上", &ids(&["x"])).unwrap();
         assert!(out["x"].terms.is_empty() && !out["x"].done && !out["x"].is_task);
     }
 
@@ -150,15 +143,15 @@ mod tests {
         assert_eq!(rows[0]["first"], json!({"from": "test_user_01", "text": "確認をお願いします"}));
         assert_eq!(rows[0]["latest"], json!({"from": "test_user_02", "text": "確認しました"}));
         assert!(rows[1].get("latest").is_none());
-        let out = parse_output(&result(json!([{"id": "x", "is_task": true, "done": true}, {"id": "y", "is_task": true, "done": "yes"}])), &ids(&["x", "y"])).unwrap();
+        let out = parse_result(&result(json!([{"id": "x", "is_task": true, "done": true}, {"id": "y", "is_task": true, "done": "yes"}])), &ids(&["x", "y"])).unwrap();
         assert_eq!((out["x"].done, out["y"].done), (true, false));
     }
 
     #[test]
     fn broken_output_is_an_error_and_unknown_rows_are_dropped() {
-        assert!(parse_output("壊れた出力", &ids(&["x"])).is_err());
-        assert!(parse_output(&json!({"result": "配列がありません"}).to_string(), &ids(&["x"])).is_err());
-        let out = parse_output(
+        assert!(parse_result("配列がありません", &ids(&["x"])).is_err());
+        assert!(parse_result("[ 壊れた配列 ]", &ids(&["x"])).is_err());
+        let out = parse_result(
             &result(json!([{"id": "z", "is_task": true}, {"id": "x", "is_task": "yes"}, {"id": "x", "is_task": true, "due": "12/10"}])),
             &ids(&["x"]),
         )

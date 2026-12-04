@@ -60,6 +60,7 @@ actions!(
         RenameTab,
         ToggleOverview,
         ToggleQuick,
+        ToggleTasks,
         RecentTabBack,
         NewWork,
         AddRepository,
@@ -142,6 +143,7 @@ pub struct TerpApp {
     pub(crate) files: Vec<crate::filetabs::FileTab>,
     // 小さいターミナル（左の一覧に出さない端末）
     pub(crate) quick: crate::quick::Quick,
+    pub(crate) board: crate::taskboard::Board,
     pub(crate) next_id: u64,
     pub(crate) layouts: HashMap<String, Layout>,
     pub(crate) recent: Vec<u64>,
@@ -453,6 +455,7 @@ impl TerpApp {
             sessions: Vec::new(),
             files: Vec::new(),
             quick: crate::quick::Quick::restored(ui.quick.as_ref()),
+            board: crate::taskboard::Board::restored(ui.board.as_ref()),
             next_id: 1,
             layouts: HashMap::new(),
             recent: Vec::new(),
@@ -538,6 +541,27 @@ impl TerpApp {
             }
         })
         .detach();
+        // 残タスクの取得。タスクの窓を閉じていても裏で続け、1回済むたびに出している窓を新しくする
+        let service = app.board.service.clone();
+        cx.spawn(async move |this, cx| {
+            loop {
+                let worker = service.clone();
+                cx.background_executor()
+                    .spawn(async move {
+                        let cfg = worker.config();
+                        worker.poll_once(&crate::tasks::service::ask_claude(&cfg.judge_model, cfg.judge_timeout_sec));
+                    })
+                    .await;
+                if this.update(cx, |app, cx| app.refresh_board(cx)).is_err() {
+                    break;
+                }
+                cx.background_executor().timer(Duration::from_secs(service.config().poll_interval_sec)).await;
+            }
+        })
+        .detach();
+        if app.ui.board_open {
+            app.show_board(window, cx);
+        }
         app
     }
 
@@ -948,6 +972,8 @@ impl TerpApp {
             self.sessions.iter().filter_map(|s| s.view.read(cx).terminal.remote_id().map(|h| (s.id, h))).collect();
         // ファイルのタブは、シェルの番号と重ならない大きな番号で枠の並びに残す
         self.ui.quick = self.quick.saved();
+        self.ui.board = self.board.saved();
+        self.ui.board_open = self.board.window.is_some();
         self.ui.files = self
             .files
             .iter()
@@ -2437,6 +2463,7 @@ impl Render for TerpApp {
             .on_mouse_up(MouseButton::Left, cx.listener(Self::on_drag_end))
             .on_action(cx.listener(Self::new_terminal))
             .on_action(cx.listener(|app, _: &ToggleQuick, window, cx| app.toggle_quick(window, cx)))
+            .on_action(cx.listener(|app, _: &ToggleTasks, window, cx| app.toggle_board(window, cx)))
             .on_action(cx.listener(Self::split_right))
             .on_action(cx.listener(Self::close_tab))
             .on_action(cx.listener(Self::recent_tab))

@@ -29,7 +29,10 @@ pub struct TasksConfig {
 
 impl Default for TasksConfig {
     fn default() -> Self {
-        let state = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default().join(".local/state");
+        // JARVIS_STATE_HOME は、試しに動かすときに手元の本物の状態と切り離すための置き場所
+        let state = std::env::var_os("JARVIS_STATE_HOME")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default().join(".local/state"));
         TasksConfig {
             poll_interval_sec: 60,
             chat_max_age_days: 14,
@@ -55,9 +58,17 @@ pub struct Status {
     pub store_error: Option<String>,
     pub manual_error: Option<String>,
     pub glossary_error: Option<String>,
-    /// 以前の常駐が動いていて、このアプリは読むのみ
-    pub read_only: bool,
+    /// 読むのみにしている理由。書き手であれば None
+    pub read_only: Option<ReadOnly>,
     pub judge_queue: usize,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum ReadOnly {
+    /// 以前の常駐（Python の Jarvis）が動いている
+    Legacy,
+    /// 先に起動した別のこのアプリが書き手になっている
+    OtherInstance,
 }
 
 /// 画面に出す一式
@@ -78,6 +89,8 @@ pub enum ServiceError {
     Store(String),
 }
 
+const WRITER_FILE: &str = "writer.pid";
+
 struct Inner {
     state: Option<State>,
     status: Status,
@@ -97,7 +110,7 @@ impl Service {
     pub fn new(cfg: TasksConfig) -> Service {
         let store = Store::new(cfg.state_dir.clone());
         let service = Service { cfg, store, inner: Mutex::new(Inner { state: None, status: Status::default(), glossary: Glossary::new() }) };
-        let read_only = service.legacy_running();
+        let read_only = service.writer();
         service.reload(&mut service.inner.lock().unwrap(), read_only);
         service
     }
@@ -106,18 +119,34 @@ impl Service {
         &self.cfg
     }
 
-    /// 以前の常駐が動いているか。常駐は起動ごとに server.json へ自分の pid を書く。
-    fn legacy_running(&self) -> bool {
-        inbox::read_server(&self.cfg.state_dir).is_some()
+    /// 書き手になれるかを確かめる。なれなければ理由を返す。
+    /// 以前の常駐は起動ごとに server.json へ自分の pid を書く。このアプリは writer.pid に自分の pid を書き、
+    /// 先に書いた生きているプロセスを書き手とする。
+    fn writer(&self) -> Option<ReadOnly> {
+        if inbox::read_server(&self.cfg.state_dir).is_some() {
+            return Some(ReadOnly::Legacy);
+        }
+        let path = self.cfg.state_dir.join(WRITER_FILE);
+        let me = std::process::id() as i32;
+        let holder = std::fs::read_to_string(&path).ok().and_then(|t| t.trim().parse::<i32>().ok());
+        match holder {
+            Some(pid) if pid == me => None,
+            Some(pid) if pid > 0 && unsafe { libc::kill(pid, 0) } == 0 => Some(ReadOnly::OtherInstance),
+            _ => {
+                let _ = std::fs::create_dir_all(&self.cfg.state_dir);
+                let _ = std::fs::write(&path, me.to_string());
+                None
+            }
+        }
     }
 
     /// 状態ファイルを読み直す。読めないときは、壊れた状態を空で上書きしないよう、読めるまで書き込みを止める。
-    fn reload(&self, inner: &mut Inner, read_only: bool) {
+    fn reload(&self, inner: &mut Inner, read_only: Option<ReadOnly>) {
         inner.status.read_only = read_only;
         match self.store.load() {
             Ok(mut state) => {
                 inner.status.store_error = None;
-                if !read_only && engine::migrate(&mut state, Date::today()) > 0 {
+                if read_only.is_none() && engine::migrate(&mut state, Date::today()) > 0 {
                     inner.status.store_error = self.store.save(&state).err();
                 }
                 inner.state = Some(state);
@@ -137,14 +166,14 @@ impl Service {
 
     /// 1回分の取得。受け口の項目・手動のタスク・用語集を読んで状態へ反映し、時機なら AI に判定させる。
     pub fn poll_once(&self, ask: Ask) {
-        let read_only = self.legacy_running();
+        let read_only = self.writer();
         {
             let mut inner = self.inner.lock().unwrap();
-            // 読むのみの間は、以前の常駐が書いた最新を映す。書き手を引き継ぐ回と、読めなかった後も読み直す。
-            if read_only || inner.status.read_only || inner.state.is_none() {
+            // 読むのみの間は、書き手が書いた最新を映す。書き手を引き継ぐ回と、読めなかった後も読み直す。
+            if read_only.is_some() || inner.status.read_only.is_some() || inner.state.is_none() {
                 self.reload(&mut inner, read_only);
             }
-            if read_only || inner.state.is_none() {
+            if read_only.is_some() || inner.state.is_none() {
                 inner.status.last_poll_at = Some(now_iso());
                 return;
             }
@@ -156,6 +185,10 @@ impl Service {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
             Err(e) => Err(format!("手動のタスクを読めません: {}", e.kind())),
         };
+        // 用語集が無ければ、書き方の見本だけを置く。以降の書き手は利用者のみで、このアプリは書き換えない
+        if !self.cfg.glossary_file.exists() {
+            let _ = std::fs::write(&self.cfg.glossary_file, glossary::TEMPLATE);
+        }
         let book = glossary::load(&self.cfg.glossary_file);
         let batch: Vec<Item> = {
             let mut guard = self.inner.lock().unwrap();
@@ -222,7 +255,7 @@ impl Service {
     pub fn decide(&self, task_id: &str, action: &str, expected: Option<&str>) -> Result<Task, ServiceError> {
         let mut guard = self.inner.lock().unwrap();
         let inner = &mut *guard;
-        if inner.status.read_only {
+        if inner.status.read_only.is_some() {
             return Err(ServiceError::ReadOnly);
         }
         let Some(state) = inner.state.as_mut() else {
@@ -319,8 +352,9 @@ mod tests {
         let snap = b.service.snapshot();
         assert_eq!(snap.approvals.iter().map(|t| t.title.as_str()).collect::<Vec<_>>(), vec!["検索の速度を直す"]);
         assert_eq!(snap.active.iter().map(|t| t.title.as_str()).collect::<Vec<_>>(), vec!["見積もりの返事を送る"]);
-        assert!(snap.status.inbox_error.is_none() && snap.status.last_poll_at.is_some() && !snap.status.read_only);
+        assert!(snap.status.inbox_error.is_none() && snap.status.last_poll_at.is_some() && snap.status.read_only.is_none());
         assert_eq!(saved(&b).tasks.len(), 2);
+        assert_eq!(std::fs::read_to_string(b.root.join("jarvis/glossary.md")).unwrap(), glossary::TEMPLATE);
         let id = snap.approvals[0].id.clone();
         assert_eq!(b.service.decide(&id, "approve", Some(engine::PROPOSED)).unwrap().state, engine::ACTIVE);
         assert_eq!(b.service.decide(&id, "approve", Some(engine::PROPOSED)), Err(ServiceError::Decide(DecideError::Stale)));
@@ -379,7 +413,7 @@ mod tests {
         *b.body.lock().unwrap() = json!([chat("slack:example:C1:1.000103", "mention", "資料の確認をお願いします")]).to_string();
         b.service.poll_once(&no_ai);
         let snap = b.service.snapshot();
-        assert!(snap.status.read_only);
+        assert_eq!(snap.status.read_only, Some(ReadOnly::Legacy));
         assert_eq!(snap.approvals.iter().map(|t| t.id.as_str()).collect::<Vec<_>>(), vec!["t1"]);
         assert_eq!(b.service.decide("t1", "approve", None), Err(ServiceError::ReadOnly));
         assert_eq!(std::fs::read_to_string(state_dir.join("tasks.json")).unwrap(), old);
@@ -387,9 +421,28 @@ mod tests {
         std::fs::remove_file(state_dir.join("server.json")).unwrap();
         b.service.poll_once(&no_ai);
         let snap = b.service.snapshot();
-        assert!(!snap.status.read_only);
+        assert_eq!(snap.status.read_only, None);
         assert_eq!(b.service.decide("t1", "approve", None).unwrap().state, engine::ACTIVE);
         assert_eq!(saved(&b).version, crate::tasks::store::STATE_VERSION);
+        let _ = std::fs::remove_dir_all(&b.root);
+    }
+
+    #[test]
+    fn second_instance_only_reads_until_the_first_one_exits() {
+        let b = bench("second", None);
+        let writer = b.root.join("jarvis").join(WRITER_FILE);
+        assert_eq!(std::fs::read_to_string(&writer).unwrap(), std::process::id().to_string());
+        // 先に起動した別のプロセスが書き手になっている（親のプロセスは生きている）
+        std::fs::write(&writer, unsafe { libc::getppid() }.to_string()).unwrap();
+        *b.body.lock().unwrap() = json!([{"id": "backlog:x:PROJ-1", "source": "backlog", "kind": "assigned", "issue_key": "PROJ-1", "title": "設定"}]).to_string();
+        b.service.poll_once(&no_ai);
+        assert_eq!(b.service.snapshot().status.read_only, Some(ReadOnly::OtherInstance));
+        assert!(!b.root.join("jarvis/tasks.json").exists());
+        // 書き手が終わると（生きていない pid）、次の回から引き継ぐ
+        std::fs::write(&writer, "2147483646").unwrap();
+        b.service.poll_once(&no_ai);
+        assert_eq!(b.service.snapshot().status.read_only, None);
+        assert_eq!(saved(&b).tasks.len(), 1);
         let _ = std::fs::remove_dir_all(&b.root);
     }
 

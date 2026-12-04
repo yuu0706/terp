@@ -34,6 +34,7 @@ mod sidebar;
 mod snapshot;
 mod state;
 mod syntax;
+mod taskboard;
 mod tasks;
 mod terminal;
 mod terminal_view;
@@ -67,6 +68,7 @@ fn shortcuts() -> Vec<(&'static str, &'static str, Box<dyn Action>)> {
         ("settings", "Command+,", Box::new(OpenSettings)),
         ("new", "Command+T", Box::new(NewTerminal)),
         ("quick-terminal", "Command+Alt+N", Box::new(ToggleQuick)),
+        ("tasks", "Command+Shift+K", Box::new(ToggleTasks)),
         ("split-right", "Command+\\", Box::new(SplitRight)),
         ("next-attention", "Command+Shift+J", Box::new(NextAttention)),
         ("pane-left", "Command+Alt+Left", Box::new(PaneLeft)),
@@ -235,6 +237,7 @@ fn set_menus(cx: &mut App) {
             MenuItem::action("ファイル", ToggleFiles),
             MenuItem::action("変更の一覧", ToggleChanges),
             MenuItem::action("履歴", ToggleHistory),
+            MenuItem::action("タスクの画面", ToggleTasks),
             MenuItem::separator(),
             MenuItem::action("ターミナルの表示を作り直す", RedrawTerminal),
             MenuItem::action("常駐のプロセスを入れ替える…", ReplaceHost),
