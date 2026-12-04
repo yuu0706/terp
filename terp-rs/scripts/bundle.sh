@@ -1,6 +1,6 @@
 #!/bin/sh
 # Rust 版を .app にまとめる。macOS の通知は .app から起動したときだけ届く。
-# 出力: terp-rs/target/release/bundle/Jarvis.app（手元の証明書か ad-hoc で署名）
+# 出力: terp-rs/target/release/bundle/Jarvis.app（CARGO_TARGET_DIR があればその下。手元の証明書か ad-hoc で署名）
 # 表示名は Jarvis。バンドル ID（local.terp.gpui）と実行ファイルの名前（terp）は変えず、macOS の許可と設定を引き継ぐ
 # /Applications/Jarvis.app が同じバンドル ID なら、作った版をそこへ写す。旧名の /Applications/terp.app が同じバンドル ID なら、名前を変えてから写す。TERP_INSTALL=0 で写さない
 set -eu
@@ -11,13 +11,16 @@ REPO=$(cd "$ROOT/.." && pwd)
 export DEVELOPER_DIR="${DEVELOPER_DIR:-/Applications/Xcode.app/Contents/Developer}"
 export PATH="$HOME/.cargo/bin:$PATH"
 
+# ビルドの出力先を CARGO_TARGET_DIR で変えているときは、そこから写す
+TARGET="${CARGO_TARGET_DIR:-$ROOT/target}"
+
 cargo build --release --manifest-path "$ROOT/Cargo.toml"
 
-APP="$ROOT/target/release/bundle/Jarvis.app"
+APP="$TARGET/release/bundle/Jarvis.app"
 VERSION=$(sed -n 's/^version = "\(.*\)"/\1/p' "$ROOT/Cargo.toml" | head -1)
 rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
-cp "$ROOT/target/release/terp" "$APP/Contents/MacOS/terp"
+cp "$TARGET/release/terp" "$APP/Contents/MacOS/terp"
 cp "$REPO/build/icon.icns" "$APP/Contents/Resources/terp.icns"
 cat > "$APP/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
