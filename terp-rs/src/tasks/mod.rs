@@ -1,4 +1,4 @@
-// 残タスクの管理。受け口（work-inbox）の項目と手動のタスクから候補を作り、承認で動かす。
+// 残タスクの管理。課題とプルリクエストは規則で動かし、会話は候補を承認して動かす。
 // 以前は別の常駐（Python の Jarvis）が担っていた仕分けを、アプリの中で行う。
 // 状態ファイルの形は以前の常駐と同じにし、以前のタスクをそのまま引き継ぐ。
 
@@ -7,6 +7,7 @@ pub mod glossary;
 pub mod host;
 pub mod inbox;
 pub mod judge;
+pub mod links;
 pub mod rules;
 pub mod service;
 pub mod store;

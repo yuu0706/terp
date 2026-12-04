@@ -5,7 +5,7 @@ use crate::tasks::Date;
 use crate::tasks::engine::{self, DecideError};
 use crate::tasks::host::Host;
 use crate::tasks::service::{ReadOnly, Service, ServiceError, Snapshot, TasksConfig};
-use crate::tasks::store::{Task, TermEntry};
+use crate::tasks::store::{Link, Task, TermEntry};
 use gpui::{
     AnyElement, Bounds, ClickEvent, Context, DisplayId, Hsla, MouseButton, Pixels, Render, SharedString, TitlebarOptions, WeakEntity, Window, WindowBounds, WindowHandle,
     WindowKind, WindowOptions, div, point, prelude::*, px, relative, size,
@@ -13,6 +13,7 @@ use gpui::{
 use crate::input::{InputEvent, TextInput};
 use gpui::{ClipboardItem, Entity, FocusHandle, HighlightStyle, MouseDownEvent, MouseMoveEvent, MouseUpEvent, StyledText, Subscription};
 use std::collections::HashMap;
+use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -23,9 +24,18 @@ const TOAST_SECS: u64 = 5;
 const KIND_W: f32 = 84.0;
 const SOURCE_W: f32 = 72.0;
 const DUE_W: f32 = 112.0;
+const LINKS_W: f32 = 60.0;
 // 操作の列は、ボタン2つの最も広い組み合わせ（完了にする・待ちにする）に合わせる
 const ACTIONS_W: f32 = 224.0;
 const SIDE_W: f32 = 380.0;
+const WIDE_REASON_W: f32 = 280.0;
+const TIGHT_REASON_W: f32 = 150.0;
+const TITLE_MIN_W: f32 = 180.0;
+
+fn table_min_width(with_kind: bool, reason_w: f32) -> f32 {
+    // gap_3 は列間 12、px_3 は左右それぞれ 12。
+    TITLE_MIN_W + SOURCE_W + DUE_W + LINKS_W + reason_w + ACTIONS_W + 24.0 + if with_kind { KIND_W + 6.0 * 12.0 } else { 5.0 * 12.0 }
+}
 
 pub struct Board {
     pub service: Arc<Service>,
@@ -74,6 +84,7 @@ pub struct BoardWindow {
     background: Option<gpui::WindowBackgroundAppearance>,
     // 文字の範囲の選択。1つの欄の中で選ぶ
     selection: Option<Selection>,
+    expanded: HashSet<String>,
 }
 
 /// 選んでいる範囲。cell は欄の名前、anchor と head は文字列のバイト位置。
@@ -149,7 +160,9 @@ pub fn link_of(task: &Task) -> Option<String> {
 
 /// 期限の表示（月/日）と、期限切れ・今日までの札。
 pub fn due_label(due: Option<&str>, today: &str) -> (String, Option<(&'static str, bool)>) {
-    let Some(date) = due.and_then(Date::parse_iso) else { return ("—".into(), None) };
+    let Some(date) = due.and_then(Date::parse_iso) else {
+        return ("—".into(), None);
+    };
     let text = format!("{}/{}", date.month, date.day);
     let due = due.unwrap_or_default();
     let mark = if due < today {
@@ -170,13 +183,59 @@ fn banner_text(snapshot: &Snapshot) -> Option<(String, Tone)> {
     match s.read_only {
         Some(ReadOnly::Legacy) => Some(("以前のJarvisの常駐が動いているため、この画面は表示のみです。常駐を止めると、ここから操作できます。".into(), Tone::Warning)),
         Some(ReadOnly::OtherInstance) => Some(("先に起動した別のJarvisが取得を担当しているため、この画面は表示のみです。".into(), Tone::Warning)),
-        None => s.host_error.as_ref().or(s.inbox_error.as_ref()).map(|e| (format!("{e}。今ある一覧は残しています。"), Tone::Warning)),
+        None => s
+            .host_error
+            .as_ref()
+            .or(s.inbox_error.as_ref())
+            .map(|e| (format!("{e}。今ある一覧は残しています。"), Tone::Warning))
+            .or_else(|| s.links_error.as_ref().map(|e| (format!("{e}。追加したリンクは出ていません。"), Tone::Warning))),
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum LinkGroup {
+    Pages,
+    Issues,
+}
+
+fn link_group(kind: &str) -> Option<LinkGroup> {
+    match kind {
+        "source" | "text" | "pr" | "manual" => Some(LinkGroup::Pages),
+        "parent" | "child" | "sibling" | "issue" => Some(LinkGroup::Issues),
+        _ => None,
+    }
+}
+
+fn kind_label(kind: &str) -> &'static str {
+    match kind {
+        "source" => "元の投稿",
+        "text" => "本文のリンク",
+        "pr" => "プルリクエスト",
+        "manual" => "追加したリンク",
+        "parent" => "親課題",
+        "child" => "子課題",
+        "sibling" => "同じ親の課題",
+        "issue" => "本文に出てくる課題",
+        _ => "",
+    }
+}
+
+fn related_url(task: &Task, link: &Link) -> String {
+    if link.kind == "source" {
+        if let Some(url) = task.sources.iter().find(|s| s.url.as_deref() == Some(&link.url)).and_then(|s| s.app_url.as_ref()) {
+            return url.clone();
+        }
+    }
+    link.url.clone()
+}
+
+fn ordered_links(task: &Task) -> Vec<&Link> {
+    [LinkGroup::Pages, LinkGroup::Issues].into_iter().flat_map(|group| task.links.iter().filter(move |l| link_group(&l.kind) == Some(group))).collect()
 }
 
 impl BoardWindow {
     pub fn new(service: Arc<Service>, cx: &mut Context<Self>) -> Self {
-        let mut board = BoardWindow { snapshot: service.snapshot(), service, toast: None, term_inputs: HashMap::new(), focus: cx.focus_handle(), background: None, selection: None };
+        let mut board = BoardWindow { snapshot: service.snapshot(), service, toast: None, term_inputs: HashMap::new(), focus: cx.focus_handle(), background: None, selection: None, expanded: HashSet::new() };
         board.sync_term_inputs(cx);
         board
     }
@@ -326,8 +385,13 @@ impl BoardWindow {
             .text_color(if enabled { p.text } else { p.muted })
             .when(!enabled, |d| d.opacity(0.5))
             .when(enabled, |d| {
-                d.hover(|s| s.bg(p.hover)).on_click(cx.listener(move |board, _: &ClickEvent, _, cx| board.decide(&id, &state, &title, act, cx)))
+                d.hover(|s| s.bg(p.hover)).on_click(cx.listener(move |board, _: &ClickEvent, _, cx| {
+                    cx.stop_propagation();
+                    board.decide(&id, &state, &title, act, cx);
+                }))
             })
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .when(!enabled, |d| d.on_click(|_, _, cx| cx.stop_propagation()))
             .child(crate::ui::icon(act.icon, 12.0, if enabled { p.text } else { p.muted }))
             .child(act.label)
             .into_any_element()
@@ -340,14 +404,16 @@ impl BoardWindow {
             Some(url) => cell
                 .hover(|s| s.text_color(p.accent))
                 .tooltip(|_, cx| crate::tooltip::text("元の投稿・課題を開く（引くと文字を選ぶ）", cx))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 // 引いて文字を選んだ後の離す動きでは開かない
                 .on_click(cx.listener(move |board, _: &ClickEvent, _, cx| {
+                    cx.stop_propagation();
                     if !board.has_selection(&name) {
                         cx.open_url(&url);
                     }
                 }))
                 .into_any_element(),
-            None => cell.into_any_element(),
+            None => cell.on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation()).on_click(|_, _, cx| cx.stop_propagation()).into_any_element(),
         }
     }
 
@@ -379,27 +445,29 @@ impl BoardWindow {
             .text_xs()
             .text_color(p.muted)
             .when(task.decided_by == "ai", |d| d.child(div().flex_none().text_color(p.info).child("AI")))
-            .child(div().min_w_0().child(self.selectable(format!("task-{}-reason", task.id), task.reason.clone(), p, cx)))
+            // 理由の文字を引いて選ぶ動きで、行の開閉が起きないようにする
+            .child(div().id(SharedString::from(format!("task-{}-reason-cell", task.id))).min_w_0().on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation()).on_click(|_, _, cx| cx.stop_propagation()).child(self.selectable(format!("task-{}-reason", task.id), task.reason.clone(), p, cx)))
             .into_any_element()
     }
 
     /// 広い欄の行。種類の列は、承認を待つものだけに出す。
     fn wide_row(&self, task: &Task, with_kind: bool, reason_w: f32, today: &str, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
         let kind = if task.state == engine::DONE_SUGGESTED { ("完了の候補", p.success) } else { ("候補", p.accent) };
-        row(p)
+        let summary = row(p)
             .when(with_kind, |d| d.child(div().flex_none().w(px(KIND_W)).text_xs().text_color(kind.1).child(kind.0)))
             .child(self.title_cell(task, p, cx))
             .child(div().flex_none().w(px(SOURCE_W)).text_sm().child(source_label(&task.key)))
             .child(self.due_cell(task, today, p))
+            .child(self.link_count(task, p))
             .child(self.reason_cell(task, reason_w, p, cx))
-            .child(self.actions_cell(task, p, cx))
-            .into_any_element()
+            .child(self.actions_cell(task, p, cx));
+        self.expandable(task, summary, p, cx)
     }
 
     /// 狭い欄の行。件名を上の段に、出どころ・期限・操作を下の段に置く。
     fn narrow_row(&self, task: &Task, today: &str, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
         let (due, mark) = due_label(task.due.as_deref(), today);
-        div()
+        let summary = div()
             .flex()
             .flex_col()
             .gap_1()
@@ -407,7 +475,8 @@ impl BoardWindow {
             .py_2()
             .border_b_1()
             .border_color(p.border.opacity(0.5))
-            .child(div().flex().child(self.title_cell(task, p, cx)))
+            .hover(|s| s.bg(p.hover))
+            .child(div().flex().items_center().gap_2().child(self.title_cell(task, p, cx)).child(self.link_count(task, p)))
             .child(
                 div()
                     .flex()
@@ -420,8 +489,92 @@ impl BoardWindow {
                     .when_some(mark, |d, (label, overdue)| d.child(div().text_color(if overdue { p.danger } else { p.warning }).child(label)))
                     .child(div().flex_1())
                     .child(self.actions_cell(task, p, cx)),
-            )
+            );
+        self.expandable(task, summary, p, cx)
+    }
+
+    fn link_count(&self, task: &Task, p: &Palette) -> AnyElement {
+        div().flex_none().w(px(LINKS_W)).text_xs().text_color(p.muted).when(!task.links.is_empty(), |d| d.child(format!("リンク {}", task.links.len()))).into_any_element()
+    }
+
+    fn expandable(&self, task: &Task, summary: gpui::Div, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
+        let id = task.id.clone();
+        div()
+            .flex()
+            .flex_col()
+            .flex_none()
+            .child(summary.id(SharedString::from(format!("task-{}-row", task.id))).on_click(cx.listener(move |board, _: &ClickEvent, _, cx| {
+                if !board.expanded.remove(&id) {
+                    board.expanded.insert(id.clone());
+                }
+                cx.notify();
+            })))
+            .when(self.expanded.contains(&task.id), |d| d.child(self.details(task, p)))
             .into_any_element()
+    }
+
+    fn details(&self, task: &Task, p: &Palette) -> AnyElement {
+        let all = ordered_links(task);
+        let urls: Vec<String> = all.iter().map(|l| related_url(task, l)).collect();
+        let first_group = all.first().and_then(|l| link_group(&l.kind));
+        let mut details = div().flex().flex_col().gap_2().px_3().py_2().border_b_1().border_color(p.border.opacity(0.5));
+        if all.is_empty() {
+            return details
+                .text_sm()
+                .text_color(p.muted)
+                .child("関連リンクはありません。リンク用のファイル（~/.local/state/jarvis/links.md）に書くと、ここに出ます。")
+                .into_any_element();
+        }
+        for (group, heading) in [(LinkGroup::Pages, "関連リンク"), (LinkGroup::Issues, "関連課題")] {
+            let links: Vec<&Link> = all.iter().copied().filter(|l| link_group(&l.kind) == Some(group)).collect();
+            if links.is_empty() {
+                continue;
+            }
+            let targets = urls.clone();
+            details = details.child(div().flex().items_center().gap_2().text_sm().child(div().font_weight(gpui::FontWeight::BOLD).child(heading)).child(div().flex_1()).when(
+                first_group == Some(group) && targets.len() > 1,
+                |d| {
+                    d.child(
+                        div()
+                            .id(SharedString::from(format!("task-{}-open-all", task.id)))
+                            .flex_none()
+                            .px_2()
+                            .h(px(26.0))
+                            .rounded_md()
+                            .border_1()
+                            .border_color(p.border)
+                            .hover(|s| s.bg(p.hover))
+                            .child("すべて開く")
+                            .on_click(move |_: &ClickEvent, _, cx| {
+                                cx.stop_propagation();
+                                for url in &targets {
+                                    cx.open_url(url);
+                                }
+                            }),
+                    )
+                },
+            ));
+            for (index, link) in links.into_iter().enumerate() {
+                let url = related_url(task, link);
+                details = details.child(
+                    div()
+                        .id(SharedString::from(format!("task-{}-link-{:?}-{index}", task.id, group)))
+                        .flex()
+                        .items_start()
+                        .gap_2()
+                        .py_1()
+                        .text_sm()
+                        .hover(|s| s.text_color(p.accent))
+                        .child(div().flex_none().text_xs().text_color(p.muted).child(kind_label(&link.kind)))
+                        .child(div().flex_1().min_w_0().child(link.label.clone()))
+                        .on_click(move |_: &ClickEvent, _, cx| {
+                            cx.stop_propagation();
+                            cx.open_url(&url);
+                        }),
+                );
+            }
+        }
+        details.into_any_element()
     }
 
     fn term_row(&self, term: &TermEntry, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
@@ -503,8 +656,24 @@ fn header_row(columns: &[(&'static str, Option<f32>)], p: &Palette) -> AnyElemen
 }
 
 /// 紙。1枚に1つの問い（承認を待つもの・今動かすもの・待ち・確かめたい用語）を置く。
-fn paper(id: &'static str, title: &'static str, count: usize, note: Option<&'static str>, header: Option<AnyElement>, rows: Vec<AnyElement>, empty: &'static str, p: &Palette) -> gpui::Div {
+fn paper(
+    id: &'static str,
+    title: &'static str,
+    count: usize,
+    note: Option<&'static str>,
+    header: Option<(AnyElement, f32)>,
+    rows: Vec<AnyElement>,
+    empty: &'static str,
+    p: &Palette,
+) -> gpui::Div {
     let body = div().id(id).flex_1().min_h_0().overflow_y_scroll();
+    let contents = div()
+        .flex()
+        .flex_col()
+        .flex_1()
+        .min_h_0()
+        .when_some(header.filter(|_| !rows.is_empty()), |d, (header, width)| d.min_w(px(width)).child(header))
+        .child(if rows.is_empty() { body.child(div().px_4().py_6().text_sm().text_color(p.muted).child(empty)) } else { body.children(rows) });
     div()
         .flex()
         .flex_col()
@@ -528,8 +697,8 @@ fn paper(id: &'static str, title: &'static str, count: usize, note: Option<&'sta
                 .child(div().text_xs().text_color(p.muted).child(format!("{count}件"))),
         )
         .when_some(note, |d, note| d.child(div().flex_none().px_4().py_1().border_b_1().border_color(p.border.opacity(0.5)).text_xs().text_color(p.muted).child(note)))
-        .when_some(header.filter(|_| !rows.is_empty()), |d, header| d.child(header))
-        .child(if rows.is_empty() { body.child(div().px_4().py_6().text_sm().text_color(p.muted).child(empty)) } else { body.children(rows) })
+        // 見出しと行を同じ箱で横に送る。下段の狭い紙でも固定の列幅を保つ。
+        .child(div().id(SharedString::from(format!("{id}-columns"))).flex().flex_col().flex_1().min_h_0().min_w_0().overflow_x_scroll().child(contents))
 }
 
 fn tone_color(tone: Tone, p: &Palette) -> Hsla {
@@ -555,14 +724,14 @@ impl Render for BoardWindow {
         let updated = status.last_poll_at.as_deref().and_then(|t| t.get(11..16)).map(|t| format!("{t}に更新"));
 
         // 理由の列は、幅のある上の欄では広く、左下の欄では件名に幅を譲る
-        let (wide_reason, tight_reason) = (280.0, 150.0);
-        let approvals: Vec<AnyElement> = snap.approvals.iter().map(|t| self.wide_row(t, true, wide_reason, &today, &p, cx)).collect();
-        let active: Vec<AnyElement> = snap.active.iter().map(|t| self.wide_row(t, false, tight_reason, &today, &p, cx)).collect();
+        let (wide_reason, tight_reason) = (WIDE_REASON_W, TIGHT_REASON_W);
+        let approvals: Vec<AnyElement> = snap.approvals.iter().map(|t| self.wide_row(t, true, tight_reason, &today, &p, cx)).collect();
+        let active: Vec<AnyElement> = snap.active.iter().map(|t| self.wide_row(t, false, wide_reason, &today, &p, cx)).collect();
         let waiting: Vec<AnyElement> = snap.waiting.iter().map(|t| self.narrow_row(t, &today, &p, cx)).collect();
         let terms: Vec<AnyElement> = snap.terms.iter().map(|t| self.term_row(t, &p, cx)).collect();
-        let columns = |reason_w: f32| [("件名", None), ("出どころ", Some(SOURCE_W)), ("期限", Some(DUE_W)), ("理由", Some(reason_w)), ("", Some(ACTIONS_W))];
-        let approvals_header = header_row(&[&[("種類", Some(KIND_W))][..], &columns(wide_reason)[..]].concat(), &p);
-        let active_header = header_row(&columns(tight_reason), &p);
+        let columns = |reason_w: f32| [("件名", None), ("出どころ", Some(SOURCE_W)), ("期限", Some(DUE_W)), ("", Some(LINKS_W)), ("理由", Some(reason_w)), ("", Some(ACTIONS_W))];
+        let approvals_header = header_row(&[&[("種類", Some(KIND_W))][..], &columns(tight_reason)[..]].concat(), &p);
+        let active_header = header_row(&columns(wide_reason), &p);
 
         div()
             .size_full()
@@ -618,14 +787,38 @@ impl Render for BoardWindow {
                     .flex_col()
                     .gap_3()
                     .p_3()
-                    .child(paper("board-approvals", "承認を待つもの", snap.approvals.len(), None, Some(approvals_header), approvals, "承認を待つものはありません", &p).flex_none().h(relative(0.4)))
+                    .child(
+                        paper(
+                            "board-active",
+                            "今動かすもの",
+                            snap.active.len(),
+                            None,
+                            Some((active_header, table_min_width(false, wide_reason))),
+                            active,
+                            "今動かすものはありません",
+                            &p,
+                        )
+                        .flex_1(),
+                    )
                     .child(
                         div()
                             .flex_1()
                             .min_h_0()
                             .flex()
                             .gap_3()
-                            .child(paper("board-active", "今動かすもの", snap.active.len(), None, Some(active_header), active, "今動かすものはありません", &p).flex_1())
+                            .child(
+                                paper(
+                                    "board-approvals",
+                                    "承認を待つもの",
+                                    snap.approvals.len(),
+                                    None,
+                                    Some((approvals_header, table_min_width(true, tight_reason))),
+                                    approvals,
+                                    "承認を待つものはありません",
+                                    &p,
+                                )
+                                .flex_1(),
+                            )
                             .child(
                                 div()
                                     .w(px(SIDE_W))
@@ -779,6 +972,58 @@ mod tests {
         assert_eq!(link_of(&task("inbox:slack:example:C1:1.0", vec![web.clone(), app])).as_deref(), Some("slack://channel?team=T1&id=C1"));
         assert_eq!(link_of(&task("backlog:PROJ-1", vec![web])).as_deref(), Some("https://example.com/a"));
         assert_eq!(link_of(&task("manual:0123456789abcdef", vec![])), None);
+    }
+
+    #[test]
+    fn related_links_are_grouped_named_and_opened_in_display_order() {
+        let entries = [
+            ("source", "元の投稿", LinkGroup::Pages),
+            ("text", "本文のリンク", LinkGroup::Pages),
+            ("pr", "プルリクエスト", LinkGroup::Pages),
+            ("manual", "追加したリンク", LinkGroup::Pages),
+            ("parent", "親課題", LinkGroup::Issues),
+            ("child", "子課題", LinkGroup::Issues),
+            ("sibling", "同じ親の課題", LinkGroup::Issues),
+            ("issue", "本文に出てくる課題", LinkGroup::Issues),
+        ];
+        for (kind, label, group) in entries {
+            assert_eq!(link_group(kind), Some(group));
+            assert_eq!(kind_label(kind), label);
+        }
+        assert_eq!(link_group("unknown"), None);
+        assert_eq!(kind_label("unknown"), "");
+        let mut task = task(
+            "inbox:slack:example:C1:1.0",
+            vec![Source { kind: "work-inbox".into(), reference: None, url: Some("https://example.com/post".into()), app_url: Some("slack://channel?team=T1&id=C1".into()) }],
+        );
+        task.links = ["parent", "source", "issue", "manual"]
+            .into_iter()
+            .map(|kind| Link {
+                url: if kind == "source" { "https://example.com/post".into() } else { format!("https://example.com/{kind}") },
+                label: kind.into(),
+                kind: kind.into(),
+            })
+            .collect();
+        assert_eq!(ordered_links(&task).iter().map(|l| l.kind.as_str()).collect::<Vec<_>>(), vec!["source", "manual", "parent", "issue"]);
+        assert_eq!(related_url(&task, &task.links[1]), "slack://channel?team=T1&id=C1");
+        assert_eq!(related_url(&task, &task.links[3]), "https://example.com/manual");
+        task.links[1].kind = "manual".into();
+        assert_eq!(related_url(&task, &task.links[1]), "https://example.com/post");
+    }
+
+    #[test]
+    fn links_error_banner_yields_to_existing_banners() {
+        let mut snap = Snapshot::default();
+        snap.status.links_error = Some("リンク用のファイルを読めません: 理由".into());
+        let (text, tone) = banner_text(&snap).unwrap();
+        assert_eq!(text, "リンク用のファイルを読めません: 理由。追加したリンクは出ていません。");
+        assert!(tone == Tone::Warning);
+        snap.status.inbox_error = Some("受け口を読めません".into());
+        assert!(!banner_text(&snap).unwrap().0.contains("リンク用"));
+        snap.status.read_only = Some(ReadOnly::Legacy);
+        assert!(banner_text(&snap).unwrap().0.contains("表示のみ"));
+        snap.status.store_error = Some("記録を読めません".into());
+        assert!(banner_text(&snap).unwrap().1 == Tone::Danger);
     }
 
     #[test]
