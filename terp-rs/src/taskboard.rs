@@ -20,7 +20,6 @@ const BOARD_WIDTH: f32 = 1280.0;
 const BOARD_HEIGHT: f32 = 800.0;
 const TOAST_SECS: u64 = 5;
 // 列の幅。見出しと行で同じ値を使い、縦にそろえる
-const KIND_W: f32 = 84.0;
 const SOURCE_W: f32 = 72.0;
 const DUE_W: f32 = 112.0;
 // 操作の列は、ボタン2つ（完了にする・戻す、または完了にする・外す）に合わせる
@@ -35,7 +34,7 @@ const TITLE_MIN_W: f32 = 180.0;
 
 fn table_min_width(reason_w: f32) -> f32 {
     // gap_3 は列間 12、px_3 は左右それぞれ 12。
-    TITLE_MIN_W + KIND_W + SOURCE_W + DUE_W + reason_w + ACTIONS_W + 24.0 + 5.0 * 12.0 + 2.0 * (CARD_GAP + 1.0)
+    TITLE_MIN_W + SOURCE_W + DUE_W + reason_w + ACTIONS_W + 24.0 + 4.0 * 12.0 + 2.0 * (CARD_GAP + 1.0)
 }
 
 pub struct Board {
@@ -450,16 +449,26 @@ impl BoardWindow {
             .into_any_element()
     }
 
-    /// 広い欄の行。種類の列には完了の候補を示す。
+    /// 一覧の行。完了の候補は件名の前の印で示す。
     fn wide_row(&self, task: &Task, reason_w: f32, today: &str, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
         let summary = row(p)
-            .child(div().flex_none().w(px(KIND_W)).text_xs().text_color(p.success).child(task_kind(task)))
-            .child(self.title_cell(task, p, cx))
+            .child(
+                div()
+                    .flex()
+                    .flex_1()
+                    .min_w_0()
+                    .items_center()
+                    .gap_2()
+                    .when(!task_kind(task).is_empty(), |d| {
+                        d.child(div().flex_none().px_1().rounded_sm().border_1().border_color(p.success).text_xs().text_color(p.success).child(task_kind(task)))
+                    })
+                    .child(self.title_cell(task, p, cx)),
+            )
             .child(div().flex_none().w(px(SOURCE_W)).text_sm().child(source_label(&task.key)))
             .child(self.due_cell(task, today, p))
             .child(self.reason_cell(task, reason_w, p, cx))
             .child(self.actions_cell(task, p, cx));
-        self.with_links(task, summary, 12.0 + KIND_W + 12.0, p)
+        self.with_links(task, summary, 12.0, p)
     }
 
     /// 行の下に、そのタスクの関連リンクを全部並べる。indent は件名の左端までの字下げ。
@@ -663,7 +672,7 @@ impl Render for BoardWindow {
         let active: Vec<AnyElement> = snap.active.iter().map(|t| self.wide_row(t, REASON_W, &today, &p, cx)).collect();
         let terms: Vec<AnyElement> = snap.terms.iter().map(|t| self.term_row(t, &p, cx)).collect();
         let active_header = header_row(&[
-            ("種類", Some(KIND_W)), ("件名", None), ("出どころ", Some(SOURCE_W)),
+            ("件名", None), ("出どころ", Some(SOURCE_W)),
             ("期限", Some(DUE_W)), ("理由", Some(REASON_W)), ("", Some(ACTIONS_W)),
         ], &p);
 
@@ -943,7 +952,7 @@ mod tests {
     }
 
     #[test]
-    fn 種類の列は完了の候補のみ表示し通常のタスクでは空にする() {
+    fn 種類の印は完了の候補のみ表示し通常のタスクでは空にする() {
         for key in ["inbox:slack:test_account_01:C1:1", "inbox:chatwork:1:2", "backlog:PROJ-1", "github:owner/repo#1", "manual:1"] {
             let mut task = task(key, vec![]);
             task.state = engine::DONE_SUGGESTED.into();
