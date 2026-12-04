@@ -84,6 +84,8 @@ pub struct Config {
     pub ai_name_terminal: bool,
     pub ai_auto_title: bool,
     pub ai_daily_limit: u32,
+    // 受け口（work-inbox）の常駐を起動するコマンド。空なら起動しない
+    pub work_inbox_command: Vec<String>,
     // 外部のエディタで開くコマンド。{file}・{line}・{col} を置き換える。空なら macOS の既定のアプリで開く
     pub editor: String,
     // リンクの開き方。ファイル: tab（terp のタブ）/ editor（外部のエディタ）/ system（macOS の既定のアプリ）
@@ -140,6 +142,7 @@ impl Default for Config {
             ai_name_terminal: true,
             ai_auto_title: false,
             ai_daily_limit: 30,
+            work_inbox_command: Vec::new(),
             editor: String::new(),
             link_file: "tab".into(),
             link_folder: "finder".into(),
@@ -230,6 +233,7 @@ impl Config {
             "aiNameTerminal" => self.ai_name_terminal = parsed.ai_name_terminal,
             "aiAutoTitle" => self.ai_auto_title = parsed.ai_auto_title,
             "aiDailyLimit" => self.ai_daily_limit = parsed.ai_daily_limit,
+            "workInboxCommand" => self.work_inbox_command = parsed.work_inbox_command,
             "editor" => self.editor = parsed.editor,
             "linkFile" => self.link_file = parsed.link_file,
             "linkFolder" => self.link_folder = parsed.link_folder,

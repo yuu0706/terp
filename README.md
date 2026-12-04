@@ -1,6 +1,6 @@
-# terp
+# Jarvis（旧称 terp）
 
-ターミナルを複数開いて、素早く切り替えるための macOS 用アプリ。左の一覧で開いているターミナルを確かめ、キー1つで切り替える。`claude`・`codex` などの CLI が、通常のターミナルと同じように動く。
+ターミナルを複数開いて素早く切り替え、残タスクを1枚の画面で決めるための macOS 用アプリ。アプリの表示名は Jarvis で、リポジトリ・実行ファイル・設定の置き場所の名前は terp のままである。左の一覧で開いているターミナルを確かめ、キー1つで切り替える。`claude`・`codex` などの CLI が、通常のターミナルと同じように動く。
 
 ![アイコン](build/icon.png)
 
@@ -23,6 +23,7 @@
 - ターミナルに出たファイルのパスをクリックしてタブで開き、指定された行・桁へ移る。フォルダは Finder で表示する。
 - テーマ・強調色・フォント・背景の透過とぼかしを設定ファイルで変える。Ghostty のテーマをそのまま読む。
 - 設定画面の「Ghostty から取り込む」で、テーマ・フォント・透過・余白・コントラスト・カーソルを差分の確認後に取り込む。
+- `⌘⇧K` の「タスクの画面」を別の窓で開き、Slack・GitHub・Backlog と手動のタスクから拾った残タスクを、承認・却下・完了・待ちのボタンで決める。
 - 設定でテーマを絞り込み、プレビューで比べて選ぶ。3つの質問から、手元の claude で好みのテーマを作る。
 
 ## 動かす
@@ -33,7 +34,7 @@ macOS（Apple Silicon）・Rust・Xcode が要る。本体は `terp-rs/` にあ�
 terp-rs/scripts/bundle.sh
 ```
 
-`terp-rs/target/release/bundle/terp.app` ができる。`/Applications/terp.app` が Rust 版（`local.terp.gpui`）なら、作った版をそこへ写す。写さないときは `TERP_INSTALL=0` を付ける。初めて入れるときは、できた `terp.app` を `/Applications` へ写す。
+`terp-rs/target/release/bundle/Jarvis.app` ができる。`/Applications/Jarvis.app` が同じバンドル ID（`local.terp.gpui`）なら、作った版をそこへ写し、出力先の `Jarvis.app` は消す（同じアプリが2か所にあると、Spotlight や Dock が出力先の側を開くことがあるため）。旧名の `/Applications/terp.app` が同じバンドル ID なら、名前を `Jarvis.app` に変えてから写す。写さないときは `TERP_INSTALL=0` を付ける。初めて入れるときは、できた `Jarvis.app` を `/Applications` へ写す。
 
 手元の証明書「terp local signing」があればそれで署名し、無ければ ad-hoc 署名にする。ad-hoc 署名は作り直すたびに別のアプリとみなされ、macOS の許可を毎回求められる。
 
@@ -63,6 +64,39 @@ terp-rs/scripts/bundle.sh
 | `mainAgent` | タブの並びの隣のボタンで、プルダウンなしで起動するエージェントの `command`。書かなければ、見つかった最初のもの |
 
 ぼかしは macOS の非公開の関数（`CGSSetWindowBackgroundBlurRadius`）を呼んでいる。macOS の更新で使えなくなった場合は、ぼかしだけが無くなり、透過は残る。
+
+## タスクの画面
+
+アプリを起動すると、端末の窓と一緒に開く。閉じた後は `⌘⇧K` かメニューの「表示」→「タスクの画面」で開き直す。端末の窓とは別の窓で、別の画面に出したままにできる。位置と大きさは次の起動でも同じになる。閉じても取得は裏で続く。
+
+- 項目は work-inbox の常駐（Slack・GitHub・Backlog の自分宛ての項目を手元に集める道具）から60秒ごとに読む。Backlog の担当の課題と GitHub のプルリクエストは、承認なしで「今動かすもの」に入る。会話は手元の `claude` が、依頼かどうかと片付いているかを判定する。
+- 会話の候補は「承認を待つもの」に出る。承認すると、上段の「今動かすもの」へ移る。完了・待ちは行のボタンで決める。完了・却下後に新しい動きがあった課題とプルリクエストも、承認を待つものに戻る。
+- 行の件名とボタン以外の場所を押すと、その行の下に関連リンクと関連課題を表示する。もう一度押すと閉じる。件名は元の投稿・課題を開き、詳細の「すべて開く」は関連するページを表示順に開く。元の投稿、本文の URL、課題とプルリクエストの関連、親・子・同じ親の課題を自動で集める。自動リンクは1タスク30件まで保持する。
+- AI が意味を推した業務用語は「用語」に出る。意味を入力して登録すると用語集に1行足され、以後の判定に使われる。
+- 記録は `~/.local/state/jarvis/tasks.json`、手動のタスクは `~/.local/state/tasks/manual.md`、用語集は `~/.local/state/jarvis/glossary.md` に置く。
+- リンクを追加するファイルは `~/.local/state/jarvis/links.md` に置く。アプリは初回に見本を作成し、以降は読み取るのみである。見出しにタスクの鍵を書き、その下に表示名付きのリンクか URL の箇条書きを置く。
+
+```markdown
+## backlog:PROJ-12
+- [要件定義書](https://example.com/doc/12)
+- https://example.com/board
+```
+
+- タスクの鍵は、Backlog が `backlog:課題キー`、GitHub が `github:owner/repo#番号`、会話が `inbox:受け口の項目ID` である。追加したリンクは取得や表示の読み直しで反映する。同じ URL の表示名は追加した側を優先し、ファイルから消した行は画面からも消える。追加したリンクは状態ファイルへ保存しない。
+- 以前の常駐（Python の Jarvis）が動いている間と、別の Jarvis が先に起動している間は、表示のみになる。行の開閉とリンクを開く操作は、この間も使用することができる。
+
+work-inbox の常駐を Jarvis から起動するには、設定の `workInboxCommand` に起動のコマンドを書く。
+
+```json
+{
+  "workInboxCommand": ["/usr/bin/python3", "-I", "/path/to/work-inbox/core/server/cli.py", "serve"]
+}
+```
+
+- 常駐が止まっていれば、取得のたびに起動し直す。起動し直す間隔は30秒以上あける。
+- launchd などが先に常駐を動かしていれば、それを使い、重ねて起動しない。
+- Jarvis を終了すると、Jarvis が起動した常駐も止まる。Jarvis が異常終了したときは常駐が残り、次に起動した Jarvis がそれを使う。
+- 常駐の出力は work-inbox の状態の置き場所の `server.log` に足す。
 
 ## 設計
 

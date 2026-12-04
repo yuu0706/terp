@@ -162,6 +162,14 @@ pub struct FileEditor {
     preview: bool,
     preview_cache: Option<(u64, Vec<Block>)>,
     preview_scroll: gpui::ScrollHandle,
+    // プレビューで選んでいる範囲（押した所, 指の所）と、選んだ範囲を写すための文書の全体の文字
+    preview_sel: Option<(usize, usize)>,
+    preview_selecting: bool,
+    preview_text: String,
+    // 前に描いたときの文の塊の（文書の中の始まり, 長さ, 字の並び, 画面の位置）。枠の外の指の位置から選ぶ所を探す
+    preview_hits: std::rc::Rc<std::cell::RefCell<Vec<(usize, usize, gpui::TextLayout, Bounds<Pixels>)>>>,
+    preview_drag: Option<(f32, Point<Pixels>)>,
+    preview_drag_task: Option<Task<()>>,
     states_cache: Option<(u64, Vec<bool>)>,
     scroll: Point<Pixels>,
     reveal: bool,
@@ -175,8 +183,10 @@ pub struct FileEditor {
     rows_cache: Option<(u64, usize, crate::rows::RowMap)>,
     search: Option<Search>,
     completion: Option<Completion>,
-    // 選びながら枠の外へ出たときの送り（上が負）と、最後の指の位置
-    drag_edge: Option<(f32, Point<Pixels>)>,
+    // 選びながら枠の端の近くか外へ出たときの送り（横・縦。左・上が負）と、最後の指の位置
+    drag_edge: Option<(f32, f32, Point<Pixels>)>,
+    // 行番号を押して選んでいるときの、押した行
+    line_select: Option<usize>,
     drag_task: Option<Task<()>>,
     _poll: Task<()>,
 }
@@ -249,6 +259,13 @@ fn from_display(line: &str, display: usize) -> usize {
     line.len()
 }
 
+// a 行目から b 行目までを、行末の改行まで含めて選ぶ（下から上へ選んだら向きを逆にする）
+fn select_lines(b: &mut TextBuffer, a: usize, z: usize) {
+    let (first, last) = (a.min(z), a.max(z));
+    let end = if last + 1 < b.line_count() { b.line_start(last + 1) } else { b.text().len() };
+    b.set_selection(b.line_start(first)..end, z < a);
+}
+
 // 見た目の行を rows だけ上下した位置。桁は見た目の幅で保つ
 fn visual_target(map: &crate::rows::RowMap, b: &TextBuffer, offset: usize, rows: isize) -> usize {
     let line = b.line_of(offset);
@@ -301,6 +318,12 @@ impl FileEditor {
             preview,
             preview_cache: None,
             preview_scroll: gpui::ScrollHandle::new(),
+            preview_sel: None,
+            preview_selecting: false,
+            preview_text: String::new(),
+            preview_hits: Default::default(),
+            preview_drag: None,
+            preview_drag_task: None,
             states_cache: None,
             scroll: point(px(0.0), px(0.0)),
             reveal: true,
@@ -313,6 +336,7 @@ impl FileEditor {
             search: None,
             completion: None,
             drag_edge: None,
+            line_select: None,
             drag_task: None,
             _poll: poll,
         }
@@ -720,6 +744,19 @@ impl FileEditor {
         let count = event.click_count;
         let shift = event.modifiers.shift;
         self.completion = None;
+        self.line_select = None;
+        // 行番号を押したら、その行をまるごと選ぶ（⇧なら今の選択から伸ばす）
+        let in_gutter = self.painted.as_ref().is_some_and(|p| event.position.x < p.text_left);
+        if in_gutter && let Body::Text(b) = &mut self.body {
+            b.clear_extra();
+            let line = b.line_of(at);
+            let anchor = if shift { b.line_of(if b.reversed { b.selected.end } else { b.selected.start }) } else { line };
+            select_lines(b, anchor, line);
+            self.line_select = Some(anchor);
+            self.selecting = true;
+            cx.notify();
+            return;
+        }
         if let Body::Text(b) = &mut self.body {
             // ⌥クリックでカーソルを足す
             if event.modifiers.alt && count == 1 {
@@ -752,35 +789,50 @@ impl FileEditor {
                 cx.notify();
             }
         }
-        if !self.selecting || event.pressed_button != Some(MouseButton::Left) {
+    }
+
+    // 選んでいる間の指の動き。枠の外へ出ても届くよう、窓全体の動きから呼ぶ（要素の上の動きは、外へ出ると届かない）
+    fn drag_update(&mut self, position: Point<Pixels>, cx: &mut Context<Self>) {
+        if !self.selecting {
             return;
         }
-        self.drag_to(event.position, cx);
-        // 枠の上下の外へ出たら、出た分に応じて送り続ける
+        self.drag_to(position, cx);
+        // 枠の端の近く（縦は1行、横は文字4つぶん）か外にいれば、深く入るほど速く送り続ける
         let Some(p) = self.painted.as_ref() else { return };
-        let (top, bottom) = (p.bounds.top(), p.bounds.bottom());
-        let edge = if event.position.y < top {
-            Some(-f32::from(top - event.position.y))
-        } else if event.position.y > bottom {
-            Some(f32::from(event.position.y - bottom))
+        let (vm, hm) = (p.line_height, px(24.0));
+        let dy = if position.y < p.bounds.top() + vm {
+            -f32::from(p.bounds.top() + vm - position.y)
+        } else if position.y > p.bounds.bottom() - vm {
+            f32::from(position.y - (p.bounds.bottom() - vm))
         } else {
-            None
+            0.0
         };
-        match edge {
-            Some(d) => {
-                self.drag_edge = Some((d, event.position));
+        let dx = if self.wrap || self.line_select.is_some() {
+            0.0
+        } else if position.x < p.text_left + hm && position.x >= p.bounds.left() - px(400.0) {
+            -f32::from(p.text_left + hm - position.x)
+        } else if position.x > p.bounds.right() - hm {
+            f32::from(position.x - (p.bounds.right() - hm))
+        } else {
+            0.0
+        };
+        match (dx, dy) {
+            (0.0, 0.0) => self.drag_edge = None,
+            (dx, dy) => {
+                self.drag_edge = Some((dx, dy, position));
                 if self.drag_task.is_none() {
                     self.drag_task = Some(cx.spawn(async move |this, cx| {
                         loop {
                             cx.background_executor().timer(Duration::from_millis(30)).await;
                             let go_on = this
                                 .update(cx, |e, cx| {
-                                    let Some((d, at)) = e.drag_edge.filter(|_| e.selecting) else {
+                                    let Some((dx, dy, at)) = e.drag_edge.filter(|_| e.selecting) else {
                                         e.drag_task = None;
                                         return false;
                                     };
-                                    let step = (d.abs() / 4.0).clamp(2.0, 40.0) * d.signum();
-                                    e.scroll.y = (e.scroll.y + px(step)).max(px(0.0));
+                                    let step = |d: f32| if d == 0.0 { 0.0 } else { (d.abs() / 3.0).clamp(2.0, 48.0) * d.signum() };
+                                    e.scroll.y = (e.scroll.y + px(step(dy))).max(px(0.0));
+                                    e.scroll.x = (e.scroll.x + px(step(dx))).max(px(0.0));
                                     e.drag_to(at, cx);
                                     true
                                 })
@@ -792,23 +844,30 @@ impl FileEditor {
                     }));
                 }
             }
-            None => self.drag_edge = None,
         }
     }
 
     fn drag_to(&mut self, position: Point<Pixels>, cx: &mut Context<Self>) {
         let Some(p) = self.painted.as_ref() else { return };
-        let clamped = point(position.x, position.y.clamp(p.bounds.top(), p.bounds.bottom() - px(1.0)));
+        let clamped = point(position.x.max(p.text_left), position.y.clamp(p.bounds.top(), p.bounds.bottom() - px(1.0)));
+        let line_select = self.line_select;
         if let Some(at) = self.offset_for_point(clamped)
             && let Body::Text(b) = &mut self.body
         {
-            b.move_to(at, true);
+            match line_select {
+                Some(anchor) => {
+                    let line = b.line_of(at);
+                    select_lines(b, anchor, line);
+                }
+                None => b.move_to(at, true),
+            }
             cx.notify();
         }
     }
 
     fn on_mouse_up(&mut self, _: &MouseUpEvent, _: &mut Window, _: &mut Context<Self>) {
         self.selecting = false;
+        self.line_select = None;
         self.drag_edge = None;
         self.drag_task = None;
     }
@@ -1062,10 +1121,56 @@ impl FileEditor {
         let blocks = self.preview_cache.as_ref().map(|(_, b)| b.clone()).unwrap_or_default();
         let base = self.base_dir();
         let mut counter = 0usize;
-        let ctx = PreviewCtx { editor: cx.entity().downgrade(), base: base.clone() };
+        let selection = self.preview_sel.map(|(a, b)| a.min(b)..a.max(b)).filter(|r| !r.is_empty());
+        let selection_color = hsla(cx.global::<Appearance>().chrome.selection, 1.0);
+        self.preview_hits = Default::default();
+        let ctx = PreviewCtx {
+            editor: cx.entity().downgrade(),
+            base: base.clone(),
+            offset: std::cell::Cell::new(0),
+            segments: std::cell::RefCell::new(Vec::new()),
+            selection,
+            selection_color,
+            hits: self.preview_hits.clone(),
+        };
         let items: Vec<AnyElement> = blocks.iter().map(|block| div().max_w(px(820.0)).child(render_block(block, &ctx, &mut counter, cx)).into_any_element()).collect();
+        // 選んだ範囲を写すための、文書の全体の文字（塊の間は改行1つ）
+        let mut whole = String::new();
+        for (start, text) in ctx.segments.borrow().iter() {
+            while whole.len() < *start {
+                whole.push('\n');
+            }
+            whole.push_str(text);
+        }
+        self.preview_text = whole;
         div()
             .id("md-preview")
+            .on_mouse_down(MouseButton::Left, cx.listener(|e, _: &MouseDownEvent, window, cx| {
+                window.focus(&e.focus, cx);
+                e.preview_sel = None;
+                cx.notify();
+            }))
+            .on_mouse_up(MouseButton::Left, cx.listener(|e, _: &MouseUpEvent, _, _| e.end_preview_drag()))
+            .on_mouse_up_out(MouseButton::Left, cx.listener(|e, _: &MouseUpEvent, _, _| e.end_preview_drag()))
+            // 選んでいる間は、枠の外の指の動きも受ける
+            .when(self.preview_selecting, |d| {
+                let editor = cx.entity().downgrade();
+                d.child(
+                    gpui::canvas(
+                        |_, _, _| {},
+                        move |_, _, window, _| {
+                            let editor = editor.clone();
+                            window.on_mouse_event(move |event: &MouseMoveEvent, phase, _, cx| {
+                                if phase == gpui::DispatchPhase::Bubble && event.pressed_button == Some(MouseButton::Left) {
+                                    let _ = editor.update(cx, |e, cx| e.preview_drag_update(event.position, cx));
+                                }
+                            });
+                        },
+                    )
+                    .absolute()
+                    .size_0(),
+                )
+            })
             .size_full()
             .overflow_y_scroll()
             .track_scroll(&self.preview_scroll)
@@ -1077,6 +1182,90 @@ impl FileEditor {
             .text_color(hsla(cx.global::<Appearance>().chrome.text, 1.0))
             .children(items)
             .into_any_element()
+    }
+
+    fn end_preview_drag(&mut self) {
+        self.preview_selecting = false;
+        self.preview_drag = None;
+        self.preview_drag_task = None;
+    }
+
+    // プレビューで選んでいる間の指の動き。指に最も近い塊の文字まで選び、枠の端の近くか外なら送り続ける
+    fn preview_drag_update(&mut self, position: Point<Pixels>, cx: &mut Context<Self>) {
+        if !self.preview_selecting {
+            return;
+        }
+        self.preview_extend(position, cx);
+        let area = self.preview_scroll.bounds();
+        let margin = px(24.0);
+        let d = if position.y < area.top() + margin {
+            -f32::from(area.top() + margin - position.y)
+        } else if position.y > area.bottom() - margin {
+            f32::from(position.y - (area.bottom() - margin))
+        } else {
+            0.0
+        };
+        if d == 0.0 {
+            self.preview_drag = None;
+            return;
+        }
+        self.preview_drag = Some((d, position));
+        if self.preview_drag_task.is_some() {
+            return;
+        }
+        self.preview_drag_task = Some(cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(Duration::from_millis(30)).await;
+                let go_on = this
+                    .update(cx, |e, cx| {
+                        let Some((d, at)) = e.preview_drag.filter(|_| e.preview_selecting) else {
+                            e.preview_drag_task = None;
+                            return false;
+                        };
+                        // 送りの位置は下へ行くほど負になる
+                        let step = px((d.abs() / 3.0).clamp(2.0, 48.0) * d.signum());
+                        let offset = e.preview_scroll.offset();
+                        let max = e.preview_scroll.max_offset().y;
+                        e.preview_scroll.set_offset(point(offset.x, (offset.y - step).clamp(-max, px(0.0))));
+                        e.preview_extend(at, cx);
+                        cx.notify();
+                        true
+                    })
+                    .unwrap_or(false);
+                if !go_on {
+                    break;
+                }
+            }
+        }));
+    }
+
+    fn preview_extend(&mut self, position: Point<Pixels>, cx: &mut Context<Self>) {
+        let hits = self.preview_hits.borrow();
+        // 指の高さを含む塊、無ければ上下で最も近い塊
+        let nearest = hits.iter().min_by(|a, b| {
+            let dist = |r: &Bounds<Pixels>| {
+                if position.y < r.top() {
+                    f32::from(r.top() - position.y)
+                } else if position.y > r.bottom() {
+                    f32::from(position.y - r.bottom())
+                } else {
+                    0.0
+                }
+            };
+            dist(&a.3).total_cmp(&dist(&b.3))
+        });
+        let Some((start, len, layout, bounds)) = nearest else { return };
+        let inside = point(position.x.clamp(bounds.left(), bounds.right()), position.y.clamp(bounds.top(), bounds.bottom() - px(1.0)));
+        let at = start + match layout.index_for_position(inside) {
+            Ok(i) | Err(i) => i.min(*len),
+        };
+        drop(hits);
+        if let Some((anchor, head)) = self.preview_sel
+            && head != at
+        {
+            self.preview_sel = Some((anchor, at));
+            cx.notify();
+        }
     }
 
     // プレビューのリンクを開く。ページ内（#見出し）は送り、URL は外で、ファイルはタブで開く
@@ -1118,6 +1307,36 @@ impl FileEditor {
 struct PreviewCtx {
     editor: gpui::WeakEntity<FileEditor>,
     base: PathBuf,
+    // 文書の中の位置。文の塊ごとに、始まりの位置と文字を控え、選んだ範囲を写すときに使う（塊の間は改行1つ）
+    offset: std::cell::Cell<usize>,
+    segments: std::cell::RefCell<Vec<(usize, String)>>,
+    selection: Option<Range<usize>>,
+    selection_color: gpui::Hsla,
+    hits: std::rc::Rc<std::cell::RefCell<Vec<(usize, usize, gpui::TextLayout, Bounds<Pixels>)>>>,
+}
+
+// 重なりうる飾りの範囲を、重ならない区切りにして、重なる所は飾りを重ねる
+fn combine_highlights(ranges: Vec<(Range<usize>, HighlightStyle)>) -> Vec<(Range<usize>, HighlightStyle)> {
+    let mut points: Vec<usize> = ranges.iter().flat_map(|(r, _)| [r.start, r.end]).collect();
+    points.sort_unstable();
+    points.dedup();
+    let mut out = Vec::new();
+    for w in points.windows(2) {
+        let piece = w[0]..w[1];
+        let mut style: Option<HighlightStyle> = None;
+        for (r, s) in &ranges {
+            if r.start <= piece.start && piece.end <= r.end {
+                style = Some(match style {
+                    Some(prev) => prev.highlight(*s),
+                    None => *s,
+                });
+            }
+        }
+        if let Some(style) = style {
+            out.push((piece, style));
+        }
+    }
+    out
 }
 
 // GitHub の見出しの id と同じく、小文字にし、記号を除き、空白を - にする。同じ見出しには -1, -2 を付ける
@@ -1177,28 +1396,79 @@ fn inline_element(inline: &Inline, id: usize, ctx: &PreviewCtx, cx: &App) -> Any
         };
         highlights.push((range.clone(), style));
     }
-    // 重なる範囲は描けないため、始まりの順に並べ、前と重なるものは外す
-    highlights.sort_by_key(|(r, _)| r.start);
-    let mut end = 0;
-    highlights.retain(|(r, _)| {
-        let keep = r.start >= end;
-        if keep {
-            end = r.end;
-        }
-        keep
-    });
-    let styled = StyledText::new(inline.text.clone()).with_highlights(highlights);
-    if links.is_empty() {
-        return styled.into_any_element();
+    // この塊の文書の中の位置を控え、選んでいる範囲と重なる所を塗る
+    let start = ctx.offset.get();
+    let len = inline.text.len();
+    ctx.offset.set(start + len + 1);
+    ctx.segments.borrow_mut().push((start, inline.text.clone()));
+    if let Some(sel) = ctx.selection.clone()
+        && sel.start < start + len
+        && sel.end > start
+    {
+        let local = sel.start.max(start) - start..sel.end.min(start + len) - start;
+        highlights.push((local, HighlightStyle { background_color: Some(ctx.selection_color), ..Default::default() }));
     }
-    let ranges: Vec<Range<usize>> = links.iter().map(|(r, _)| r.clone()).collect();
-    let editor = ctx.editor.clone();
-    InteractiveText::new(ElementId::Name(format!("md-text-{id}").into()), styled)
-        .on_click(ranges, move |index, window, cx| {
-            let href = links[index].1.clone();
-            let alternate = window.modifiers().shift;
-            let _ = editor.update(cx, |e, cx| e.open_preview_link(&href, alternate, cx));
+    let styled = StyledText::new(inline.text.clone()).with_highlights(combine_highlights(highlights));
+    // 押して引くと選ぶ。押した所と指の所を、文字の位置に直して文書の中の位置にする
+    let layout = styled.layout().clone();
+    let (down_layout, move_layout, hit_layout) = (layout.clone(), layout.clone(), layout);
+    let hits = ctx.hits.clone();
+    let (down_editor, move_editor) = (ctx.editor.clone(), ctx.editor.clone());
+    let index_of = move |layout: &gpui::TextLayout, position: Point<Pixels>| match layout.index_for_position(position) {
+        Ok(i) | Err(i) => start + i.min(len),
+    };
+    let text: AnyElement = if links.is_empty() {
+        styled.into_any_element()
+    } else {
+        let ranges: Vec<Range<usize>> = links.iter().map(|(r, _)| r.clone()).collect();
+        let editor = ctx.editor.clone();
+        InteractiveText::new(ElementId::Name(format!("md-text-{id}").into()), styled)
+            .on_click(ranges, move |index, window, cx| {
+                let href = links[index].1.clone();
+                let alternate = window.modifiers().shift;
+                let _ = editor.update(cx, |e, cx| e.open_preview_link(&href, alternate, cx));
+            })
+            .into_any_element()
+    };
+    div()
+        .relative()
+        .cursor(gpui::CursorStyle::IBeam)
+        // 描いた位置を控える（枠の外へ引いたときに、どの塊を選ぶかを決めるため）
+        .child(
+            gpui::canvas(move |bounds, _, _| hits.borrow_mut().push((start, len, hit_layout.clone(), bounds)), |_, _, _, _| {})
+                .absolute()
+                .size_full(),
+        )
+        .on_mouse_down(MouseButton::Left, move |event: &MouseDownEvent, window, cx| {
+            let at = index_of(&down_layout, event.position);
+            let shift = event.modifiers.shift;
+            let _ = down_editor.update(cx, |e, cx| {
+                window.focus(&e.focus, cx);
+                e.preview_sel = Some(match (shift, e.preview_sel) {
+                    (true, Some((anchor, _))) => (anchor, at),
+                    _ => (at, at),
+                });
+                e.preview_selecting = true;
+                cx.notify();
+            });
+            cx.stop_propagation();
         })
+        .on_mouse_move(move |event: &MouseMoveEvent, _, cx| {
+            if event.pressed_button != Some(MouseButton::Left) {
+                return;
+            }
+            let at = index_of(&move_layout, event.position);
+            let _ = move_editor.update(cx, |e, cx| {
+                if e.preview_selecting
+                    && let Some((anchor, head)) = e.preview_sel
+                    && head != at
+                {
+                    e.preview_sel = Some((anchor, at));
+                    cx.notify();
+                }
+            });
+        })
+        .child(text)
         .into_any_element()
 }
 
@@ -1224,7 +1494,14 @@ fn render_block(block: &Block, ctx: &PreviewCtx, counter: &mut usize, cx: &App) 
                 .into_any_element()
         }
         Block::Para(inline) => div().line_height(relative(1.6)).child(inline_element(inline, id, ctx, cx)).into_any_element(),
-        Block::Code(code) => div().p_3().rounded_md().bg(code_bg).font_family(mono).text_sm().child(code.clone()).into_any_element(),
+        Block::Code(code) => div()
+            .p_3()
+            .rounded_md()
+            .bg(code_bg)
+            .font_family(mono)
+            .text_sm()
+            .child(inline_element(&Inline { text: code.clone(), spans: Vec::new() }, id, ctx, cx))
+            .into_any_element(),
         Block::Quote(blocks) => div()
             .flex()
             .flex_col()
@@ -1454,8 +1731,23 @@ impl Render for FileEditor {
                 }
             }))
             .on_action(cx.listener(|e, _: &Outdent, _, cx| e.edit(cx, |b| b.outdent())))
-            .on_action(cx.listener(|e, _: &SelectAll, _, cx| e.motion(cx, |b| b.select_all())))
+            .on_action(cx.listener(|e, _: &SelectAll, _, cx| {
+                if e.preview {
+                    e.preview_sel = Some((0, e.preview_text.len()));
+                    return cx.notify();
+                }
+                e.motion(cx, |b| b.select_all())
+            }))
             .on_action(cx.listener(|e, _: &Copy, _, cx| {
+                if e.preview {
+                    if let Some((a, b)) = e.preview_sel
+                        && let Some(text) = e.preview_text.get(a.min(b)..a.max(b))
+                        && !text.is_empty()
+                    {
+                        cx.write_to_clipboard(ClipboardItem::new_string(text.to_string()));
+                    }
+                    return;
+                }
                 if let Body::Text(b) = &e.body
                     && let Some(text) = selections_text(b)
                 {
@@ -1772,6 +2064,15 @@ impl gpui::Element for EditorElement {
     fn paint(&mut self, _: Option<&GlobalElementId>, _: Option<&gpui::InspectorElementId>, bounds: Bounds<Pixels>, _: &mut (), prepaint: &mut EditorPrepaint, window: &mut Window, cx: &mut App) {
         let focus = self.editor.read(cx).focus.clone();
         window.handle_input(&focus, ElementInputHandler::new(bounds, self.editor.clone()), cx);
+        // 選んでいる間は、枠の外の指の動きも受ける
+        if self.editor.read(cx).selecting {
+            let editor = self.editor.clone();
+            window.on_mouse_event(move |event: &MouseMoveEvent, phase, _, cx| {
+                if phase == gpui::DispatchPhase::Bubble && event.pressed_button == Some(MouseButton::Left) {
+                    editor.update(cx, |e, cx| e.drag_update(event.position, cx));
+                }
+            });
+        }
         let line_height = prepaint.line_height;
         let scroll_x = self.editor.read(cx).scroll.x;
         window.with_content_mask(Some(ContentMask { bounds }), |window| {
@@ -1814,6 +2115,27 @@ mod tests {
         assert_eq!(from_display(line, 3), 1);
         assert_eq!(from_display(line, 9), 3);
         assert_eq!(from_display(line, 99), line.len());
+    }
+
+    #[test]
+    fn 行番号で選ぶと行末の改行まで含め_上へ引けば向きが逆になる() {
+        let mut b = TextBuffer::new("a\nbb\nccc");
+        select_lines(&mut b, 1, 1);
+        assert_eq!(b.selected_text(), "bb\n");
+        select_lines(&mut b, 2, 0);
+        assert_eq!(b.selected_text(), "a\nbb\nccc");
+        assert!(b.reversed);
+    }
+
+    #[test]
+    fn 重なる飾りは区切って重ねる() {
+        let bold = HighlightStyle { font_weight: Some(FontWeight::BOLD), ..Default::default() };
+        let bg = HighlightStyle { background_color: Some(gpui::black()), ..Default::default() };
+        let out = combine_highlights(vec![(0..4, bold), (2..6, bg)]);
+        let ranges: Vec<Range<usize>> = out.iter().map(|(r, _)| r.clone()).collect();
+        assert_eq!(ranges, vec![0..2, 2..4, 4..6]);
+        assert_eq!(out[1].1.font_weight, Some(FontWeight::BOLD));
+        assert!(out[1].1.background_color.is_some());
     }
 
     #[test]

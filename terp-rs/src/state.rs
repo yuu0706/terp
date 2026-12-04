@@ -50,6 +50,8 @@ pub struct UiState {
     pub closed: Vec<ClosedTab>,
     pub files: Vec<SavedFile>,
     pub quick: Option<SavedQuick>,
+    // タスクの窓を最後に置いた位置と大きさと、その画面
+    pub board: Option<SavedQuick>,
 }
 
 impl Default for UiState {
@@ -64,6 +66,7 @@ impl Default for UiState {
             closed: Vec::new(),
             files: Vec::new(),
             quick: None,
+            board: None,
         }
     }
 }

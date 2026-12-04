@@ -60,6 +60,7 @@ actions!(
         RenameTab,
         ToggleOverview,
         ToggleQuick,
+        ToggleTasks,
         RecentTabBack,
         NewWork,
         AddRepository,
@@ -142,6 +143,7 @@ pub struct TerpApp {
     pub(crate) files: Vec<crate::filetabs::FileTab>,
     // 小さいターミナル（左の一覧に出さない端末）
     pub(crate) quick: crate::quick::Quick,
+    pub(crate) board: crate::taskboard::Board,
     pub(crate) next_id: u64,
     pub(crate) layouts: HashMap<String, Layout>,
     pub(crate) recent: Vec<u64>,
@@ -171,10 +173,7 @@ pub struct TerpApp {
     pub(crate) theme_ai: Option<crate::themeai::ThemeAi>,
     pub(crate) swipe: crate::sidebar::Swipe,
     pub(crate) sidebar_state: crate::sidebar::SidebarState,
-    // 全画面のときに後ろへ敷く壁紙。全画面に入るたびに読み直す
-    wallpaper: Option<std::path::PathBuf>,
-    wallpaper_requested: bool,
-    wallpaper_task: Option<Task<()>>,
+    backdrop: Backdrop,
     // 題名の自動の予測。次に見る時刻と、断られたときに休む期限
     auto_title_next: Instant,
     auto_title_paused_until: Option<Instant>,
@@ -234,44 +233,52 @@ pub fn apply_dock_icon(cx: &App) {
     crate::dock::set_bundle_icon(Some(svg));
 }
 
-impl TerpApp {
-    // 全画面で、背景を透かしているときだけ壁紙を敷く。全画面に入ったら読み直し、抜けたら次に備えて忘れる
-    fn render_wallpaper(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Option<AnyElement> {
-        if !window.is_fullscreen() {
-            self.wallpaper_requested = false;
-            return None;
-        }
-        let config = &cx.global::<Appearance>().config;
-        if config.background_opacity >= 1.0 {
-            return None;
-        }
-        if !self.wallpaper_requested {
-            self.wallpaper_requested = true;
-            let blur = config.background_blur.radius();
-            if let Some((source, width)) = crate::wallpaper::current() {
-                let task = cx.background_executor().spawn(async move { crate::wallpaper::prepare(&source, blur, width) });
-                self.wallpaper_task = Some(cx.spawn(async move |this, cx| {
-                    let result = task.await;
-                    let _ = this.update(cx, |app, cx| {
-                        app.wallpaper = result.ok();
-                        cx.notify();
-                    });
-                }));
-            }
-        }
-        let path = self.wallpaper.clone()?;
-        // ぼかした縁が見えないよう、窓より少し大きく敷く
-        Some(
-            div()
-                .absolute()
-                .top(px(-24.0))
-                .bottom(px(-24.0))
-                .left(px(-24.0))
-                .right(px(-24.0))
-                .child(gpui::img(path).size_full().object_fit(gpui::ObjectFit::Cover))
-                .into_any_element(),
-        )
+// 全画面のときに窓の後ろへ敷く壁紙。全画面に入るたびに読み直す。
+// 全画面になりうる窓（端末の窓・タスクの窓）が1つずつ持つ
+#[derive(Default)]
+pub(crate) struct Backdrop {
+    path: Option<std::path::PathBuf>,
+    requested: bool,
+    task: Option<Task<()>>,
+}
+
+// 全画面で、背景を透かしているときだけ壁紙を敷く。全画面に入ったら読み直し、抜けたら次に備えて忘れる。
+// 返した絵は窓の根の最初の子に置き、色の付いた面をその上に重ねる
+pub(crate) fn render_backdrop<T: 'static>(slot: fn(&mut T) -> &mut Backdrop, view: &mut T, window: &mut Window, cx: &mut Context<T>) -> Option<AnyElement> {
+    if !window.is_fullscreen() {
+        slot(view).requested = false;
+        return None;
     }
+    let config = &cx.global::<Appearance>().config;
+    if config.background_opacity >= 1.0 {
+        return None;
+    }
+    if !slot(view).requested {
+        slot(view).requested = true;
+        let blur = config.background_blur.radius();
+        if let Some((source, width)) = crate::wallpaper::current() {
+            let task = cx.background_executor().spawn(async move { crate::wallpaper::prepare(&source, blur, width) });
+            slot(view).task = Some(cx.spawn(async move |this, cx| {
+                let result = task.await;
+                let _ = this.update(cx, |view, cx| {
+                    slot(view).path = result.ok();
+                    cx.notify();
+                });
+            }));
+        }
+    }
+    let path = slot(view).path.clone()?;
+    // ぼかした縁が見えないよう、窓より少し大きく敷く
+    Some(
+        div()
+            .absolute()
+            .top(px(-24.0))
+            .bottom(px(-24.0))
+            .left(px(-24.0))
+            .right(px(-24.0))
+            .child(gpui::img(path).size_full().object_fit(gpui::ObjectFit::Cover))
+            .into_any_element(),
+    )
 }
 
 pub fn apply_blur(cx: &App) {
@@ -453,6 +460,7 @@ impl TerpApp {
             sessions: Vec::new(),
             files: Vec::new(),
             quick: crate::quick::Quick::restored(ui.quick.as_ref()),
+            board: crate::taskboard::Board::restored(ui.board.as_ref()),
             next_id: 1,
             layouts: HashMap::new(),
             recent: Vec::new(),
@@ -483,9 +491,7 @@ impl TerpApp {
             theme_ai: None,
             swipe: crate::sidebar::Swipe::default(),
             sidebar_state: crate::sidebar::SidebarState::new(cx),
-            wallpaper: None,
-            wallpaper_requested: false,
-            wallpaper_task: None,
+            backdrop: Backdrop::default(),
             auto_title_next: Instant::now() + Duration::from_secs(60),
             auto_title_paused_until: None,
             panel: None,
@@ -538,6 +544,46 @@ impl TerpApp {
             }
         })
         .detach();
+        // 残タスクの取得。タスクの窓を閉じていても裏で続け、1回済むたびに出している窓を新しくする
+        let service = app.board.service.clone();
+        let host = app.board.host.clone();
+        // 終了するときは、このアプリが起動した受け口の常駐も止める
+        let stopper = host.clone();
+        cx.on_app_quit(move |_, _| {
+            let stopper = stopper.clone();
+            async move { stopper.stop() }
+        })
+        .detach();
+        cx.spawn(async move |this, cx| {
+            loop {
+                let worker = service.clone();
+                let host = host.clone();
+                let command = cx.update(|cx| cx.global::<crate::appearance::Appearance>().config.work_inbox_command.clone());
+                cx.background_executor()
+                    .spawn(async move {
+                        use crate::tasks::host::HostState;
+                        // 表示のみのとき（以前の常駐か別のこのアプリが担当）は、受け口の常駐も起動しない
+                        if worker.snapshot().status.read_only.is_none() {
+                            let state = host.ensure(&command, crate::git::login_env());
+                            worker.set_host_state(&state);
+                            if state == HostState::Started {
+                                // 起動した直後は接続先がまだ書かれていないため、少し待ってから読む
+                                std::thread::sleep(Duration::from_secs(3));
+                            }
+                        }
+                        let cfg = worker.config();
+                        worker.poll_once(&crate::tasks::service::ask_claude(&cfg.judge_model, cfg.judge_timeout_sec));
+                    })
+                    .await;
+                if this.update(cx, |app, cx| app.refresh_board(cx)).is_err() {
+                    break;
+                }
+                cx.background_executor().timer(Duration::from_secs(service.config().poll_interval_sec)).await;
+            }
+        })
+        .detach();
+        // タスクの窓は、起動のたびに出す。前に閉じていても出し、位置と大きさは前のものを使う
+        app.show_board(window, cx);
         app
     }
 
@@ -948,6 +994,7 @@ impl TerpApp {
             self.sessions.iter().filter_map(|s| s.view.read(cx).terminal.remote_id().map(|h| (s.id, h))).collect();
         // ファイルのタブは、シェルの番号と重ならない大きな番号で枠の並びに残す
         self.ui.quick = self.quick.saved();
+        self.ui.board = self.board.saved();
         self.ui.files = self
             .files
             .iter()
@@ -2421,7 +2468,7 @@ impl Render for TerpApp {
             self.layout_mut();
         }
         let panes = self.render_node(&root, Vec::new(), &p, window, cx);
-        let wallpaper = self.render_wallpaper(window, cx);
+        let wallpaper = render_backdrop(|app: &mut TerpApp| &mut app.backdrop, self, window, cx);
 
         div()
             .key_context("Terp")
@@ -2437,6 +2484,7 @@ impl Render for TerpApp {
             .on_mouse_up(MouseButton::Left, cx.listener(Self::on_drag_end))
             .on_action(cx.listener(Self::new_terminal))
             .on_action(cx.listener(|app, _: &ToggleQuick, window, cx| app.toggle_quick(window, cx)))
+            .on_action(cx.listener(|app, _: &ToggleTasks, window, cx| app.toggle_board(window, cx)))
             .on_action(cx.listener(Self::split_right))
             .on_action(cx.listener(Self::close_tab))
             .on_action(cx.listener(Self::recent_tab))

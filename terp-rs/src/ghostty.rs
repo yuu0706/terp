@@ -178,8 +178,8 @@ pub fn map(entries: &[(String, String)], theme_exists: impl Fn(&str) -> bool) ->
                 }
                 None => skip("#rrggbb の色で指定する（色の名前は読めない）"),
             },
-            "macos-option-as-alt" => skip("terp は常に Meta"),
-            _ => skip("terp に無い"),
+            "macos-option-as-alt" => skip("Jarvis は常に Meta"),
+            _ => skip("Jarvis に無い"),
         }
     }
     if !palette.is_empty() {
@@ -201,6 +201,6 @@ mod tests {
         assert_eq!(c["paddingX"], 7.0);
         assert_eq!(c["palette"]["1"], "#ff0000");
         assert_eq!(c["cursorStyle"], "block");
-        assert!(s.iter().any(|(k, _, r)| k == "bold-color" && r == "terp に無い"));
+        assert!(s.iter().any(|(k, _, r)| k == "bold-color" && r == "Jarvis に無い"));
     }
 }
