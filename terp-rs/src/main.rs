@@ -34,6 +34,7 @@ mod sidebar;
 mod snapshot;
 mod state;
 mod syntax;
+mod tasks;
 mod terminal;
 mod terminal_view;
 mod textbuf;
