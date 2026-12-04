@@ -17,9 +17,10 @@ pub const DISMISSED: &str = "dismissed";
 
 pub const FIXED_REASON: &str = "work-inboxでfixされた";
 pub const DONE_INFERRED_REASON: &str = "文脈から完了と推した";
+pub const NOT_TASK_REASON: &str = "依頼ではないと判定した";
 const UNFIXED_REASON: &str = "work-inboxでfixが戻された";
 const MANUAL_REASON: &str = "手動のタスク";
-const JUDGE_FAILED_REASON: &str = "AIの判定に失敗したため候補にした";
+const JUDGE_FAILED_REASON: &str = "AIの判定に失敗したため一覧に入れた";
 const EXCERPT_RADIUS: usize = 30;
 const MAX_EXAMPLES: usize = 3;
 // 以前の版の件名は「送り手: 本文」の形だった。規則で作った会話のタスクに限り、送り手を外す。
@@ -31,6 +32,7 @@ pub fn transition(action: &str, state: &str) -> Option<&'static str> {
         ("approve", PROPOSED) => Some(ACTIVE),
         ("approve", DONE_SUGGESTED) => Some(DONE),
         ("dismiss", PROPOSED) => Some(DISMISSED),
+        ("dismiss", ACTIVE) => Some(DISMISSED),
         ("dismiss", DONE_SUGGESTED) => Some(ACTIVE),
         ("wait", ACTIVE) => Some(WAITING),
         ("resume", WAITING) => Some(ACTIVE),
@@ -153,9 +155,9 @@ fn item_source(item: &Item) -> Source {
 
 /// 受け口の項目の一覧（fix 済みを含む）を反映する。変えたタスクの数を返す。
 ///
-/// 会話（Slack・Chatwork）は、最新の動きが oldest_chat_ts より古ければ新しい候補にしない。
+/// 会話（Slack・Chatwork）は、最新の動きが oldest_chat_ts より古ければ新しいタスクにしない。
 /// check_done が真なら、会話が既に片付いていないかを AI に判定させる。依頼の言い回しで決まる会話も
-/// 候補にする前に判定に回し、候補の会話に新しい動きがあれば判定し直す。
+/// 一覧に入れる前に判定に回し、未決定の会話に新しい動きがあれば判定し直す。
 pub fn apply_items(state: &mut State, items: &[Item], now: &str, oldest_chat_ts: Option<f64>, check_done: bool) -> usize {
     let mut order: Vec<String> = Vec::new();
     let mut groups: HashMap<String, Vec<&Item>> = HashMap::new();
@@ -231,8 +233,9 @@ fn propose_new(state: &mut State, key: &str, open_items: &[&Item], newest: &str,
     let decided: Vec<(&Item, Verdict, String)> = open_items.iter().map(|it| { let (v, r) = rules::classify(it); (*it, v, r) }).collect();
     if let Some((first, _, reason)) = decided.iter().find(|(_, v, _)| *v == Verdict::Candidate) {
         if check_done && rules::is_chat(first) {
-            // 依頼の言い回しがあっても、後の返信で片付いていることがあるため、候補にする前に AI に見せる。
-            if queued.insert(text_of(first, "id")) {
+            // 依頼の言い回しがあっても、後の返信で片付いていることがあるため、一覧に入れる前に AI に見せる。
+            let id = text_of(first, "id");
+            if state.judged.get(&id) != Some(&item_ts(first)) && queued.insert(id) {
                 enqueue(state, first, key, now, Some(reason.clone()), None);
             }
             return 0;
@@ -245,7 +248,7 @@ fn propose_new(state: &mut State, key: &str, open_items: &[&Item], newest: &str,
             reason,
             decided_by: "rule",
             due,
-            initial: if matches!(text(first, "source"), "backlog" | "github") { ACTIVE } else { PROPOSED },
+            initial: ACTIVE,
             seen_ts: Some(newest.to_string()),
         };
         add_task(state, new, now);
@@ -286,9 +289,9 @@ fn enqueue(state: &mut State, it: &Item, key: &str, now: &str, rule_reason: Opti
     state.judge_queue.push(QueueEntry { item_id: text_of(it, "id"), key: key.into(), enqueued_at: now.into(), attempts: 0, item, rule_reason, task_id, links: Vec::new() });
 }
 
-/// 候補の会話のタスクが、後の動きで片付いていないかを判定し直す。承認した後のタスクは利用者に任せる。
+/// 未決定の会話のタスクを判定し直す。利用者が決定した後のタスクは利用者に任せる。
 fn enqueue_recheck(state: &mut State, index: usize, key: &str, open_items: &[&Item], queued: &mut HashSet<String>, now: &str) {
-    if state.tasks[index].state != PROPOSED {
+    if !can_recheck(&state.tasks[index]) {
         return;
     }
     let mut newest: Option<&Item> = None;
@@ -321,7 +324,8 @@ fn follow(task: &mut Task, open_items: &[&Item], newest: &str, now: &str) -> usi
         return 1;
     }
     if matches!(task.state.as_str(), DONE | DISMISSED) && fresh && open_items.iter().any(|it| rules::classify(it).0 != Verdict::Skip) {
-        set_state(task, PROPOSED, "新しい動きがあった", now);
+        set_state(task, ACTIVE, "新しい動きがあった", now);
+        task.decided_at = None;
         return 1;
     }
     0
@@ -353,7 +357,7 @@ pub fn apply_manual(state: &mut State, entries: &[ManualEntry], now: &str) -> us
     changed
 }
 
-/// AI の判定を反映する。判定の返らなかった項目は試行の回数を数え、上限で規則の候補にする。
+/// AI の判定を反映する。判定の返らなかった項目は試行の回数を数え、上限で規則により一覧に入れる。
 /// known は用語集にある用語（正規化済み）。AI が意味を推した用語のうち、用語集に無いものを記録する。
 pub fn apply_judgements(state: &mut State, results: &HashMap<String, Judgement>, now: &str, max_attempts: u32, known: &HashSet<String>) {
     let queued_items: Vec<Item> = state.judge_queue.iter().map(|q| q.item.clone()).collect();
@@ -368,7 +372,7 @@ pub fn apply_judgements(state: &mut State, results: &HashMap<String, Judgement>,
         if let Some(r) = &judged {
             record_terms(state, &q.item, &r.terms, known, now);
         }
-        let (mut r, mut decided_by) = match judged {
+        let (r, decided_by) = match judged {
             Some(r) => (r, "ai"),
             None => {
                 q.attempts += 1;
@@ -377,7 +381,7 @@ pub fn apply_judgements(state: &mut State, results: &HashMap<String, Judgement>,
                     continue;
                 }
                 if q.task_id.is_some() {
-                    continue; // 判定し直せなかった候補は、そのまま残す
+                    continue; // 判定し直せなかったタスクは、そのまま残す
                 }
                 let reason = q.rule_reason.clone().unwrap_or_else(|| JUDGE_FAILED_REASON.into());
                 (Judgement { is_task: true, reason, ..Default::default() }, "rule")
@@ -385,20 +389,15 @@ pub fn apply_judgements(state: &mut State, results: &HashMap<String, Judgement>,
         };
         if let Some(task_id) = &q.task_id {
             if let Some(task) = state.tasks.iter_mut().find(|t| &t.id == task_id) {
-                if task.state == PROPOSED && r.done {
-                    set_state(task, DISMISSED, DONE_INFERRED_REASON, now);
+                if can_recheck(task) && (r.done || !r.is_task) {
+                    let reason = if r.done { DONE_INFERRED_REASON } else { NOT_TASK_REASON };
+                    set_state(task, DISMISSED, reason, now);
                     task.decided_by = "ai".into();
                 }
             }
             continue;
         }
-        if let Some(rule_reason) = q.rule_reason.as_ref().filter(|_| !r.done) {
-            // 依頼の言い回しで決まった会話は、片付いていなければ AI の is_task によらず候補にする
-            r.is_task = true;
-            r.reason = rule_reason.clone();
-            decided_by = "rule";
-        }
-        if (r.is_task || q.rule_reason.is_some()) && find(state, &q.key).is_none() {
+        if (r.is_task || (r.done && q.rule_reason.is_some())) && find(state, &q.key).is_none() {
             let it = &q.item;
             let new = NewTask {
                 key: &q.key,
@@ -407,7 +406,7 @@ pub fn apply_judgements(state: &mut State, results: &HashMap<String, Judgement>,
                 reason: if r.done { DONE_INFERRED_REASON } else { &r.reason },
                 decided_by,
                 due: r.due.clone().or_else(|| rules::extract_due(rules::item_text(it), today_of(now))),
-                initial: if r.done { DISMISSED } else { PROPOSED },
+                initial: if r.done { DISMISSED } else { ACTIVE },
                 seen_ts: Some(item_ts(it)),
             };
             add_task(state, new, now);
@@ -473,8 +472,12 @@ pub fn pending_terms(state: &State) -> Vec<&TermEntry> {
     rows
 }
 
-fn is_chat_task(task: &Task) -> bool {
+pub(crate) fn is_chat_task(task: &Task) -> bool {
     rules::CHAT_SOURCES.iter().any(|s| task.key.starts_with(&format!("inbox:{s}:")))
+}
+
+fn can_recheck(task: &Task) -> bool {
+    task.state == PROPOSED || (task.state == ACTIVE && is_chat_task(task) && task.decided_at.is_none())
 }
 
 /// 以前の版で作ったタスクを今の規則の形に直す。版ごとに1回のみ行い、直した数を返す。
@@ -483,6 +486,7 @@ fn is_chat_task(task: &Task) -> bool {
 ///   月日だけの期限を翌年と読んだもの（今日より半年以上先）を、今日に近い年に戻す。
 /// - version 3: 候補の会話のタスクに、片付いていないかの判定し直しの印を付ける。
 /// - version 4: 課題とプルリクエストの候補は承認を経ずに動かす。
+/// - version 5: 全候補を動かす一覧へ移し、会話を未決定として判定し直す。
 pub fn migrate(state: &mut State, today: Date) -> usize {
     let version = state.version;
     if version >= STATE_VERSION {
@@ -502,6 +506,16 @@ pub fn migrate(state: &mut State, today: Date) -> usize {
     if version < 4 {
         for t in state.tasks.iter_mut().filter(|t| t.state == PROPOSED && (t.key.starts_with("backlog:") || t.key.starts_with("github:"))) {
             t.state = ACTIVE.into();
+            changed += 1;
+        }
+    }
+    if version < 5 {
+        for t in state.tasks.iter_mut().filter(|t| t.state == PROPOSED) {
+            t.state = ACTIVE.into();
+            if is_chat_task(t) {
+                t.needs_check = true;
+                t.decided_at = None;
+            }
             changed += 1;
         }
     }
@@ -653,16 +667,19 @@ mod tests {
     }
 
     #[test]
-    fn fixed_item_dismisses_proposed_and_new_activity_reproposes() {
+    fn 候補を外した後の新しい動きで未決定の稼働中に戻す() {
         let mut state = State::default();
         let it = slack("mention", "資料の確認をお願いします");
         apply(&mut state, &[it.clone()]);
+        state.tasks[0].state = PROPOSED.into();
+        state.tasks[0].decided_at = Some(NOW.into());
         apply(&mut state, &[with(it.clone(), "fixed_at", json!(NOW))]);
         assert_eq!(only(&state).state, DISMISSED);
         apply(&mut state, &[it.clone()]);
         assert_eq!(only(&state).state, DISMISSED);
         apply(&mut state, &[with(it, "latest_ts", json!("1764800000.000000"))]);
-        assert_eq!(only(&state).state, PROPOSED);
+        assert_eq!(only(&state).state, ACTIVE);
+        assert!(only(&state).decided_at.is_none());
     }
 
     #[test]
@@ -715,10 +732,12 @@ mod tests {
         first.due = Some("2026-12-05".into());
         judge(&mut state, &[(&a, first), (&b, judged(false, "", "雑談", false))], 2);
         let t = only(&state);
+        assert_eq!(t.state, ACTIVE);
         assert_eq!((t.title.as_str(), t.due.as_deref(), t.decided_by.as_str()), ("例の件に返答する", Some("2026-12-05"), "ai"));
         assert_eq!(state.judge_queue.iter().map(|q| q.item_id.clone()).collect::<Vec<_>>(), vec![text_of(&c, "id")]);
         judge(&mut state, &[], 2);
         assert_eq!(state.tasks.len(), 2);
+        assert_eq!(state.tasks[1].state, ACTIVE);
         assert_eq!((state.tasks[1].decided_by.as_str(), state.tasks[1].title.as_str()), ("rule", "どう？"));
         assert!(state.judge_queue.is_empty());
     }
@@ -785,7 +804,7 @@ mod tests {
         add_task(&mut state, task("inbox:slack:example:C1:1", "test_user_01: 資料 &gt; 確認 <@U01|test_user_02>", "依頼の言い回しを含む"), NOW);
         add_task(&mut state, task("backlog:PROJ-1", "PROJ-1: 設定", "担当の課題"), NOW);
         let today = Date::new(2026, 12, 3).unwrap();
-        assert_eq!(migrate(&mut state, today), 4);
+        assert_eq!(migrate(&mut state, today), 5);
         let (chat, backlog) = (&state.tasks[0], &state.tasks[1]);
         assert_eq!((chat.title.as_str(), chat.due.as_deref(), chat.needs_check), ("資料 > 確認 @test_user_02", Some("2026-11-28"), true));
         assert_eq!((backlog.title.as_str(), backlog.due.as_deref(), backlog.needs_check), ("PROJ-1: 設定", Some("2027-11-28"), false));
@@ -793,19 +812,27 @@ mod tests {
     }
 
     #[test]
-    fn request_phrase_chat_is_checked_by_ai_before_proposing() {
+    fn 依頼の言い回しよりaiの判定を優先し失敗時のみ規則を使用する() {
         let mut state = State::default();
         let done = with(mention("資料の確認をお願いします", 1), "latest_text", json!("確認しました。次の版もお願いします"));
         let (open, failed) = (mention("見積もりの確認をお願いします", 2), mention("契約書の確認をお願いします", 3));
-        apply_checked(&mut state, &[done.clone(), open.clone(), failed.clone()]);
+        let accepted = mention("報告書の確認をお願いします", 4);
+        apply_checked(&mut state, &[done.clone(), open.clone(), failed.clone(), accepted.clone()]);
         assert!(state.tasks.is_empty());
-        assert!(state.judge_queue.iter().all(|q| q.rule_reason.as_deref() == Some("依頼の言い回しを含む")) && state.judge_queue.len() == 3);
-        judge(&mut state, &[(&done, judged(true, "資料を確認する", "依頼", true)), (&open, judged(false, "", "雑談", false))], 1);
+        assert!(state.judge_queue.iter().all(|q| q.rule_reason.as_deref() == Some("依頼の言い回しを含む")) && state.judge_queue.len() == 4);
+        judge(&mut state, &[(&done, judged(true, "資料を確認する", "依頼", true)), (&open, judged(false, "", "雑談", false)),
+            (&accepted, judged(true, "報告書を確認する", "本人宛ての依頼", false))], 1);
         let by = |it: &Item| state.tasks.iter().find(|t| t.key == format!("inbox:{}", text_of(it, "id"))).unwrap();
         assert_eq!((by(&done).state.as_str(), by(&done).reason.as_str(), by(&done).decided_by.as_str()), (DISMISSED, DONE_INFERRED_REASON, "ai"));
-        assert_eq!((by(&open).state.as_str(), by(&open).reason.as_str(), by(&open).decided_by.as_str()), (PROPOSED, "依頼の言い回しを含む", "rule"));
-        assert_eq!((by(&failed).state.as_str(), by(&failed).reason.as_str()), (PROPOSED, "依頼の言い回しを含む"));
+        assert!(find(&state, &format!("inbox:{}", text_of(&open, "id"))).is_none());
+        assert_eq!(state.judged.get(&text_of(&open, "id")), Some(&item_ts(&open)));
+        assert_eq!((by(&failed).state.as_str(), by(&failed).reason.as_str()), (ACTIVE, "依頼の言い回しを含む"));
+        assert_eq!((by(&accepted).state.as_str(), by(&accepted).reason.as_str(), by(&accepted).decided_by.as_str()), (ACTIVE, "本人宛ての依頼", "ai"));
         assert!(state.judge_queue.is_empty());
+        apply_checked(&mut state, &[open.clone()]);
+        assert!(state.judge_queue.is_empty());
+        apply_checked(&mut state, &[moved(&open)]);
+        assert_eq!(state.judge_queue.len(), 1);
     }
 
     #[test]
@@ -818,7 +845,7 @@ mod tests {
     }
 
     #[test]
-    fn proposed_chat_is_rechecked_on_new_activity_only() {
+    fn 未決定の稼働中の会話は新しい動きで一度だけ再判定する() {
         let mut state = State::default();
         let a = slack("mention", "資料の確認をお願いします");
         apply(&mut state, &[a.clone()]);
@@ -834,35 +861,38 @@ mod tests {
     }
 
     #[test]
-    fn recheck_leaves_approved_and_unjudged_tasks() {
+    fn 利用者が決定した会話と再判定に失敗した会話を維持する() {
         let mut state = State::default();
         let (a, b) = (mention("資料の確認をお願いします", 1), mention("見積もりの確認をお願いします", 2));
         apply(&mut state, &[a.clone(), b.clone()]);
-        decide(&mut state, "t1", "approve", None, NOW).unwrap();
+        decide(&mut state, "t1", "wait", None, NOW).unwrap();
+        decide(&mut state, "t1", "resume", None, NOW).unwrap();
         apply_checked(&mut state, &[moved(&a), moved(&b)]);
         assert_eq!(state.judge_queue.iter().map(|q| q.task_id.as_deref()).collect::<Vec<_>>(), vec![Some("t2")]);
         judge(&mut state, &[], 1);
-        assert_eq!((state.tasks[0].state.as_str(), state.tasks[1].state.as_str()), (ACTIVE, PROPOSED));
+        assert_eq!((state.tasks[0].state.as_str(), state.tasks[1].state.as_str()), (ACTIVE, ACTIVE));
         assert!(state.judge_queue.is_empty());
     }
 
     #[test]
-    fn migrated_proposed_chat_is_rechecked_once() {
+    fn 旧候補の会話は移行後に一度だけ再判定する() {
         let mut state = State::default();
         let a = slack("mention", "資料の確認をお願いします");
         apply(&mut state, &[a.clone()]);
         state.version = 2;
-        assert_eq!(migrate(&mut state, Date::new(2026, 12, 3).unwrap()), 1);
+        state.tasks[0].state = PROPOSED.into();
+        assert_eq!(migrate(&mut state, Date::new(2026, 12, 3).unwrap()), 2);
         apply_checked(&mut state, &[a.clone()]);
         assert_eq!(state.judge_queue.len(), 1);
         judge(&mut state, &[(&a, judged(true, "", "", false))], 3);
         apply_checked(&mut state, &[a]);
         assert!(state.judge_queue.is_empty());
-        assert_eq!(only(&state).state, PROPOSED);
+        assert_eq!(only(&state).state, ACTIVE);
+        assert!(only(&state).decided_at.is_none());
     }
 
     #[test]
-    fn migrate_v4_activates_only_issue_and_pr_proposals_once() {
+    fn 旧版の全候補を一度だけ稼働中へ移行する() {
         let mut state = State { version: 3, ..Default::default() };
         for (key, initial) in [
             ("backlog:PROJ-1", PROPOSED),
@@ -876,11 +906,11 @@ mod tests {
             add_task(&mut state, NewTask { key, title: "設定".into(), sources: vec![], reason: "元の理由", decided_by: "rule", due: None, initial, seen_ts: None }, NOW);
         }
         let today = Date::new(2026, 12, 3).unwrap();
-        assert_eq!(migrate(&mut state, today), 2);
-        assert_eq!(state.version, 4);
-        assert_eq!(state.tasks.iter().map(|t| t.state.as_str()).collect::<Vec<_>>(), vec![ACTIVE, ACTIVE, PROPOSED, PROPOSED, DONE, DISMISSED, WAITING]);
+        assert_eq!(migrate(&mut state, today), 4);
+        assert_eq!(state.version, STATE_VERSION);
+        assert_eq!(state.tasks.iter().map(|t| t.state.as_str()).collect::<Vec<_>>(), vec![ACTIVE, ACTIVE, ACTIVE, ACTIVE, DONE, DISMISSED, WAITING]);
         assert!(state.tasks.iter().all(|t| t.reason == "元の理由" && t.updated_at == NOW));
-        // 移行後に新しい動きで候補へ戻っても、次の読み込みでは承認待ちのままにする。
+        // 現行版の状態は、再度の移行で変更しない。
         state.tasks[0].state = PROPOSED.into();
         let after = state.clone();
         assert_eq!(migrate(&mut state, today), 0);
@@ -888,13 +918,13 @@ mod tests {
     }
 
     #[test]
-    fn assignments_start_active_and_chats_stay_proposed() {
+    fn 課題とprと会話は稼働中で作成し新しい動きでも稼働中へ戻す() {
         use crate::tasks::rules::tests::item;
         let mut state = State::default();
         let backlog = item(json!({"id": "backlog:x:PROJ-1", "source": "backlog", "kind": "assigned", "issue_key": "PROJ-1", "title": "設定", "latest_ts": TS}));
         let chatwork = with(with(slack("mention", "確認をお願いします"), "source", json!("chatwork")), "id", json!("chatwork:1:2"));
         apply(&mut state, &[backlog, gh("own", 12, false, TS), slack("mention", "確認をお願いします"), chatwork]);
-        assert_eq!(state.tasks.iter().map(|t| t.state.as_str()).collect::<Vec<_>>(), vec![ACTIVE, ACTIVE, PROPOSED, PROPOSED]);
+        assert_eq!(state.tasks.iter().map(|t| t.state.as_str()).collect::<Vec<_>>(), vec![ACTIVE, ACTIVE, ACTIVE, ACTIVE]);
         for index in [0, 1] {
             state.tasks[index].state = if index == 0 { DONE } else { DISMISSED }.into();
         }
@@ -905,7 +935,7 @@ mod tests {
                 gh("own", 12, false, "1764800000"),
             ],
         );
-        assert_eq!((&*state.tasks[0].state, &*state.tasks[1].state), (PROPOSED, PROPOSED));
+        assert_eq!((&*state.tasks[0].state, &*state.tasks[1].state), (ACTIVE, ACTIVE));
     }
 
     #[test]
@@ -918,12 +948,143 @@ mod tests {
         apply(&mut state, &[a.clone(), issue]);
         judge(&mut state, &[(&a, judged(true, "資料を読む", "質問", false))], 3);
         let task = only(&state);
-        assert_eq!(task.state, PROPOSED);
+        assert_eq!(task.state, ACTIVE);
         assert!(task.links.iter().any(|l| l.url == "https://example.com/doc" && l.label == "資料"));
         assert!(task.links.iter().any(|l| l.url == "https://example.com/view/PROJ-2" && l.kind == "issue"));
         let before = task.links.clone();
         apply(&mut state, &[]);
         assert_eq!(only(&state).links, before);
+    }
+
+    #[test]
+    fn 未決定の会話と旧候補のみ再判定し完了または依頼でなければ外す() {
+        for (key, initial, decided, eligible) in [
+            ("inbox:slack:test_account_01:C1:1", PROPOSED, true, true),
+            ("manual:1", PROPOSED, false, true),
+            ("inbox:slack:test_account_01:C1:1", ACTIVE, false, true),
+            ("inbox:chatwork:1:2", ACTIVE, false, true),
+            ("inbox:slack:test_account_01:C1:1", ACTIVE, true, false),
+            ("backlog:PROJ-1", ACTIVE, false, false),
+            ("github:owner/repo#1", ACTIVE, false, false),
+            ("manual:1", ACTIVE, false, false),
+            ("inbox:slack:test_account_01:C1:1", WAITING, false, false),
+            ("inbox:slack:test_account_01:C1:1", DONE_SUGGESTED, false, false),
+            ("inbox:slack:test_account_01:C1:1", DONE, false, false),
+            ("inbox:slack:test_account_01:C1:1", DISMISSED, false, false),
+        ] {
+            for (is_task, done) in [(true, true), (false, true), (false, false), (true, false)] {
+                let mut state = State::default();
+                let it = mention("確認をお願いします", 1);
+                apply(&mut state, &[it.clone()]);
+                let task = &mut state.tasks[0];
+                task.key = key.into();
+                task.state = initial.into();
+                task.decided_at = decided.then(|| NOW.into());
+                let before = task.clone();
+                enqueue_recheck(&mut state, 0, key, &[&it], &mut HashSet::new(), NOW);
+                assert_eq!(state.judge_queue.len(), usize::from(eligible), "{key} {initial} {decided}");
+                if !eligible {
+                    // 判定中に利用者が決定した場合も、返った結果で上書きしない。
+                    enqueue(&mut state, &it, key, NOW, None, Some("t1".into()));
+                }
+                judge(&mut state, &[(&it, judged(is_task, "", "", done))], 1);
+                if eligible && (done || !is_task) {
+                    let t = only(&state);
+                    assert_eq!((t.state.as_str(), t.reason.as_str(), t.decided_by.as_str()),
+                        (DISMISSED, if done { DONE_INFERRED_REASON } else { NOT_TASK_REASON }, "ai"));
+                } else {
+                    assert_eq!(only(&state), &before);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn 再判定の応答が無い場合は再試行の上限後も状態を維持する() {
+        for initial in [PROPOSED, ACTIVE] {
+            let mut state = State::default();
+            let it = mention("確認をお願いします", 1);
+            apply(&mut state, &[it.clone()]);
+            state.tasks[0].state = initial.into();
+            let before = only(&state).clone();
+            enqueue_recheck(&mut state, 0, &before.key, &[&it], &mut HashSet::new(), NOW);
+            judge(&mut state, &[], 2);
+            assert_eq!(only(&state), &before);
+            assert_eq!(state.judge_queue[0].attempts, 1);
+            judge(&mut state, &[], 2);
+            assert_eq!(only(&state), &before);
+            assert!(state.judge_queue.is_empty());
+        }
+    }
+
+    #[test]
+    fn 依頼でない完了判定は依頼の言い回しがある場合のみ除外状態で保持する() {
+        for (body, retained) in [("確認をお願いします", true), ("例の件", false)] {
+            let mut state = State::default();
+            let it = dm(body, 1);
+            apply_checked(&mut state, &[it.clone()]);
+            judge(&mut state, &[(&it, judged(false, "", "", true))], 1);
+            assert_eq!(state.tasks.len(), usize::from(retained));
+            if retained {
+                assert_eq!((only(&state).state.as_str(), only(&state).reason.as_str()), (DISMISSED, DONE_INFERRED_REASON));
+            } else {
+                assert_eq!(state.judged.get(&text_of(&it, "id")), Some(&item_ts(&it)));
+            }
+        }
+    }
+
+    #[test]
+    fn 完了または除外後の会話は新しい動きで未決定に戻り再判定する() {
+        for action in ["done", "dismiss"] {
+            let mut state = State::default();
+            let it = mention("確認をお願いします", 1);
+            apply(&mut state, &[it.clone()]);
+            decide(&mut state, "t1", action, Some(ACTIVE), NOW).unwrap();
+            let closed = only(&state).clone();
+            assert!(closed.decided_at.is_some());
+            apply_checked(&mut state, &[it.clone()]);
+            assert_eq!(only(&state).state, closed.state);
+            assert!(state.judge_queue.is_empty());
+            apply_checked(&mut state, &[moved(&it)]);
+            assert_eq!(only(&state).state, ACTIVE);
+            assert!(only(&state).decided_at.is_none());
+            assert_eq!(state.judge_queue[0].task_id.as_deref(), Some("t1"));
+            judge(&mut state, &[(&it, judged(false, "", "", false))], 1);
+            assert_eq!(only(&state).reason, NOT_TASK_REASON);
+        }
+        assert_eq!(transition("approve", PROPOSED), Some(ACTIVE));
+        assert_eq!(transition("dismiss", PROPOSED), Some(DISMISSED));
+    }
+
+    #[test]
+    fn 第五版は全候補を移行し会話のみ決定日時を消して再判定する() {
+        let mut state = State { version: 4, ..Default::default() };
+        let it = mention("確認をお願いします", 1);
+        apply(&mut state, &[it]);
+        let template = only(&state).clone();
+        for (n, key) in ["inbox:chatwork:1:2", "backlog:PROJ-1", "github:owner/repo#1", "manual:1"].iter().enumerate() {
+            state.tasks.push(Task { id: format!("t{}", n + 2), key: key.to_string(), ..template.clone() });
+        }
+        for task in &mut state.tasks {
+            task.state = PROPOSED.into();
+            task.decided_at = Some(NOW.into());
+        }
+        for initial in [ACTIVE, WAITING, DONE_SUGGESTED, DONE, DISMISSED] {
+            state.tasks.push(Task { state: initial.into(), decided_at: Some(NOW.into()), ..template.clone() });
+        }
+        let unchanged = state.tasks[5..].to_vec();
+        let today = Date::new(2026, 12, 3).unwrap();
+        assert_eq!(migrate(&mut state, today), 5);
+        assert_eq!(state.version, STATE_VERSION);
+        for task in &state.tasks[..5] {
+            assert_eq!(task.state, ACTIVE);
+            assert_eq!(task.needs_check, is_chat_task(task));
+            assert_eq!(task.decided_at.is_none(), is_chat_task(task));
+        }
+        assert_eq!(state.tasks[5..], unchanged);
+        let after = state.clone();
+        assert_eq!(migrate(&mut state, today), 0);
+        assert_eq!(state, after);
     }
 
     #[test]

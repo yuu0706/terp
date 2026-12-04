@@ -9,7 +9,7 @@ use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 
 pub const STATE_FILE: &str = "tasks.json";
-pub const STATE_VERSION: u32 = 4;
+pub const STATE_VERSION: u32 = 5;
 
 fn current_version() -> u32 {
     STATE_VERSION
@@ -66,7 +66,7 @@ pub struct Task {
     pub seen_ts: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub decided_at: Option<String>,
-    /// 候補の会話が片付いていないかを、次の取得で判定し直す印
+    /// 未決定の会話を、次の取得で判定し直す印
     #[serde(default, skip_serializing_if = "is_false")]
     pub needs_check: bool,
     #[serde(flatten)]
@@ -81,10 +81,10 @@ pub struct QueueEntry {
     #[serde(default)]
     pub attempts: u32,
     pub item: Item,
-    /// 依頼の言い回しで決まった会話。片付いていなければ、この理由で候補にする
+    /// 依頼の言い回しで決まった会話。AI の判定に失敗した場合に使用する理由
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rule_reason: Option<String>,
-    /// 判定し直す候補のタスク
+    /// 判定し直すタスク
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub task_id: Option<String>,
     /// 判定を待つ間も、一覧の課題との関連を控えておく。

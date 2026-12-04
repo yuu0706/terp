@@ -1,4 +1,4 @@
-// 残タスクの画面。承認を待つもの・今動かすもの・待ち・用語を1枚に出し、行のボタンで決める。
+// 残タスクの画面。今動かすもの・待ち・用語を1枚に出し、行のボタンで決める。
 // 端末の窓とは別の窓にし、別の画面に出したままにできる。閉じても取得は裏で続く。
 use crate::app::{Palette, TerpApp};
 use crate::tasks::Date;
@@ -23,18 +23,18 @@ const TOAST_SECS: u64 = 5;
 const KIND_W: f32 = 84.0;
 const SOURCE_W: f32 = 72.0;
 const DUE_W: f32 = 112.0;
-// 操作の列は、ボタン2つの最も広い組み合わせ（完了にする・待ちにする）に合わせる
-const ACTIONS_W: f32 = 224.0;
+// 操作の列は、会話のボタン3つ（完了にする・待ちにする・外す）に合わせる
+const ACTIONS_W: f32 = 300.0;
+const WAITING_ACTIONS_W: f32 = 224.0;
 // リンクの種類の字の幅（最も長い「本文に出てくる課題」に合わせる）
 const LINK_KIND_W: f32 = 112.0;
 const SIDE_W: f32 = 380.0;
-const WIDE_REASON_W: f32 = 280.0;
-const TIGHT_REASON_W: f32 = 150.0;
+const REASON_W: f32 = 150.0;
 const TITLE_MIN_W: f32 = 180.0;
 
-fn table_min_width(with_kind: bool, reason_w: f32) -> f32 {
+fn table_min_width(reason_w: f32) -> f32 {
     // gap_3 は列間 12、px_3 は左右それぞれ 12。
-    TITLE_MIN_W + SOURCE_W + DUE_W + reason_w + ACTIONS_W + 24.0 + if with_kind { KIND_W + 5.0 * 12.0 } else { 4.0 * 12.0 }
+    TITLE_MIN_W + KIND_W + SOURCE_W + DUE_W + reason_w + ACTIONS_W + 24.0 + 5.0 * 12.0
 }
 
 pub struct Board {
@@ -119,8 +119,8 @@ struct Act {
     done: &'static str,
 }
 
-fn acts(state: &str) -> &'static [Act] {
-    match state {
+fn acts(task: &Task) -> &'static [Act] {
+    match task.state.as_str() {
         engine::PROPOSED => &[
             Act { action: "approve", label: "承認する", icon: "check", done: "承認しました" },
             Act { action: "dismiss", label: "却下する", icon: "close", done: "却下しました" },
@@ -128,6 +128,11 @@ fn acts(state: &str) -> &'static [Act] {
         engine::DONE_SUGGESTED => &[
             Act { action: "approve", label: "完了にする", icon: "check", done: "完了にしました" },
             Act { action: "dismiss", label: "戻す", icon: "undo", done: "今動かすものに戻しました" },
+        ],
+        engine::ACTIVE if engine::is_chat_task(task) => &[
+            Act { action: "done", label: "完了にする", icon: "check", done: "完了にしました" },
+            Act { action: "wait", label: "待ちにする", icon: "minus", done: "待ちにしました" },
+            Act { action: "dismiss", label: "外す", icon: "close", done: "一覧から外しました" },
         ],
         engine::ACTIVE => &[
             Act { action: "done", label: "完了にする", icon: "check", done: "完了にしました" },
@@ -371,7 +376,7 @@ impl BoardWindow {
         let enabled = self.can_act();
         let (id, state, title) = (task.id.clone(), task.state.clone(), task.title.clone());
         // 各状態の先頭の操作（承認・完了・再開）を強調色で示す
-        let primary = enabled && acts(&task.state).first().is_some_and(|first| std::ptr::eq(first, act));
+        let primary = enabled && acts(task).first().is_some_and(|first| std::ptr::eq(first, act));
         div()
             .id(SharedString::from(format!("task-{}-{}", task.id, act.action)))
             .flex()
@@ -434,7 +439,8 @@ impl BoardWindow {
     }
 
     fn actions_cell(&self, task: &Task, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
-        div().flex().flex_none().items_center().justify_end().gap_2().w(px(ACTIONS_W)).children(acts(&task.state).iter().map(|act| self.act_button(task, act, p, cx))).into_any_element()
+        let width = if task.state == engine::WAITING { WAITING_ACTIONS_W } else { ACTIONS_W };
+        div().flex().flex_none().items_center().justify_end().gap_2().w(px(width)).children(acts(task).iter().map(|act| self.act_button(task, act, p, cx))).into_any_element()
     }
 
     fn reason_cell(&self, task: &Task, width: f32, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
@@ -452,17 +458,16 @@ impl BoardWindow {
             .into_any_element()
     }
 
-    /// 広い欄の行。種類の列は、承認を待つものだけに出す。
-    fn wide_row(&self, task: &Task, with_kind: bool, reason_w: f32, today: &str, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
-        let kind = if task.state == engine::DONE_SUGGESTED { ("完了の候補", p.success) } else { ("候補", p.accent) };
+    /// 広い欄の行。種類の列には完了の候補を示す。
+    fn wide_row(&self, task: &Task, reason_w: f32, today: &str, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
         let summary = row(p)
-            .when(with_kind, |d| d.child(div().flex_none().w(px(KIND_W)).text_xs().text_color(kind.1).child(kind.0)))
+            .child(div().flex_none().w(px(KIND_W)).text_xs().text_color(p.success).child(task_kind(task)))
             .child(self.title_cell(task, p, cx))
             .child(div().flex_none().w(px(SOURCE_W)).text_sm().child(source_label(&task.key)))
             .child(self.due_cell(task, today, p))
             .child(self.reason_cell(task, reason_w, p, cx))
             .child(self.actions_cell(task, p, cx));
-        self.with_links(task, summary, if with_kind { 12.0 + KIND_W + 12.0 } else { 12.0 }, p)
+        self.with_links(task, summary, 12.0 + KIND_W + 12.0, p)
     }
 
     /// 狭い欄の行。件名を上の段に、出どころ・期限・操作を下の段に置く。
@@ -584,6 +589,18 @@ impl BoardWindow {
     }
 }
 
+fn task_kind(task: &Task) -> &'static str {
+    if task.state == engine::DONE_SUGGESTED { "完了の候補" } else { "" }
+}
+
+fn board_body() -> gpui::Div {
+    div().flex_1().min_h_0().flex().flex_row().gap_3().p_3()
+}
+
+fn side_column() -> gpui::Div {
+    div().w(px(SIDE_W)).flex_none().min_h_0().flex().flex_col().gap_3()
+}
+
 fn row(p: &Palette) -> gpui::Div {
     div().flex().items_center().gap_3().min_h(px(40.0)).px_3().py_1().hover(|s| s.bg(p.hover))
 }
@@ -607,7 +624,7 @@ fn header_row(columns: &[(&'static str, Option<f32>)], p: &Palette) -> AnyElemen
         .into_any_element()
 }
 
-/// 紙。1枚に1つの問い（承認を待つもの・今動かすもの・待ち・確かめたい用語）を置く。
+/// 紙。1枚に1つの問い（今動かすもの・待ち・確かめたい用語）を置く。
 fn paper(
     id: &'static str,
     title: &'static str,
@@ -650,7 +667,7 @@ fn paper(
                 .child(div().text_xs().text_color(p.accent).child(format!("{count}件"))),
         )
         .when_some(note, |d, note| d.child(div().flex_none().px_4().py_1().border_b_1().border_color(p.border.opacity(0.5)).text_xs().text_color(p.muted).child(note)))
-        // 見出しと行を同じ箱で横に送る。下段の狭い紙でも固定の列幅を保つ。
+        // 見出しと行を同じ箱で横に送る。狭い窓でも固定の列幅を保つ。
         .child(div().id(SharedString::from(format!("{id}-columns"))).flex().flex_col().flex_1().min_h_0().min_w_0().overflow_x_scroll().child(contents))
 }
 
@@ -676,15 +693,13 @@ impl Render for BoardWindow {
         let status = &snap.status;
         let updated = status.last_poll_at.as_deref().and_then(|t| t.get(11..16)).map(|t| format!("{t}に更新"));
 
-        // 理由の列は、幅のある上の欄では広く、左下の欄では件名に幅を譲る
-        let (wide_reason, tight_reason) = (WIDE_REASON_W, TIGHT_REASON_W);
-        let approvals: Vec<AnyElement> = snap.approvals.iter().map(|t| self.wide_row(t, true, tight_reason, &today, &p, cx)).collect();
-        let active: Vec<AnyElement> = snap.active.iter().map(|t| self.wide_row(t, false, wide_reason, &today, &p, cx)).collect();
+        let active: Vec<AnyElement> = snap.active.iter().map(|t| self.wide_row(t, REASON_W, &today, &p, cx)).collect();
         let waiting: Vec<AnyElement> = snap.waiting.iter().map(|t| self.narrow_row(t, &today, &p, cx)).collect();
         let terms: Vec<AnyElement> = snap.terms.iter().map(|t| self.term_row(t, &p, cx)).collect();
-        let columns = |reason_w: f32| [("件名", None), ("出どころ", Some(SOURCE_W)), ("期限", Some(DUE_W)), ("理由", Some(reason_w)), ("", Some(ACTIONS_W))];
-        let approvals_header = header_row(&[&[("種類", Some(KIND_W))][..], &columns(tight_reason)[..]].concat(), &p);
-        let active_header = header_row(&columns(wide_reason), &p);
+        let active_header = header_row(&[
+            ("種類", Some(KIND_W)), ("件名", None), ("出どころ", Some(SOURCE_W)),
+            ("期限", Some(DUE_W)), ("理由", Some(REASON_W)), ("", Some(ACTIONS_W)),
+        ], &p);
 
         // 全画面では窓の後ろに何も無いため、端末の窓と同じく壁紙を敷いてから色の面を重ねる
         let wallpaper = crate::app::render_backdrop(|board: &mut BoardWindow| &mut board.backdrop, self, window, cx);
@@ -735,13 +750,7 @@ impl Render for BoardWindow {
                 d.child(div().flex_none().px_4().py_2().border_b_1().border_color(p.border).bg(p.term_bg).text_sm().text_color(tone_color(tone, &p)).child(text))
             })
             .child(
-                div()
-                    .flex_1()
-                    .min_h_0()
-                    .flex()
-                    .flex_col()
-                    .gap_3()
-                    .p_3()
+                board_body()
                     .bg(p.term_bg)
                     .child(
                         paper(
@@ -749,7 +758,7 @@ impl Render for BoardWindow {
                             "今動かすもの",
                             snap.active.len(),
                             None,
-                            Some((active_header, table_min_width(false, wide_reason))),
+                            Some((active_header, table_min_width(REASON_W))),
                             active,
                             "今動かすものはありません",
                             &p,
@@ -757,47 +766,9 @@ impl Render for BoardWindow {
                         .flex_1(),
                     )
                     .child(
-                        div()
-                            .flex_1()
-                            .min_h_0()
-                            .flex()
-                            .gap_3()
-                            .child(
-                                paper(
-                                    "board-approvals",
-                                    "承認を待つもの",
-                                    snap.approvals.len(),
-                                    None,
-                                    Some((approvals_header, table_min_width(true, tight_reason))),
-                                    approvals,
-                                    "承認を待つものはありません",
-                                    &p,
-                                )
-                                .flex_1(),
-                            )
-                            .child(
-                                div()
-                                    .w(px(SIDE_W))
-                                    .flex_none()
-                                    .min_h_0()
-                                    .flex()
-                                    .flex_col()
-                                    .gap_3()
-                                    .child(paper("board-waiting", "待ち", snap.waiting.len(), None, None, waiting, "待ちのものはありません", &p).flex_none().h(relative(0.36)))
-                                    .child(
-                                        paper(
-                                            "board-terms",
-                                            "用語",
-                                            snap.terms.len(),
-                                            None,
-                                            None,
-                                            terms,
-                                            "確かめる用語はありません",
-                                            &p,
-                                        )
-                                        .flex_1(),
-                                    ),
-                            ),
+                        side_column()
+                            .child(paper("board-waiting", "待ち", snap.waiting.len(), None, None, waiting, "待ちのものはありません", &p).flex_none().h(relative(0.36)))
+                            .child(paper("board-terms", "用語", snap.terms.len(), None, None, terms, "確かめる用語はありません", &p).flex_1()),
                     ),
             )
             .when_some(self.toast.clone(), |d, (text, tone, _)| {
@@ -993,13 +964,51 @@ mod tests {
     }
 
     #[test]
-    fn every_open_state_has_actions_the_engine_allows() {
-        for state in [engine::PROPOSED, engine::DONE_SUGGESTED, engine::ACTIVE, engine::WAITING] {
-            assert_eq!(acts(state).len(), 2, "{state}");
-            for act in acts(state) {
-                assert!(engine::transition(act.action, state).is_some(), "{state} {}", act.action);
+    fn 一覧は横並びで高さを使い右列の幅と縦並びを維持する() {
+        let mut body = board_body();
+        assert_eq!(body.style().display, Some(gpui::Display::Flex));
+        assert_eq!(body.style().flex_direction, Some(gpui::FlexDirection::Row));
+        assert_eq!(body.style().flex_grow, Some(1.0));
+        assert_eq!(body.style().min_size.height, Some(px(0.0).into()));
+        let mut side = side_column();
+        assert_eq!(side.style().size.width, Some(px(SIDE_W).into()));
+        assert_eq!(side.style().flex_direction, Some(gpui::FlexDirection::Column));
+        assert_eq!(side.style().flex_grow, Some(0.0));
+        assert_eq!(side.style().flex_shrink, Some(0.0));
+    }
+
+    #[test]
+    fn 種類の列は完了の候補のみ表示し通常のタスクでは空にする() {
+        for key in ["inbox:slack:test_account_01:C1:1", "inbox:chatwork:1:2", "backlog:PROJ-1", "github:owner/repo#1", "manual:1"] {
+            let mut task = task(key, vec![]);
+            task.state = engine::DONE_SUGGESTED.into();
+            assert_eq!(task_kind(&task), "完了の候補");
+            for state in [engine::ACTIVE, engine::WAITING, engine::PROPOSED, engine::DONE, engine::DISMISSED] {
+                task.state = state.into();
+                assert_eq!(task_kind(&task), "");
             }
         }
-        assert!(acts(engine::DONE).is_empty());
+    }
+
+    #[test]
+    fn 状態と出どころに対応する操作を表示し会話のみ外す操作を追加する() {
+        for key in ["inbox:slack:test_account_01:C1:1.0", "inbox:chatwork:1:2", "backlog:PROJ-1", "github:owner/repo#1", "manual:1"] {
+            let mut task = task(key, vec![]);
+            for state in [engine::PROPOSED, engine::DONE_SUGGESTED, engine::ACTIVE, engine::WAITING, engine::DONE] {
+                task.state = state.into();
+                let expected = if state == engine::DONE { 0 } else if state == engine::ACTIVE && engine::is_chat_task(&task) { 3 } else { 2 };
+                assert_eq!(acts(&task).len(), expected, "{key} {state}");
+                for act in acts(&task) {
+                    assert!(engine::transition(act.action, state).is_some(), "{state} {}", act.action);
+                }
+                if state == engine::ACTIVE {
+                    assert_eq!(acts(&task).iter().any(|a| a.action == "dismiss"), engine::is_chat_task(&task));
+                    if engine::is_chat_task(&task) {
+                        let act = &acts(&task)[2];
+                        assert_eq!((act.action, act.label, act.icon, act.done), ("dismiss", "外す", "close", "一覧から外しました"));
+                    }
+                }
+            }
+        }
     }
 }
