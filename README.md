@@ -1,6 +1,6 @@
-# terp
+# Jarvis（旧称 terp）
 
-ターミナルを複数開いて、素早く切り替えるための macOS 用アプリ。左の一覧で開いているターミナルを確かめ、キー1つで切り替える。`claude`・`codex` などの CLI が、通常のターミナルと同じように動く。
+ターミナルを複数開いて素早く切り替え、残タスクを1枚の画面で決めるための macOS 用アプリ。アプリの表示名は Jarvis で、リポジトリ・実行ファイル・設定の置き場所の名前は terp のままである。左の一覧で開いているターミナルを確かめ、キー1つで切り替える。`claude`・`codex` などの CLI が、通常のターミナルと同じように動く。
 
 ![アイコン](build/icon.png)
 
@@ -23,6 +23,7 @@
 - ターミナルに出たファイルのパスをクリックしてタブで開き、指定された行・桁へ移る。フォルダは Finder で表示する。
 - テーマ・強調色・フォント・背景の透過とぼかしを設定ファイルで変える。Ghostty のテーマをそのまま読む。
 - 設定画面の「Ghostty から取り込む」で、テーマ・フォント・透過・余白・コントラスト・カーソルを差分の確認後に取り込む。
+- `⌘⇧K` の「タスクの画面」を別の窓で開き、Slack・GitHub・Backlog と手動のタスクから拾った残タスクを、承認・却下・完了・待ちのボタンで決める。
 - 設定でテーマを絞り込み、プレビューで比べて選ぶ。3つの質問から、手元の claude で好みのテーマを作る。
 
 ## 動かす
@@ -33,7 +34,7 @@ macOS（Apple Silicon）・Rust・Xcode が要る。本体は `terp-rs/` にあ�
 terp-rs/scripts/bundle.sh
 ```
 
-`terp-rs/target/release/bundle/terp.app` ができる。`/Applications/terp.app` が Rust 版（`local.terp.gpui`）なら、作った版をそこへ写す。写さないときは `TERP_INSTALL=0` を付ける。初めて入れるときは、できた `terp.app` を `/Applications` へ写す。
+`terp-rs/target/release/bundle/Jarvis.app` ができる。`/Applications/Jarvis.app` が同じバンドル ID（`local.terp.gpui`）なら、作った版をそこへ写す。旧名の `/Applications/terp.app` が同じバンドル ID なら、名前を `Jarvis.app` に変えてから写す。写さないときは `TERP_INSTALL=0` を付ける。初めて入れるときは、できた `Jarvis.app` を `/Applications` へ写す。
 
 手元の証明書「terp local signing」があればそれで署名し、無ければ ad-hoc 署名にする。ad-hoc 署名は作り直すたびに別のアプリとみなされ、macOS の許可を毎回求められる。
 
@@ -63,6 +64,28 @@ terp-rs/scripts/bundle.sh
 | `mainAgent` | タブの並びの隣のボタンで、プルダウンなしで起動するエージェントの `command`。書かなければ、見つかった最初のもの |
 
 ぼかしは macOS の非公開の関数（`CGSSetWindowBackgroundBlurRadius`）を呼んでいる。macOS の更新で使えなくなった場合は、ぼかしだけが無くなり、透過は残る。
+
+## タスクの画面
+
+`⌘⇧K` かメニューの「表示」→「タスクの画面」で開く。端末の窓とは別の窓で、別の画面に出したままにできる。閉じても取得は裏で続く。
+
+- 項目は work-inbox の常駐（Slack・GitHub・Backlog の自分宛ての項目を手元に集める道具）から60秒ごとに読む。担当の課題・レビューの依頼は規則で候補にし、会話は手元の `claude` が、依頼かどうかと片付いているかを判定する。
+- 候補は「承認を待つもの」に出る。承認すると「今動かすもの」へ移り、完了・待ちを行のボタンで決める。
+- 記録は `~/.local/state/jarvis/tasks.json`、手動のタスクは `~/.local/state/tasks/manual.md`、用語集は `~/.local/state/jarvis/glossary.md` に置く。
+- 以前の常駐（Python の Jarvis）が動いている間と、別の Jarvis が先に起動している間は、表示のみになる。
+
+work-inbox の常駐を Jarvis から起動するには、設定の `workInboxCommand` に起動のコマンドを書く。
+
+```json
+{
+  "workInboxCommand": ["/usr/bin/python3", "-I", "/path/to/work-inbox/core/server/cli.py", "serve"]
+}
+```
+
+- 常駐が止まっていれば、取得のたびに起動し直す。起動し直す間隔は30秒以上あける。
+- launchd などが先に常駐を動かしていれば、それを使い、重ねて起動しない。
+- Jarvis を終了すると、Jarvis が起動した常駐も止まる。Jarvis が異常終了したときは常駐が残り、次に起動した Jarvis がそれを使う。
+- 常駐の出力は work-inbox の状態の置き場所の `server.log` に足す。
 
 ## 設計
 
