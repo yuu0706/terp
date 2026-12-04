@@ -102,6 +102,8 @@ pub struct TextInput {
     multiline: bool,
     min_rows: usize,
     selecting: bool,
+    // 範囲を引いている間の最後のポインターの位置。欄の外で止めていても、そこへ向けて送り続ける
+    drag_position: Option<Point<Pixels>>,
     // 1行の欄で、左へ送っている幅。カーソルが欄の外へ出ないように描くたびに決める
     scroll_x: Pixels,
 }
@@ -130,6 +132,7 @@ impl TextInput {
             multiline: false,
             min_rows: 1,
             selecting: false,
+            drag_position: None,
             scroll_x: px(0.0),
         }
     }
@@ -244,12 +247,27 @@ impl TextInput {
 
     fn on_mouse_move(&mut self, event: &MouseMoveEvent, _: &mut Window, cx: &mut Context<Self>) {
         if self.selecting && event.pressed_button == Some(MouseButton::Left) {
-            self.select_to(self.index_for_position(event.position), cx);
+            self.drag_to(event.position, cx);
         }
+    }
+
+    fn drag_to(&mut self, position: Point<Pixels>, cx: &mut Context<Self>) {
+        self.drag_position = Some(position);
+        let index = self.index_for_position(position);
+        if index != self.cursor() {
+            self.select_to(index, cx);
+        }
+    }
+
+    /// 範囲を引いているポインターが、欄の左右の外にあるか。
+    fn dragging_outside(&self) -> Option<Point<Pixels>> {
+        let (position, bounds) = (self.drag_position?, self.last_bounds.as_ref()?);
+        (self.selecting && !self.multiline && (position.x < bounds.left() || position.x > bounds.right())).then_some(position)
     }
 
     fn on_mouse_up(&mut self, _: &MouseUpEvent, _: &mut Window, _: &mut Context<Self>) {
         self.selecting = false;
+        self.drag_position = None;
     }
 
     fn index_for_position(&self, position: Point<Pixels>) -> usize {
@@ -530,7 +548,8 @@ impl gpui::Element for TextElement {
             (row, l.x_for_index(i - s))
         };
         // 1行の欄は、カーソルが欄の中に入るように左右へ送る。欄より短い文は送らない
-        let scroll_x = if input.multiline || empty {
+        // フォーカスの無い欄は、文の先頭から見せる
+        let scroll_x = if input.multiline || empty || !input.focus.is_focused(window) {
             px(0.0)
         } else {
             let (x, width) = (locate(input.cursor()).1, bounds.size.width);
@@ -595,6 +614,20 @@ impl gpui::Element for TextElement {
             input.last_line_height = line_height;
             input.scroll_x = scroll_x;
         });
+        if self.input.read(cx).selecting {
+            // 欄の上の受け口は、ポインターが欄を出ると呼ばれない。引いている間は窓全体で追う
+            let input = self.input.clone();
+            window.on_mouse_event(move |event: &MouseMoveEvent, phase, _, cx| {
+                if phase == gpui::DispatchPhase::Bubble && event.pressed_button == Some(MouseButton::Left) {
+                    input.update(cx, |input, cx| input.drag_to(event.position, cx));
+                }
+            });
+            // 欄の外で止めている間も、送った分だけ先の文字へ範囲を広げる
+            if let Some(position) = self.input.read(cx).dragging_outside() {
+                let input = self.input.clone();
+                window.on_next_frame(move |_, cx| input.update(cx, |input, cx| input.drag_to(position, cx)));
+            }
+        }
     }
 }
 
