@@ -2384,7 +2384,8 @@ impl TerpApp {
         let hint = self.drop_hint.filter(|(id, _)| *id == pane_id).map(|(_, side)| side);
         let file = pane.active.and_then(|id| self.file_tab(id)).map(|t| t.editor.clone());
         let content: AnyElement = match pane.active.and_then(|id| self.session(id)) {
-            Some(session) => div().size_full().bg(p.term_bg).child(session.view.clone()).into_any_element(),
+            // 端末の中身は、その端末が変わったときだけ描き直す。ほかの端末の出力や上の帯の動きでは、前のフレームの絵を使い回す
+            Some(session) => div().size_full().bg(p.term_bg).child(gpui::AnyView::from(session.view.clone()).cached(gpui::StyleRefinement::default().size_full())).into_any_element(),
             None if file.is_some() => div().size_full().bg(p.term_bg).children(file).into_any_element(),
             None => div()
                 .flex_1()

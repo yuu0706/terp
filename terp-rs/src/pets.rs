@@ -75,6 +75,20 @@ pub struct Pets {
     _tick: Option<Task<()>>,
 }
 
+impl Pets {
+    // 画面に出る状態（位置は画素の半分の刻み、絵、絵のコマ）
+    fn shown(&self) -> Vec<(u64, i32, &'static str, usize)> {
+        let mut shown: Vec<_> = self.pets.iter().map(|(id, pet)| (*id, (pet.x * 2.0).round() as i32, pet.anim, pet.frame)).collect();
+        shown.sort_by_key(|s| s.0);
+        shown
+    }
+
+    // 跳ねている間は、高さが時刻で変わる
+    fn hopping(&self) -> bool {
+        self.pets.values().any(|pet| pet.hop_started.is_some())
+    }
+}
+
 impl Default for Pets {
     fn default() -> Self {
         Pets { pets: HashMap::new(), width: Rc::new(Cell::new(240.0)), kind: String::new(), seed: 0x9e3779b97f4a7c15, last: Instant::now(), _tick: None }
@@ -221,8 +235,12 @@ impl TerpApp {
                 loop {
                     cx.background_executor().timer(TICK).await;
                     if this.update_in(cx, |app, window, cx| {
+                        // 見た目が変わったときだけ描き直す。立ち止まっている間は、絵のコマが進むまで窓を描き直さない
+                        let (before, hopping) = (app.pets.shown(), app.pets.hopping());
                         app.update_pets(window, cx);
-                        cx.notify();
+                        if hopping || app.pets.shown() != before {
+                            cx.notify();
+                        }
                     })
                     .is_err()
                     {
