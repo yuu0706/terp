@@ -5,8 +5,10 @@
 
 pub mod engine;
 pub mod glossary;
+pub mod inbox;
 pub mod judge;
 pub mod rules;
+pub mod service;
 pub mod store;
 
 use serde_json::{Map, Value};

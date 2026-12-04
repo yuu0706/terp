@@ -200,6 +200,9 @@ pub fn apply_items(state: &mut State, items: &[Item], now: &str, oldest_chat_ts:
             enqueue_recheck(state, index, key, &open_items, &mut queued, now);
         }
     }
+    // 受け口の一覧から外れた会話の判定の記録は、もう使わないので捨てる
+    let present: HashSet<String> = items.iter().map(|it| text_of(it, "id")).collect();
+    state.judged.retain(|id, _| present.contains(id));
     // 判定を待つ間に fix された項目は、もう利用者が片付けたので判定しない。
     let fixed: HashSet<String> = items.iter().filter(|it| truthy(it, "fixed_at")).map(|it| text_of(it, "id")).collect();
     state.judge_queue.retain(|q| !fixed.contains(&q.item_id));
@@ -234,7 +237,9 @@ fn propose_new(state: &mut State, key: &str, open_items: &[&Item], newest: &str,
         return 1;
     }
     for (it, verdict, _) in &decided {
-        if *verdict == Verdict::Judge && queued.insert(text_of(it, "id")) {
+        let id = text_of(it, "id");
+        // 依頼でないと判定した会話は、新しい動きがあるまで判定し直さない
+        if *verdict == Verdict::Judge && state.judged.get(&id) != Some(&item_ts(it)) && queued.insert(id) {
             enqueue(state, it, key, now, None, None);
         }
     }
@@ -375,6 +380,8 @@ pub fn apply_judgements(state: &mut State, results: &HashMap<String, Judgement>,
                 seen_ts: Some(item_ts(it)),
             };
             add_task(state, new, now);
+        } else if decided_by == "ai" && !r.is_task {
+            state.judged.insert(q.item_id.clone(), item_ts(&q.item));
         }
     }
     state.judge_queue = remaining;
@@ -672,6 +679,22 @@ mod tests {
         assert_eq!(state.tasks.len(), 2);
         assert_eq!((state.tasks[1].decided_by.as_str(), state.tasks[1].title.as_str()), ("rule", "どう？"));
         assert!(state.judge_queue.is_empty());
+    }
+
+    #[test]
+    fn chat_judged_as_not_a_task_is_not_judged_again_until_it_moves() {
+        let mut state = State::default();
+        let a = dm("雑談です", 1);
+        apply_checked(&mut state, &[a.clone()]);
+        judge(&mut state, &[(&a, judged(false, "", "雑談", false))], 3);
+        assert!(state.tasks.is_empty());
+        apply_checked(&mut state, &[a.clone()]);
+        assert!(state.judge_queue.is_empty());
+        apply_checked(&mut state, &[moved(&a)]);
+        assert_eq!(state.judge_queue.len(), 1);
+        judge(&mut state, &[(&a, judged(false, "", "雑談", false))], 3);
+        apply_checked(&mut state, &[]);
+        assert!(state.judged.is_empty());
     }
 
     #[test]

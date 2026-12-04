@@ -84,6 +84,18 @@ pub fn ask(feature: &str, model: &str, system: &str, prompt: &str) -> Result<Str
 }
 
 pub fn ask_within(feature: &str, model: &str, system: &str, prompt: &str, timeout: Duration) -> Result<String, String> {
+    let (text, usage) = run_claude(model, system, prompt, timeout)?;
+    record(feature, &usage);
+    Ok(text)
+}
+
+/// 使用量を「AI の手伝い」の1日の上限に数えずに呼ぶ。残タスクの判定は裏で定期に動くため、
+/// 数えると、利用者が自分で押して使う手伝い（題名・コミットメッセージ）が上限で止まる。
+pub fn ask_uncounted(model: &str, system: &str, prompt: &str, timeout: Duration) -> Result<String, String> {
+    run_claude(model, system, prompt, timeout).map(|(text, _)| text)
+}
+
+fn run_claude(model: &str, system: &str, prompt: &str, timeout: Duration) -> Result<(String, Value), String> {
     let env = crate::git::login_env();
     let path = env.get("PATH").cloned().unwrap_or_default();
     let claude = path.split(':').map(|d| Path::new(d).join("claude")).find(|p| p.is_file()).ok_or("claude が見つかりません")?;
@@ -112,8 +124,7 @@ pub fn ask_within(feature: &str, model: &str, system: &str, prompt: &str, timeou
         return Err("claude が答えを返せませんでした".into());
     }
     let text = envelope.get("result").and_then(Value::as_str).ok_or("claude の返答に result がありません")?.trim().to_string();
-    record(feature, envelope.get("usage").unwrap_or(&Value::Null));
-    Ok(text)
+    Ok((text, envelope.get("usage").cloned().unwrap_or(Value::Null)))
 }
 
 // 返答の最初の行から、「題名:」などの前置きと囲みを外す

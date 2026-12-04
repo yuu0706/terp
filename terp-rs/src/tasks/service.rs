@@ -1,0 +1,456 @@
+// 残タスクの定期の取得と、画面からの決定の窓口。
+// 状態ファイルの書き手は1つに保つ。以前の常駐（Python の Jarvis）が動いている間は、
+// このアプリは状態ファイルを読むのみにし、止まってから書き手を引き継ぐ。
+use super::engine::{self, DecideError};
+use super::glossary::{self, Glossary};
+use super::store::{State, Store, Task, TermEntry};
+use super::{Date, Item, inbox, judge, now_iso, now_ts, rules};
+use std::collections::HashSet;
+use std::path::PathBuf;
+use std::sync::Mutex;
+use std::time::Duration;
+
+#[derive(Clone, Debug)]
+pub struct TasksConfig {
+    pub poll_interval_sec: u64,
+    /// 最新の動きがこの日数より古い会話は、新しい候補にしない
+    pub chat_max_age_days: u64,
+    pub state_dir: PathBuf,
+    pub inbox_state_dir: PathBuf,
+    pub manual_file: PathBuf,
+    pub glossary_file: PathBuf,
+    pub judge_enabled: bool,
+    pub judge_batch_size: usize,
+    pub judge_max_wait_sec: f64,
+    pub judge_max_attempts: u32,
+    pub judge_model: String,
+    pub judge_timeout_sec: u64,
+}
+
+impl Default for TasksConfig {
+    fn default() -> Self {
+        let state = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default().join(".local/state");
+        TasksConfig {
+            poll_interval_sec: 60,
+            chat_max_age_days: 14,
+            state_dir: state.join("jarvis"),
+            inbox_state_dir: state.join("work-inbox"),
+            manual_file: state.join("tasks/manual.md"),
+            glossary_file: state.join("jarvis/glossary.md"),
+            judge_enabled: true,
+            judge_batch_size: 5,
+            judge_max_wait_sec: 600.0,
+            judge_max_attempts: 3,
+            judge_model: "haiku".into(),
+            judge_timeout_sec: 120,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Status {
+    pub last_poll_at: Option<String>,
+    pub inbox_error: Option<String>,
+    pub judge_error: Option<String>,
+    pub store_error: Option<String>,
+    pub manual_error: Option<String>,
+    pub glossary_error: Option<String>,
+    /// 以前の常駐が動いていて、このアプリは読むのみ
+    pub read_only: bool,
+    pub judge_queue: usize,
+}
+
+/// 画面に出す一式
+#[derive(Clone, Debug, Default)]
+pub struct Snapshot {
+    /// 候補と完了の候補
+    pub approvals: Vec<Task>,
+    pub active: Vec<Task>,
+    pub waiting: Vec<Task>,
+    pub terms: Vec<TermEntry>,
+    pub status: Status,
+}
+
+#[derive(Debug, PartialEq)]
+pub enum ServiceError {
+    Decide(DecideError),
+    ReadOnly,
+    Store(String),
+}
+
+struct Inner {
+    state: Option<State>,
+    status: Status,
+    glossary: Glossary,
+}
+
+pub struct Service {
+    cfg: TasksConfig,
+    store: Store,
+    inner: Mutex<Inner>,
+}
+
+/// claude を呼ぶ関数。(system, prompt) を受けて返答の本文を返す。試験で差し替える。
+pub type Ask<'a> = &'a dyn Fn(&str, &str) -> Result<String, String>;
+
+impl Service {
+    pub fn new(cfg: TasksConfig) -> Service {
+        let store = Store::new(cfg.state_dir.clone());
+        let service = Service { cfg, store, inner: Mutex::new(Inner { state: None, status: Status::default(), glossary: Glossary::new() }) };
+        let read_only = service.legacy_running();
+        service.reload(&mut service.inner.lock().unwrap(), read_only);
+        service
+    }
+
+    pub fn config(&self) -> &TasksConfig {
+        &self.cfg
+    }
+
+    /// 以前の常駐が動いているか。常駐は起動ごとに server.json へ自分の pid を書く。
+    fn legacy_running(&self) -> bool {
+        inbox::read_server(&self.cfg.state_dir).is_some()
+    }
+
+    /// 状態ファイルを読み直す。読めないときは、壊れた状態を空で上書きしないよう、読めるまで書き込みを止める。
+    fn reload(&self, inner: &mut Inner, read_only: bool) {
+        inner.status.read_only = read_only;
+        match self.store.load() {
+            Ok(mut state) => {
+                inner.status.store_error = None;
+                if !read_only && engine::migrate(&mut state, Date::today()) > 0 {
+                    inner.status.store_error = self.store.save(&state).err();
+                }
+                inner.state = Some(state);
+            }
+            Err(e) => {
+                inner.state = None;
+                inner.status.store_error = Some(e);
+            }
+        }
+    }
+
+    fn save(&self, inner: &mut Inner) {
+        if let Some(state) = &inner.state {
+            inner.status.store_error = self.store.save(state).err();
+        }
+    }
+
+    /// 1回分の取得。受け口の項目・手動のタスク・用語集を読んで状態へ反映し、時機なら AI に判定させる。
+    pub fn poll_once(&self, ask: Ask) {
+        let read_only = self.legacy_running();
+        {
+            let mut inner = self.inner.lock().unwrap();
+            // 読むのみの間は、以前の常駐が書いた最新を映す。書き手を引き継ぐ回と、読めなかった後も読み直す。
+            if read_only || inner.status.read_only || inner.state.is_none() {
+                self.reload(&mut inner, read_only);
+            }
+            if read_only || inner.state.is_none() {
+                inner.status.last_poll_at = Some(now_iso());
+                return;
+            }
+        }
+        let now = now_iso();
+        let items = inbox::fetch_items(&self.cfg.inbox_state_dir, Duration::from_secs(20));
+        let manual = match std::fs::read_to_string(&self.cfg.manual_file) {
+            Ok(body) => Ok(rules::parse_manual(&body)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+            Err(e) => Err(format!("手動のタスクを読めません: {}", e.kind())),
+        };
+        let book = glossary::load(&self.cfg.glossary_file);
+        let batch: Vec<Item> = {
+            let mut guard = self.inner.lock().unwrap();
+            let inner = &mut *guard;
+            let Some(state) = inner.state.as_mut() else { return };
+            match book {
+                Ok(book) => {
+                    engine::prune_terms(state, &book.keys().cloned().collect());
+                    inner.glossary = book;
+                    inner.status.glossary_error = None;
+                }
+                Err(e) => inner.status.glossary_error = Some(e),
+            }
+            match &items {
+                Ok(items) => {
+                    let oldest = now_ts() - (self.cfg.chat_max_age_days * 86400) as f64;
+                    engine::apply_items(state, items, &now, Some(oldest), self.cfg.judge_enabled);
+                    inner.status.inbox_error = None;
+                }
+                Err(e) => inner.status.inbox_error = Some(e.clone()),
+            }
+            match &manual {
+                Ok(entries) => {
+                    engine::apply_manual(state, entries, &now);
+                    inner.status.manual_error = None;
+                }
+                Err(e) => inner.status.manual_error = Some(e.clone()),
+            }
+            inner.status.last_poll_at = Some(now.clone());
+            let due = engine::judge_due(state, self.cfg.judge_enabled, self.cfg.judge_batch_size, self.cfg.judge_max_wait_sec, now_ts());
+            let batch = if due { state.judge_queue.iter().take(self.cfg.judge_batch_size).map(|q| q.item.clone()).collect() } else { Vec::new() };
+            self.save(inner);
+            batch
+        };
+        if !batch.is_empty() {
+            self.judge(&batch, ask);
+        }
+    }
+
+    fn judge(&self, batch: &[Item], ask: Ask) {
+        let refs: Vec<&Item> = batch.iter().collect();
+        let ids: HashSet<String> = batch.iter().map(|it| super::text_of(it, "id")).collect();
+        let texts: Vec<&str> = batch.iter().map(|it| rules::item_text(it)).collect();
+        let relevant = glossary::relevant(&self.inner.lock().unwrap().glossary, &texts);
+        // claude の応答は数十秒かかるため、状態の鍵を持たずに呼ぶ
+        let answered = ask(judge::SYSTEM_PROMPT, &judge::build_input(&refs, Date::today(), &relevant)).and_then(|body| judge::parse_result(&body, &ids));
+        let mut guard = self.inner.lock().unwrap();
+        let inner = &mut *guard;
+        let Some(state) = inner.state.as_mut() else { return };
+        let (results, error) = match answered {
+            Ok(results) => (results, None),
+            Err(e) => (Default::default(), Some(e)),
+        };
+        // 今回の分だけに結果を当てる。当てていない残りは、試行の回数を増やさずに列へ戻す
+        let (head, rest): (Vec<_>, Vec<_>) = std::mem::take(&mut state.judge_queue).into_iter().partition(|q| ids.contains(&q.item_id));
+        state.judge_queue = head;
+        engine::apply_judgements(state, &results, &now_iso(), self.cfg.judge_max_attempts, &inner.glossary.keys().cloned().collect());
+        state.judge_queue.extend(rest);
+        inner.status.judge_error = error;
+        self.save(inner);
+    }
+
+    /// 画面からの決定。expected は押した時点で画面に出ていた状態で、違っていれば反映しない。
+    pub fn decide(&self, task_id: &str, action: &str, expected: Option<&str>) -> Result<Task, ServiceError> {
+        let mut guard = self.inner.lock().unwrap();
+        let inner = &mut *guard;
+        if inner.status.read_only {
+            return Err(ServiceError::ReadOnly);
+        }
+        let Some(state) = inner.state.as_mut() else {
+            return Err(ServiceError::Store(inner.status.store_error.clone().unwrap_or_default()));
+        };
+        let task = engine::decide(state, task_id, action, expected, &now_iso()).map_err(ServiceError::Decide)?;
+        self.save(inner);
+        match &inner.status.store_error {
+            Some(e) => Err(ServiceError::Store(e.clone())),
+            None => Ok(task),
+        }
+    }
+
+    pub fn snapshot(&self) -> Snapshot {
+        let inner = self.inner.lock().unwrap();
+        let mut status = inner.status.clone();
+        let Some(state) = &inner.state else { return Snapshot { status, ..Default::default() } };
+        status.judge_queue = state.judge_queue.len();
+        let pick = |states: &[&str]| engine::sorted(state, states).into_iter().cloned().collect();
+        Snapshot {
+            approvals: pick(&[engine::PROPOSED, engine::DONE_SUGGESTED]),
+            active: pick(&[engine::ACTIVE]),
+            waiting: pick(&[engine::WAITING]),
+            terms: engine::pending_terms(state).into_iter().cloned().collect(),
+            status,
+        }
+    }
+}
+
+/// 残タスクの判定に使う claude の呼び出し。
+pub fn ask_claude(model: &str, timeout_sec: u64) -> impl Fn(&str, &str) -> Result<String, String> + '_ {
+    move |system, prompt| crate::assist::ask_uncounted(model, system, prompt, Duration::from_secs(timeout_sec))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tasks::inbox::tests::{fake_inbox, temp_dir};
+    use serde_json::json;
+    use std::cell::RefCell;
+    use std::sync::Arc;
+
+    struct Bench {
+        service: Service,
+        root: PathBuf,
+        body: Arc<Mutex<String>>,
+    }
+
+    fn bench(name: &str, state_file: Option<&str>) -> Bench {
+        let root = temp_dir(&format!("service-{name}"));
+        let (state_dir, inbox_dir) = (root.join("jarvis"), root.join("inbox"));
+        std::fs::create_dir_all(&state_dir).unwrap();
+        std::fs::create_dir_all(&inbox_dir).unwrap();
+        if let Some(text) = state_file {
+            std::fs::write(state_dir.join("tasks.json"), text).unwrap();
+        }
+        let body = Arc::new(Mutex::new("[]".to_string()));
+        fake_inbox(&inbox_dir, body.clone());
+        let cfg = TasksConfig {
+            glossary_file: state_dir.join("glossary.md"),
+            manual_file: root.join("manual.md"),
+            state_dir,
+            inbox_state_dir: inbox_dir,
+            judge_batch_size: 2,
+            ..Default::default()
+        };
+        Bench { service: Service::new(cfg), root, body }
+    }
+
+    fn fresh_ts() -> String {
+        format!("{}.000100", now_ts() as i64 - 60)
+    }
+
+    fn chat(id: &str, kind: &str, body: &str) -> serde_json::Value {
+        json!({"id": id, "source": "slack", "kind": kind, "text": body, "latest_text": body, "latest_ts": fresh_ts()})
+    }
+
+    fn no_ai(_: &str, _: &str) -> Result<String, String> {
+        panic!("この試験では AI を呼ばない")
+    }
+
+    fn saved(b: &Bench) -> State {
+        Store::new(b.root.join("jarvis")).load().unwrap()
+    }
+
+    #[test]
+    fn poll_proposes_from_inbox_and_manual_and_saves() {
+        let b = bench("poll", None);
+        *b.body.lock().unwrap() = json!([{"id": "github:work:owner/repo#12:assigned", "source": "github", "kind": "assigned",
+            "repo": "owner/repo", "number": 12, "title": "検索の速度を直す", "latest_ts": fresh_ts()}])
+        .to_string();
+        std::fs::write(b.root.join("manual.md"), "- [ ] 見積もりの返事を送る\n").unwrap();
+        b.service.poll_once(&no_ai);
+        let snap = b.service.snapshot();
+        assert_eq!(snap.approvals.iter().map(|t| t.title.as_str()).collect::<Vec<_>>(), vec!["検索の速度を直す"]);
+        assert_eq!(snap.active.iter().map(|t| t.title.as_str()).collect::<Vec<_>>(), vec!["見積もりの返事を送る"]);
+        assert!(snap.status.inbox_error.is_none() && snap.status.last_poll_at.is_some() && !snap.status.read_only);
+        assert_eq!(saved(&b).tasks.len(), 2);
+        let id = snap.approvals[0].id.clone();
+        assert_eq!(b.service.decide(&id, "approve", Some(engine::PROPOSED)).unwrap().state, engine::ACTIVE);
+        assert_eq!(b.service.decide(&id, "approve", Some(engine::PROPOSED)), Err(ServiceError::Decide(DecideError::Stale)));
+        assert_eq!(saved(&b).tasks.iter().filter(|t| t.state == engine::ACTIVE).count(), 2);
+        let _ = std::fs::remove_dir_all(&b.root);
+    }
+
+    #[test]
+    fn chat_is_judged_in_batches_and_done_ones_are_hidden() {
+        let b = bench("judge", None);
+        let ids = ["slack:example:D1:1.000101", "slack:example:D1:1.000102", "slack:example:C1:1.000103"];
+        *b.body.lock().unwrap() =
+            json!([chat(ids[0], "dm", "例の件どうなりました"), chat(ids[1], "dm", "雑談です"), chat(ids[2], "mention", "資料の確認をお願いします")]).to_string();
+        std::fs::write(b.root.join("jarvis/glossary.md"), "| 用語 | 意味 |\n| --- | --- |\n| 例の件 | 見積もりの相談 |\n").unwrap();
+        let prompts = RefCell::new(Vec::new());
+        let ask = |system: &str, prompt: &str| {
+            assert_eq!(system, judge::SYSTEM_PROMPT);
+            prompts.borrow_mut().push(prompt.to_string());
+            Ok(json!([{"id": ids[0], "is_task": true, "title": "状況を返す", "reason": "質問", "done": false},
+                {"id": ids[1], "is_task": false}, {"id": ids[2], "is_task": true, "title": "資料を確認する", "done": true}])
+            .to_string())
+        };
+        b.service.poll_once(&ask); // 3件のうち2件を判定する
+        assert_eq!(prompts.borrow().len(), 1);
+        assert!(prompts.borrow()[0].contains(r#""meaning":"見積もりの相談""#) && !prompts.borrow()[0].contains(ids[2]));
+        let snap = b.service.snapshot();
+        assert_eq!(snap.approvals.iter().map(|t| (t.title.as_str(), t.decided_by.as_str())).collect::<Vec<_>>(), vec![("状況を返す", "ai")]);
+        assert_eq!(snap.status.judge_queue, 1);
+        // 残りの1件は、待ち時間が過ぎるまで判定しない
+        b.service.poll_once(&ask);
+        assert_eq!(prompts.borrow().len(), 1);
+        let _ = std::fs::remove_dir_all(&b.root);
+    }
+
+    #[test]
+    fn failed_judgement_is_kept_for_retry() {
+        let b = bench("judge-fail", None);
+        *b.body.lock().unwrap() = json!([chat("slack:example:D1:1.000101", "dm", "例の件"), chat("slack:example:D1:1.000102", "dm", "どう？")]).to_string();
+        b.service.poll_once(&|_, _| Err("claude の実行に失敗しました".into()));
+        let snap = b.service.snapshot();
+        assert_eq!((snap.status.judge_error.as_deref(), snap.status.judge_queue), (Some("claude の実行に失敗しました"), 2));
+        assert!(snap.approvals.is_empty());
+        assert!(saved(&b).judge_queue.iter().all(|q| q.attempts == 1));
+        let _ = std::fs::remove_dir_all(&b.root);
+    }
+
+    #[test]
+    fn while_the_old_daemon_runs_the_file_is_only_read() {
+        let b = bench("readonly", None);
+        let state_dir = b.root.join("jarvis");
+        // 以前の常駐が動いている印（生きている pid の server.json）
+        std::fs::write(state_dir.join("server.json"), format!(r#"{{"port": 1, "pid": {}, "token": "x"}}"#, std::process::id())).unwrap();
+        let old = r#"{"version": 1, "tasks": [{"id": "t1", "key": "backlog:PROJ-1", "state": "proposed", "title": "設定",
+            "sources": [], "due": null, "reason": "担当の課題", "decided_by": "rule", "created_at": "a", "updated_at": "b"}], "judge_queue": [], "next_id": 2}"#;
+        std::fs::write(state_dir.join("tasks.json"), old).unwrap();
+        *b.body.lock().unwrap() = json!([chat("slack:example:C1:1.000103", "mention", "資料の確認をお願いします")]).to_string();
+        b.service.poll_once(&no_ai);
+        let snap = b.service.snapshot();
+        assert!(snap.status.read_only);
+        assert_eq!(snap.approvals.iter().map(|t| t.id.as_str()).collect::<Vec<_>>(), vec!["t1"]);
+        assert_eq!(b.service.decide("t1", "approve", None), Err(ServiceError::ReadOnly));
+        assert_eq!(std::fs::read_to_string(state_dir.join("tasks.json")).unwrap(), old);
+        // 以前の常駐が止まると、次の回から書き手を引き継ぐ
+        std::fs::remove_file(state_dir.join("server.json")).unwrap();
+        b.service.poll_once(&no_ai);
+        let snap = b.service.snapshot();
+        assert!(!snap.status.read_only);
+        assert_eq!(b.service.decide("t1", "approve", None).unwrap().state, engine::ACTIVE);
+        assert_eq!(saved(&b).version, crate::tasks::store::STATE_VERSION);
+        let _ = std::fs::remove_dir_all(&b.root);
+    }
+
+    #[test]
+    fn broken_state_file_stops_writing_until_it_is_readable() {
+        let b = bench("broken", Some("{ 壊れた"));
+        b.service.poll_once(&no_ai);
+        let snap = b.service.snapshot();
+        assert!(snap.status.store_error.is_some() && snap.approvals.is_empty());
+        assert!(matches!(b.service.decide("t1", "approve", None), Err(ServiceError::Store(_))));
+        assert_eq!(std::fs::read_to_string(b.root.join("jarvis/tasks.json")).unwrap(), "{ 壊れた");
+        std::fs::write(b.root.join("jarvis/tasks.json"), r#"{"tasks": []}"#).unwrap();
+        b.service.poll_once(&no_ai);
+        assert!(b.service.snapshot().status.store_error.is_none());
+        let _ = std::fs::remove_dir_all(&b.root);
+    }
+
+    #[test]
+    fn stopped_inbox_keeps_tasks_and_reports_the_error() {
+        let b = bench("inbox-down", None);
+        *b.body.lock().unwrap() = json!([{"id": "backlog:x:PROJ-1", "source": "backlog", "kind": "assigned", "issue_key": "PROJ-1", "title": "設定"}]).to_string();
+        b.service.poll_once(&no_ai);
+        std::fs::remove_file(b.root.join("inbox/server.json")).unwrap();
+        b.service.poll_once(&no_ai);
+        let snap = b.service.snapshot();
+        assert!(snap.status.inbox_error.as_deref().unwrap().contains("常駐が止まっています"));
+        assert_eq!(snap.approvals.len(), 1);
+        let _ = std::fs::remove_dir_all(&b.root);
+    }
+
+    /// 手元の受け口を実際に読み、空の状態へ反映した件数を見る。状態ファイルは一時の場所に書き、AI は呼ばない。
+    /// `cargo test real_inbox -- --ignored --nocapture` で回す。
+    #[test]
+    #[ignore]
+    fn real_inbox_dry_run() {
+        let root = temp_dir("service-real");
+        let cfg = TasksConfig { state_dir: root.join("jarvis"), judge_enabled: false, ..Default::default() };
+        let service = Service::new(cfg);
+        service.poll_once(&no_ai);
+        let snap = service.snapshot();
+        println!("approvals={} active={} waiting={} queue={} status={:?}", snap.approvals.len(), snap.active.len(), snap.waiting.len(), snap.status.judge_queue, snap.status);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// 見本の文を本物の claude に判定させる。`cargo test real_claude -- --ignored --nocapture` で回す。
+    #[test]
+    #[ignore]
+    fn real_claude_judges_samples() {
+        let b = bench("real-claude", None);
+        let ids = ["slack:example:C1:1.000101", "slack:example:D1:1.000102"];
+        let mut done = chat(ids[0], "mention", "@test_user_02 見積もりの資料の確認をお願いします");
+        done["latest_text"] = json!("確認しました。問題ありませんでした");
+        *b.body.lock().unwrap() = json!([done, chat(ids[1], "dm", "来週の打ち合わせの日程を教えてもらえますか")]).to_string();
+        b.service.poll_once(&ask_claude("haiku", 120));
+        let snap = b.service.snapshot();
+        println!("judge_error={:?} approvals={:?}", snap.status.judge_error, snap.approvals.iter().map(|t| (&t.title, &t.reason)).collect::<Vec<_>>());
+        let all = saved(&b);
+        println!("all={:?}", all.tasks.iter().map(|t| (&t.state, &t.title, &t.reason)).collect::<Vec<_>>());
+        assert!(snap.status.judge_error.is_none());
+        assert_eq!(all.tasks.iter().filter(|t| t.state == engine::DISMISSED && t.reason == engine::DONE_INFERRED_REASON).count(), 1);
+        assert_eq!(snap.approvals.len(), 1);
+        let _ = std::fs::remove_dir_all(&b.root);
+    }
+}

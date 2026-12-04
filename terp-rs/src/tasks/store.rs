@@ -116,13 +116,16 @@ pub struct State {
     pub next_id: u64,
     #[serde(default)]
     pub terms: BTreeMap<String, TermEntry>,
+    /// AI が依頼でないと判定した会話（項目の id → 判定したときの最新の ts）。新しい動きがあるまで判定し直さない
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub judged: BTreeMap<String, String>,
     #[serde(flatten)]
     pub extra: Map<String, Value>,
 }
 
 impl Default for State {
     fn default() -> Self {
-        State { version: STATE_VERSION, tasks: Vec::new(), judge_queue: Vec::new(), next_id: 1, terms: BTreeMap::new(), extra: Map::new() }
+        State { version: STATE_VERSION, tasks: Vec::new(), judge_queue: Vec::new(), next_id: 1, terms: BTreeMap::new(), judged: BTreeMap::new(), extra: Map::new() }
     }
 }
 
