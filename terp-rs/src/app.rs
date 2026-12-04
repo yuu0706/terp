@@ -2385,8 +2385,9 @@ impl TerpApp {
         let file = pane.active.and_then(|id| self.file_tab(id)).map(|t| t.editor.clone());
         let content: AnyElement = match pane.active.and_then(|id| self.session(id)) {
             // 端末の中身は、その端末が変わったときだけ描き直す。ほかの端末の出力や上の帯の動きでは、前のフレームの絵を使い回す
-            Some(session) => div().size_full().bg(p.term_bg).child(gpui::AnyView::from(session.view.clone()).cached(gpui::StyleRefinement::default().size_full())).into_any_element(),
-            None if file.is_some() => div().size_full().bg(p.term_bg).children(file).into_any_element(),
+            // 地の色は外側の面が塗っている。ここでも塗ると半透明が二重になり、枠の中だけ透けなくなる
+            Some(session) => div().size_full().child(gpui::AnyView::from(session.view.clone()).cached(gpui::StyleRefinement::default().size_full())).into_any_element(),
+            None if file.is_some() => div().size_full().children(file).into_any_element(),
             None => div()
                 .flex_1()
                 .flex()
@@ -2394,7 +2395,6 @@ impl TerpApp {
                 .items_center()
                 .justify_center()
                 .gap_2()
-                .bg(p.term_bg)
                 .text_color(p.muted)
                 .child("このワークスペースにターミナルはありません")
                 .child(
