@@ -6,7 +6,7 @@ use std::sync::LazyLock;
 
 static SPACES_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\s+").expect("空白の正規表現"));
 
-pub const TEMPLATE: &str = "# 業務用語の意味\n\nJarvis の AI の判定に渡す、業務用語の意味の表です。タスクの画面の「意味を確かめたい用語」で意味を入力すると、ここに1行足されます。手で書き換えても構いません。\n\n| 用語 | 意味 |\n| --- | --- |\n";
+pub const TEMPLATE: &str = "# 業務用語の意味\n\nJarvis の AI の判定に渡す、業務用語の意味の表です。タスクの画面の「用語」で意味を入力すると、ここに1行足されます。手で書き換えても構いません。\n\n| 用語 | 意味 |\n| --- | --- |\n";
 
 /// 正規化した用語 → (用語, 意味)
 pub type Glossary = BTreeMap<String, (String, String)>;

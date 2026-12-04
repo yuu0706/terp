@@ -1,4 +1,4 @@
-// 残タスクの画面。承認を待つもの・今動かすもの・待ち・意味を確かめたい用語を1枚に出し、行のボタンで決める。
+// 残タスクの画面。承認を待つもの・今動かすもの・待ち・用語を1枚に出し、行のボタンで決める。
 // 端末の窓とは別の窓にし、別の画面に出したままにできる。閉じても取得は裏で続く。
 use crate::app::{Palette, TerpApp};
 use crate::tasks::Date;
@@ -70,6 +70,8 @@ pub struct BoardWindow {
     // 確かめたい用語ごとの、意味の入力欄。鍵は用語
     term_inputs: HashMap<String, (Entity<TextInput>, Subscription)>,
     focus: FocusHandle,
+    // 窓に掛けてある背景の種類。設定で透過が変わったら掛け直す
+    background: Option<gpui::WindowBackgroundAppearance>,
     // 文字の範囲の選択。1つの欄の中で選ぶ
     selection: Option<Selection>,
 }
@@ -174,7 +176,7 @@ fn banner_text(snapshot: &Snapshot) -> Option<(String, Tone)> {
 
 impl BoardWindow {
     pub fn new(service: Arc<Service>, cx: &mut Context<Self>) -> Self {
-        let mut board = BoardWindow { snapshot: service.snapshot(), service, toast: None, term_inputs: HashMap::new(), focus: cx.focus_handle(), selection: None };
+        let mut board = BoardWindow { snapshot: service.snapshot(), service, toast: None, term_inputs: HashMap::new(), focus: cx.focus_handle(), background: None, selection: None };
         board.sync_term_inputs(cx);
         board
     }
@@ -539,9 +541,14 @@ fn tone_color(tone: Tone, p: &Palette) -> Hsla {
 }
 
 impl Render for BoardWindow {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = crate::app::palette(cx);
         let font = cx.global::<crate::appearance::Appearance>().font.clone();
+        let background = crate::app::background_appearance(cx);
+        if self.background != Some(background) {
+            self.background = Some(background);
+            window.set_background_appearance(background);
+        }
         let today = Date::today().iso();
         let snap = self.snapshot.clone();
         let status = &snap.status;
@@ -561,7 +568,8 @@ impl Render for BoardWindow {
             .size_full()
             .flex()
             .flex_col()
-            .bg(p.solid_bg)
+            // 端末の面と同じ色と透け方にする
+            .bg(p.term_bg)
             .text_color(p.text)
             .font_family(font.family)
             .key_context("TaskBoard")
@@ -630,12 +638,12 @@ impl Render for BoardWindow {
                                     .child(
                                         paper(
                                             "board-terms",
-                                            "意味を確かめたい用語",
+                                            "用語",
                                             snap.terms.len(),
-                                            Some("登録した意味は、AI の判定に使われます。"),
+                                            None,
                                             None,
                                             terms,
-                                            "確かめたい用語はありません",
+                                            "確かめる用語はありません",
                                             &p,
                                         )
                                         .flex_1(),
@@ -675,6 +683,8 @@ impl TerpApp {
             titlebar: Some(TitlebarOptions { title: Some("タスク".into()), appears_transparent: true, traffic_light_position: Some(point(px(12.0), px(12.0))) }),
             kind: WindowKind::Normal,
             display_id,
+            // 透過とぼかしは、端末の窓と同じ設定に従う
+            window_background: crate::app::background_appearance(cx),
             window_min_size: Some(size(px(960.0), px(560.0))),
             ..Default::default()
         };
@@ -687,6 +697,7 @@ impl TerpApp {
                 remember(&back, w, cx, true);
                 true
             });
+            w.on_next_frame(|_, cx| crate::app::apply_blur(cx));
             cx.new(|cx| {
                 let back = app.clone();
                 cx.observe_window_bounds(w, move |_: &mut BoardWindow, w, cx| remember(&back, w, cx, false)).detach();
