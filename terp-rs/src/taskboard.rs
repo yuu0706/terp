@@ -29,12 +29,14 @@ const WAITING_ACTIONS_W: f32 = 224.0;
 // リンクの種類の字の幅（最も長い「本文に出てくる課題」に合わせる）
 const LINK_KIND_W: f32 = 112.0;
 const SIDE_W: f32 = 380.0;
-const REASON_W: f32 = 150.0;
+const REASON_W: f32 = 220.0;
+// 行のカードの左右の余白と、カード同士の間隔
+const CARD_GAP: f32 = 8.0;
 const TITLE_MIN_W: f32 = 180.0;
 
 fn table_min_width(reason_w: f32) -> f32 {
     // gap_3 は列間 12、px_3 は左右それぞれ 12。
-    TITLE_MIN_W + KIND_W + SOURCE_W + DUE_W + reason_w + ACTIONS_W + 24.0 + 5.0 * 12.0
+    TITLE_MIN_W + KIND_W + SOURCE_W + DUE_W + reason_w + ACTIONS_W + 24.0 + 5.0 * 12.0 + 2.0 * (CARD_GAP + 1.0)
 }
 
 pub struct Board {
@@ -531,7 +533,8 @@ impl BoardWindow {
                     .child(div().flex_1()),
             );
         }
-        div().flex().flex_col().flex_none().border_b_1().border_color(p.border.opacity(0.5)).child(summary).when(!all.is_empty(), |d| d.child(links)).into_any_element()
+        // 行は1件ずつカードにして区切る
+        div().flex().flex_col().flex_none().mx(px(CARD_GAP)).my(px(CARD_GAP / 2.0)).rounded_md().border_1().border_color(p.border).bg(p.card).overflow_hidden().child(summary).when(!all.is_empty(), |d| d.child(links)).into_any_element()
     }
 
     fn term_row(&self, term: &TermEntry, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
@@ -612,7 +615,8 @@ fn header_row(columns: &[(&'static str, Option<f32>)], p: &Palette) -> AnyElemen
         .items_center()
         .gap_3()
         .h(px(30.0))
-        .px_3()
+        // 列を行のカードの中身にそろえる（カードの余白と枠の分だけ内へ寄せる）
+        .px(px(12.0 + CARD_GAP + 1.0))
         .border_b_1()
         .border_color(p.border)
         .text_xs()
