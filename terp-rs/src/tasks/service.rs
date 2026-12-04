@@ -81,7 +81,6 @@ pub enum ReadOnly {
 pub struct Snapshot {
     /// 今動かすものと完了の候補
     pub active: Vec<Task>,
-    pub waiting: Vec<Task>,
     pub terms: Vec<TermEntry>,
     pub status: Status,
 }
@@ -336,7 +335,6 @@ impl Service {
         };
         Snapshot {
             active: pick(&[engine::ACTIVE, engine::DONE_SUGGESTED]),
-            waiting: pick(&[engine::WAITING]),
             terms: engine::pending_terms(state).into_iter().cloned().collect(),
             status,
         }
@@ -433,8 +431,8 @@ mod tests {
         assert_eq!(saved(&b).tasks.len(), 2);
         assert_eq!(std::fs::read_to_string(b.root.join("jarvis/glossary.md")).unwrap(), glossary::TEMPLATE);
         let id = snap.active[0].id.clone();
-        assert_eq!(b.service.decide(&id, "wait", Some(engine::ACTIVE)).unwrap().state, engine::WAITING);
-        assert_eq!(b.service.decide(&id, "wait", Some(engine::ACTIVE)), Err(ServiceError::Decide(DecideError::Stale)));
+        assert_eq!(b.service.decide(&id, "done", Some(engine::ACTIVE)).unwrap().state, engine::DONE);
+        assert_eq!(b.service.decide(&id, "done", Some(engine::ACTIVE)), Err(ServiceError::Decide(DecideError::Stale)));
         assert_eq!(saved(&b).tasks.iter().filter(|t| t.state == engine::ACTIVE).count(), 1);
         let _ = std::fs::remove_dir_all(&b.root);
     }
@@ -501,7 +499,7 @@ mod tests {
         let snap = b.service.snapshot();
         assert_eq!(snap.status.read_only, None);
         assert_eq!(snap.active[0].id, "t1");
-        assert_eq!(b.service.decide("t1", "wait", None).unwrap().state, engine::WAITING);
+        assert_eq!(b.service.decide("t1", "done", None).unwrap().state, engine::DONE);
         assert_eq!(saved(&b).version, crate::tasks::store::STATE_VERSION);
         let _ = std::fs::remove_dir_all(&b.root);
     }
@@ -645,14 +643,12 @@ mod tests {
         let state = json!({"version": crate::tasks::store::STATE_VERSION, "tasks": [
             {"id": "t1", "key": "manual:1", "title": "確認する", "state": "active", "due": "2026-12-05"},
             {"id": "t2", "key": "manual:2", "title": "返答する", "state": "done_suggested", "due": "2026-12-04"},
-            {"id": "t3", "key": "manual:3", "title": "待つ", "state": "waiting"},
             {"id": "t4", "key": "manual:4", "title": "完了", "state": "done"},
             {"id": "t5", "key": "manual:5", "title": "除外", "state": "dismissed"}
         ]}).to_string();
         let b = bench("unified-snapshot", Some(&state));
         let snap = b.service.snapshot();
         assert_eq!(snap.active.iter().map(|t| t.id.as_str()).collect::<Vec<_>>(), vec!["t2", "t1"]);
-        assert_eq!(snap.waiting.iter().map(|t| t.id.as_str()).collect::<Vec<_>>(), vec!["t3"]);
         b.service.decide("t2", "dismiss", Some(engine::DONE_SUGGESTED)).unwrap();
         assert_eq!(b.service.snapshot().active[0].state, engine::ACTIVE);
         b.service.decide("t1", "dismiss", Some(engine::ACTIVE)).unwrap();
@@ -670,7 +666,7 @@ mod tests {
         let service = Service::new(cfg);
         service.poll_once(&no_ai);
         let snap = service.snapshot();
-        println!("active={} waiting={} queue={} status={:?}", snap.active.len(), snap.waiting.len(), snap.status.judge_queue, snap.status);
+        println!("active={} queue={} status={:?}", snap.active.len(), snap.status.judge_queue, snap.status);
         let _ = std::fs::remove_dir_all(&root);
     }
 

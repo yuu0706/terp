@@ -1,4 +1,4 @@
-// 残タスクの画面。今動かすもの・待ち・用語を1枚に出し、行のボタンで決める。
+// 残タスクの画面。今動かすもの・用語を1枚に出し、行のボタンで決める。
 // 端末の窓とは別の窓にし、別の画面に出したままにできる。閉じても取得は裏で続く。
 use crate::app::{Palette, TerpApp};
 use crate::tasks::Date;
@@ -8,7 +8,7 @@ use crate::tasks::service::{ReadOnly, Service, ServiceError, Snapshot, TasksConf
 use crate::tasks::store::{Link, Task, TermEntry};
 use gpui::{
     AnyElement, Bounds, ClickEvent, Context, DisplayId, Hsla, MouseButton, Pixels, Render, SharedString, TitlebarOptions, WeakEntity, Window, WindowBounds, WindowHandle,
-    WindowKind, WindowOptions, div, point, prelude::*, px, relative, size,
+    WindowKind, WindowOptions, div, point, prelude::*, px, size,
 };
 use crate::input::{InputEvent, TextInput};
 use gpui::{ClipboardItem, Entity, FocusHandle, HighlightStyle, MouseDownEvent, MouseMoveEvent, MouseUpEvent, StyledText, Subscription};
@@ -23,9 +23,8 @@ const TOAST_SECS: u64 = 5;
 const KIND_W: f32 = 84.0;
 const SOURCE_W: f32 = 72.0;
 const DUE_W: f32 = 112.0;
-// 操作の列は、会話のボタン3つ（完了にする・待ちにする・外す）に合わせる
-const ACTIONS_W: f32 = 300.0;
-const WAITING_ACTIONS_W: f32 = 224.0;
+// 操作の列は、ボタン2つ（完了にする・戻す、または完了にする・外す）に合わせる
+const ACTIONS_W: f32 = 200.0;
 // リンクの種類の字の幅（最も長い「本文に出てくる課題」に合わせる）
 const LINK_KIND_W: f32 = 112.0;
 const SIDE_W: f32 = 380.0;
@@ -133,17 +132,9 @@ fn acts(task: &Task) -> &'static [Act] {
         ],
         engine::ACTIVE if engine::is_chat_task(task) => &[
             Act { action: "done", label: "完了にする", icon: "check", done: "完了にしました" },
-            Act { action: "wait", label: "待ちにする", icon: "minus", done: "待ちにしました" },
             Act { action: "dismiss", label: "外す", icon: "close", done: "一覧から外しました" },
         ],
-        engine::ACTIVE => &[
-            Act { action: "done", label: "完了にする", icon: "check", done: "完了にしました" },
-            Act { action: "wait", label: "待ちにする", icon: "minus", done: "待ちにしました" },
-        ],
-        engine::WAITING => &[
-            Act { action: "resume", label: "再開する", icon: "play", done: "再開しました" },
-            Act { action: "done", label: "完了にする", icon: "check", done: "完了にしました" },
-        ],
+        engine::ACTIVE => &[Act { action: "done", label: "完了にする", icon: "check", done: "完了にしました" }],
         _ => &[],
     }
 }
@@ -377,7 +368,7 @@ impl BoardWindow {
     fn act_button(&self, task: &Task, act: &'static Act, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
         let enabled = self.can_act();
         let (id, state, title) = (task.id.clone(), task.state.clone(), task.title.clone());
-        // 各状態の先頭の操作（承認・完了・再開）を強調色で示す
+        // 各状態の先頭の操作（承認・完了）を強調色で示す
         let primary = enabled && acts(task).first().is_some_and(|first| std::ptr::eq(first, act));
         div()
             .id(SharedString::from(format!("task-{}-{}", task.id, act.action)))
@@ -441,8 +432,7 @@ impl BoardWindow {
     }
 
     fn actions_cell(&self, task: &Task, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
-        let width = if task.state == engine::WAITING { WAITING_ACTIONS_W } else { ACTIONS_W };
-        div().flex().flex_none().items_center().justify_end().gap_2().w(px(width)).children(acts(task).iter().map(|act| self.act_button(task, act, p, cx))).into_any_element()
+        div().flex().flex_none().items_center().justify_end().gap_2().w(px(ACTIONS_W)).children(acts(task).iter().map(|act| self.act_button(task, act, p, cx))).into_any_element()
     }
 
     fn reason_cell(&self, task: &Task, width: f32, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
@@ -470,33 +460,6 @@ impl BoardWindow {
             .child(self.reason_cell(task, reason_w, p, cx))
             .child(self.actions_cell(task, p, cx));
         self.with_links(task, summary, 12.0 + KIND_W + 12.0, p)
-    }
-
-    /// 狭い欄の行。件名を上の段に、出どころ・期限・操作を下の段に置く。
-    fn narrow_row(&self, task: &Task, today: &str, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
-        let (due, mark) = due_label(task.due.as_deref(), today);
-        let summary = div()
-            .flex()
-            .flex_col()
-            .gap_1()
-            .px_3()
-            .py_2()
-            .hover(|s| s.bg(p.hover))
-            .child(self.title_cell(task, p, cx))
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .text_xs()
-                    .text_color(p.muted)
-                    .child(source_label(&task.key))
-                    .child(due)
-                    .when_some(mark, |d, (label, overdue)| d.child(div().text_color(if overdue { p.danger } else { p.warning }).child(label)))
-                    .child(div().flex_1())
-                    .child(self.actions_cell(task, p, cx)),
-            );
-        self.with_links(task, summary, 12.0, p)
     }
 
     /// 行の下に、そのタスクの関連リンクを全部並べる。indent は件名の左端までの字下げ。
@@ -628,7 +591,7 @@ fn header_row(columns: &[(&'static str, Option<f32>)], p: &Palette) -> AnyElemen
         .into_any_element()
 }
 
-/// 紙。1枚に1つの問い（今動かすもの・待ち・確かめたい用語）を置く。
+/// 紙。1枚に1つの問い（今動かすもの・確かめたい用語）を置く。
 fn paper(
     id: &'static str,
     title: &'static str,
@@ -698,7 +661,6 @@ impl Render for BoardWindow {
         let updated = status.last_poll_at.as_deref().and_then(|t| t.get(11..16)).map(|t| format!("{t}に更新"));
 
         let active: Vec<AnyElement> = snap.active.iter().map(|t| self.wide_row(t, REASON_W, &today, &p, cx)).collect();
-        let waiting: Vec<AnyElement> = snap.waiting.iter().map(|t| self.narrow_row(t, &today, &p, cx)).collect();
         let terms: Vec<AnyElement> = snap.terms.iter().map(|t| self.term_row(t, &p, cx)).collect();
         let active_header = header_row(&[
             ("種類", Some(KIND_W)), ("件名", None), ("出どころ", Some(SOURCE_W)),
@@ -771,7 +733,6 @@ impl Render for BoardWindow {
                     )
                     .child(
                         side_column()
-                            .child(paper("board-waiting", "待ち", snap.waiting.len(), None, None, waiting, "待ちのものはありません", &p).flex_none().h(relative(0.36)))
                             .child(paper("board-terms", "用語", snap.terms.len(), None, None, terms, "確かめる用語はありません", &p).flex_1()),
                     ),
             )
@@ -987,7 +948,7 @@ mod tests {
             let mut task = task(key, vec![]);
             task.state = engine::DONE_SUGGESTED.into();
             assert_eq!(task_kind(&task), "完了の候補");
-            for state in [engine::ACTIVE, engine::WAITING, engine::PROPOSED, engine::DONE, engine::DISMISSED] {
+            for state in [engine::ACTIVE, engine::PROPOSED, engine::DONE, engine::DISMISSED] {
                 task.state = state.into();
                 assert_eq!(task_kind(&task), "");
             }
@@ -998,9 +959,9 @@ mod tests {
     fn 状態と出どころに対応する操作を表示し会話のみ外す操作を追加する() {
         for key in ["inbox:slack:test_account_01:C1:1.0", "inbox:chatwork:1:2", "backlog:PROJ-1", "github:owner/repo#1", "manual:1"] {
             let mut task = task(key, vec![]);
-            for state in [engine::PROPOSED, engine::DONE_SUGGESTED, engine::ACTIVE, engine::WAITING, engine::DONE] {
+            for state in [engine::PROPOSED, engine::DONE_SUGGESTED, engine::ACTIVE, engine::DONE] {
                 task.state = state.into();
-                let expected = if state == engine::DONE { 0 } else if state == engine::ACTIVE && engine::is_chat_task(&task) { 3 } else { 2 };
+                let expected = if state == engine::DONE { 0 } else if state == engine::ACTIVE && !engine::is_chat_task(&task) { 1 } else { 2 };
                 assert_eq!(acts(&task).len(), expected, "{key} {state}");
                 for act in acts(&task) {
                     assert!(engine::transition(act.action, state).is_some(), "{state} {}", act.action);
@@ -1008,7 +969,7 @@ mod tests {
                 if state == engine::ACTIVE {
                     assert_eq!(acts(&task).iter().any(|a| a.action == "dismiss"), engine::is_chat_task(&task));
                     if engine::is_chat_task(&task) {
-                        let act = &acts(&task)[2];
+                        let act = &acts(&task)[1];
                         assert_eq!((act.action, act.label, act.icon, act.done), ("dismiss", "外す", "close", "一覧から外しました"));
                     }
                 }

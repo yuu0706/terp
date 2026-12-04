@@ -10,7 +10,8 @@ use std::sync::LazyLock;
 
 pub const PROPOSED: &str = "proposed";
 pub const ACTIVE: &str = "active";
-pub const WAITING: &str = "waiting";
+// 以前の版にあった「待ち」。読み込むときに ACTIVE へ直す。
+const WAITING: &str = "waiting";
 pub const DONE_SUGGESTED: &str = "done_suggested";
 pub const DONE: &str = "done";
 pub const DISMISSED: &str = "dismissed";
@@ -34,14 +35,12 @@ pub fn transition(action: &str, state: &str) -> Option<&'static str> {
         ("dismiss", PROPOSED) => Some(DISMISSED),
         ("dismiss", ACTIVE) => Some(DISMISSED),
         ("dismiss", DONE_SUGGESTED) => Some(ACTIVE),
-        ("wait", ACTIVE) => Some(WAITING),
-        ("resume", WAITING) => Some(ACTIVE),
-        ("done", ACTIVE | WAITING) => Some(DONE),
+        ("done", ACTIVE) => Some(DONE),
         _ => None,
     }
 }
 
-const ACTIONS: [&str; 5] = ["approve", "dismiss", "wait", "resume", "done"];
+const ACTIONS: [&str; 3] = ["approve", "dismiss", "done"];
 
 #[derive(Debug, PartialEq)]
 pub enum DecideError {
@@ -314,7 +313,7 @@ fn follow(task: &mut Task, open_items: &[&Item], newest: &str, now: &str) -> usi
     task.seen_ts = Some(if newer { newest.to_string() } else { seen });
     if open_items.is_empty() {
         return match task.state.as_str() {
-            ACTIVE | WAITING => { set_state(task, DONE_SUGGESTED, FIXED_REASON, now); 1 }
+            ACTIVE => { set_state(task, DONE_SUGGESTED, FIXED_REASON, now); 1 }
             PROPOSED => { set_state(task, DISMISSED, FIXED_REASON, now); 1 }
             _ => 0,
         };
@@ -349,7 +348,7 @@ pub fn apply_manual(state: &mut State, entries: &[ManualEntry], now: &str) -> us
             task.due = e.due.clone();
             changed += 1;
         }
-        if e.done && matches!(task.state.as_str(), ACTIVE | WAITING) {
+        if e.done && task.state == ACTIVE {
             set_state(task, DONE_SUGGESTED, "manual.mdで完了にされた", now);
             changed += 1;
         }
@@ -487,6 +486,7 @@ fn can_recheck(task: &Task) -> bool {
 /// - version 3: 候補の会話のタスクに、片付いていないかの判定し直しの印を付ける。
 /// - version 4: 課題とプルリクエストの候補は承認を経ずに動かす。
 /// - version 5: 全候補を動かす一覧へ移し、会話を未決定として判定し直す。
+/// - version 6: 待ちを無くし、待ちのタスクを動かす一覧へ戻す。
 pub fn migrate(state: &mut State, today: Date) -> usize {
     let version = state.version;
     if version >= STATE_VERSION {
@@ -516,6 +516,12 @@ pub fn migrate(state: &mut State, today: Date) -> usize {
                 t.needs_check = true;
                 t.decided_at = None;
             }
+            changed += 1;
+        }
+    }
+    if version < 6 {
+        for t in state.tasks.iter_mut().filter(|t| t.state == WAITING) {
+            t.state = ACTIVE.into();
             changed += 1;
         }
     }
@@ -639,8 +645,6 @@ mod tests {
         let mut state = State::default();
         apply(&mut state, &[gh("assigned", 12, false, TS)]);
         assert_eq!(only(&state).state, ACTIVE);
-        decide(&mut state, "t1", "wait", None, NOW).unwrap();
-        decide(&mut state, "t1", "resume", None, NOW).unwrap();
         decide(&mut state, "t1", "done", None, NOW).unwrap();
         assert_eq!((only(&state).state.as_str(), only(&state).reason.as_str()), (DONE, "担当になっている"));
     }
@@ -650,8 +654,9 @@ mod tests {
         let mut state = State::default();
         apply(&mut state, &[gh("assigned", 12, false, TS)]);
         assert_eq!(decide(&mut state, "t1", "approve", Some(PROPOSED), NOW), Err(DecideError::Stale));
-        assert!(matches!(decide(&mut state, "t1", "resume", None, NOW), Err(DecideError::NotAllowed(_))));
+        assert!(matches!(decide(&mut state, "t1", "approve", None, NOW), Err(DecideError::NotAllowed(_))));
         assert_eq!(decide(&mut state, "t1", "消す", None, NOW), Err(DecideError::BadAction));
+        assert_eq!(decide(&mut state, "t1", "wait", None, NOW), Err(DecideError::BadAction));
         assert_eq!(decide(&mut state, "t999", "approve", None, NOW), Err(DecideError::NotFound));
         assert_eq!(only(&state).state, ACTIVE);
     }
@@ -865,8 +870,7 @@ mod tests {
         let mut state = State::default();
         let (a, b) = (mention("資料の確認をお願いします", 1), mention("見積もりの確認をお願いします", 2));
         apply(&mut state, &[a.clone(), b.clone()]);
-        decide(&mut state, "t1", "wait", None, NOW).unwrap();
-        decide(&mut state, "t1", "resume", None, NOW).unwrap();
+        state.tasks[0].decided_at = Some(NOW.into());
         apply_checked(&mut state, &[moved(&a), moved(&b)]);
         assert_eq!(state.judge_queue.iter().map(|q| q.task_id.as_deref()).collect::<Vec<_>>(), vec![Some("t2")]);
         judge(&mut state, &[], 1);
@@ -906,9 +910,9 @@ mod tests {
             add_task(&mut state, NewTask { key, title: "設定".into(), sources: vec![], reason: "元の理由", decided_by: "rule", due: None, initial, seen_ts: None }, NOW);
         }
         let today = Date::new(2026, 12, 3).unwrap();
-        assert_eq!(migrate(&mut state, today), 4);
+        assert_eq!(migrate(&mut state, today), 5);
         assert_eq!(state.version, STATE_VERSION);
-        assert_eq!(state.tasks.iter().map(|t| t.state.as_str()).collect::<Vec<_>>(), vec![ACTIVE, ACTIVE, ACTIVE, ACTIVE, DONE, DISMISSED, WAITING]);
+        assert_eq!(state.tasks.iter().map(|t| t.state.as_str()).collect::<Vec<_>>(), vec![ACTIVE, ACTIVE, ACTIVE, ACTIVE, DONE, DISMISSED, ACTIVE]);
         assert!(state.tasks.iter().all(|t| t.reason == "元の理由" && t.updated_at == NOW));
         // 現行版の状態は、再度の移行で変更しない。
         state.tasks[0].state = PROPOSED.into();
@@ -967,7 +971,6 @@ mod tests {
             ("backlog:PROJ-1", ACTIVE, false, false),
             ("github:owner/repo#1", ACTIVE, false, false),
             ("manual:1", ACTIVE, false, false),
-            ("inbox:slack:test_account_01:C1:1", WAITING, false, false),
             ("inbox:slack:test_account_01:C1:1", DONE_SUGGESTED, false, false),
             ("inbox:slack:test_account_01:C1:1", DONE, false, false),
             ("inbox:slack:test_account_01:C1:1", DISMISSED, false, false),
@@ -1069,7 +1072,7 @@ mod tests {
             task.state = PROPOSED.into();
             task.decided_at = Some(NOW.into());
         }
-        for initial in [ACTIVE, WAITING, DONE_SUGGESTED, DONE, DISMISSED] {
+        for initial in [ACTIVE, DONE_SUGGESTED, DONE, DISMISSED] {
             state.tasks.push(Task { state: initial.into(), decided_at: Some(NOW.into()), ..template.clone() });
         }
         let unchanged = state.tasks[5..].to_vec();
