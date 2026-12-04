@@ -102,6 +102,8 @@ pub struct TextInput {
     multiline: bool,
     min_rows: usize,
     selecting: bool,
+    // 1行の欄で、左へ送っている幅。カーソルが欄の外へ出ないように描くたびに決める
+    scroll_x: Pixels,
 }
 
 impl EventEmitter<InputEvent> for TextInput {}
@@ -128,6 +130,7 @@ impl TextInput {
             multiline: false,
             min_rows: 1,
             selecting: false,
+            scroll_x: px(0.0),
         }
     }
 
@@ -256,7 +259,7 @@ impl TextInput {
         }
         let row = (((position.y - bounds.top()) / self.last_line_height).floor().max(0.0) as usize).min(self.last_layout.len() - 1);
         let (start, line) = &self.last_layout[row];
-        (start + line.closest_index_for_x(position.x - bounds.left())).min(self.content.len())
+        (start + line.closest_index_for_x(position.x - bounds.left() + self.scroll_x)).min(self.content.len())
     }
 
     fn offset_from_utf16(&self, offset: usize) -> usize {
@@ -338,8 +341,8 @@ impl EntityInputHandler for TextInput {
         let top = bounds.top() + self.last_line_height * row as f32;
         let end = range.end.min(start + layout.len);
         Some(Bounds::from_corners(
-            point(bounds.left() + layout.x_for_index(range.start - start), top),
-            point(bounds.left() + layout.x_for_index(end.saturating_sub(*start)), top + self.last_line_height),
+            point(bounds.left() - self.scroll_x + layout.x_for_index(range.start - start), top),
+            point(bounds.left() - self.scroll_x + layout.x_for_index(end.saturating_sub(*start)), top + self.last_line_height),
         ))
     }
 
@@ -455,6 +458,7 @@ pub struct TextPrepaint {
     lines: Vec<(usize, ShapedLine)>,
     cursor: Option<PaintQuad>,
     selection: Vec<PaintQuad>,
+    scroll_x: Pixels,
 }
 
 impl gpui::Element for TextElement {
@@ -525,12 +529,21 @@ impl gpui::Element for TextElement {
             let (s, l) = &lines[row];
             (row, l.x_for_index(i - s))
         };
+        // 1行の欄は、カーソルが欄の中に入るように左右へ送る。欄より短い文は送らない
+        let scroll_x = if input.multiline || empty {
+            px(0.0)
+        } else {
+            let (x, width) = (locate(input.cursor()).1, bounds.size.width);
+            let longest = (lines[0].1.width + px(2.0) - width).max(px(0.0));
+            input.scroll_x.max(x + px(2.0) - width).min(x).min(longest).max(px(0.0))
+        };
+        let left = bounds.left() - scroll_x;
         let mut selection = Vec::new();
         let mut cursor = None;
         if input.selected.is_empty() {
             let (row, x) = locate(input.cursor());
             cursor = Some(fill(
-                Bounds::new(point(bounds.left() + x, bounds.top() + line_height * row as f32), size(px(1.5), line_height)),
+                Bounds::new(point(left + x, bounds.top() + line_height * row as f32), size(px(1.5), line_height)),
                 hsla(chrome.accent, 1.0),
             ));
         } else {
@@ -540,10 +553,10 @@ impl gpui::Element for TextElement {
                 let from = if row == r1 { x1 } else { px(0.0) };
                 let to = if row == r2 { x2 } else { lines[row].1.width.max(px(4.0)) };
                 let top = bounds.top() + line_height * row as f32;
-                selection.push(fill(Bounds::from_corners(point(bounds.left() + from, top), point(bounds.left() + to, top + line_height)), hsla(chrome.selection, 1.0)));
+                selection.push(fill(Bounds::from_corners(point(left + from, top), point(left + to, top + line_height)), hsla(chrome.selection, 1.0)));
             }
         }
-        TextPrepaint { lines, cursor, selection }
+        TextPrepaint { lines, cursor, selection, scroll_x }
     }
 
     fn paint(
@@ -558,24 +571,29 @@ impl gpui::Element for TextElement {
     ) {
         let focus = self.input.read(cx).focus.clone();
         window.handle_input(&focus, ElementInputHandler::new(bounds, self.input.clone()), cx);
-        for quad in prepaint.selection.drain(..) {
-            window.paint_quad(quad);
-        }
         let line_height = window.line_height();
         let lines = std::mem::take(&mut prepaint.lines);
-        for (row, (_, line)) in lines.iter().enumerate() {
-            let _ = line.paint(point(bounds.left(), bounds.top() + line_height * row as f32), line_height, gpui::TextAlign::Left, None, window, cx);
-        }
-        if focus.is_focused(window)
-            && let Some(cursor) = prepaint.cursor.take()
-        {
-            window.paint_quad(cursor);
-        }
+        let scroll_x = prepaint.scroll_x;
+        // 送った分が欄の外へはみ出さないように切る
+        window.with_content_mask(Some(gpui::ContentMask { bounds }), |window| {
+            for quad in prepaint.selection.drain(..) {
+                window.paint_quad(quad);
+            }
+            for (row, (_, line)) in lines.iter().enumerate() {
+                let _ = line.paint(point(bounds.left() - scroll_x, bounds.top() + line_height * row as f32), line_height, gpui::TextAlign::Left, None, window, cx);
+            }
+            if focus.is_focused(window)
+                && let Some(cursor) = prepaint.cursor.take()
+            {
+                window.paint_quad(cursor);
+            }
+        });
         let empty = self.input.read(cx).content.is_empty();
         self.input.update(cx, |input, _| {
             input.last_layout = if empty { Vec::new() } else { lines };
             input.last_bounds = Some(bounds);
             input.last_line_height = line_height;
+            input.scroll_x = scroll_x;
         });
     }
 }
