@@ -8,8 +8,11 @@ use crate::tasks::service::{ReadOnly, Service, ServiceError, Snapshot, TasksConf
 use crate::tasks::store::{Task, TermEntry};
 use gpui::{
     AnyElement, Bounds, ClickEvent, Context, DisplayId, Hsla, MouseButton, Pixels, Render, SharedString, TitlebarOptions, WeakEntity, Window, WindowBounds, WindowHandle,
-    WindowKind, WindowOptions, div, point, prelude::*, px, size,
+    WindowKind, WindowOptions, div, point, prelude::*, px, relative, size,
 };
+use crate::input::{InputEvent, TextInput};
+use gpui::{Entity, Subscription};
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -64,6 +67,8 @@ pub struct BoardWindow {
     service: Arc<Service>,
     snapshot: Snapshot,
     toast: Option<(String, Tone, Instant)>,
+    // 確かめたい用語ごとの、意味の入力欄。鍵は用語
+    term_inputs: HashMap<String, (Entity<TextInput>, Subscription)>,
 }
 
 /// 行の操作。label は押した結果が分かる動詞、done は成功の知らせの文。
@@ -141,9 +146,56 @@ fn banner_text(snapshot: &Snapshot) -> Option<(String, Tone)> {
 }
 
 impl BoardWindow {
+    pub fn new(service: Arc<Service>, cx: &mut Context<Self>) -> Self {
+        let mut board = BoardWindow { snapshot: service.snapshot(), service, toast: None, term_inputs: HashMap::new() };
+        board.sync_term_inputs(cx);
+        board
+    }
+
     pub fn refresh(&mut self, cx: &mut Context<Self>) {
         self.snapshot = self.service.snapshot();
+        self.sync_term_inputs(cx);
         cx.notify();
+    }
+
+    /// 一覧にある用語の分だけ入力欄を持つ。入力の途中の欄は、取得で一覧が新しくなっても作り直さない。
+    fn sync_term_inputs(&mut self, cx: &mut Context<Self>) {
+        let terms: Vec<(String, String)> = self.snapshot.terms.iter().map(|t| (t.term.clone(), t.guess.clone())).collect();
+        self.term_inputs.retain(|term, _| terms.iter().any(|(t, _)| t == term));
+        for (term, guess) in terms {
+            if self.term_inputs.contains_key(&term) {
+                continue;
+            }
+            // AI の推測を初めの値にし、合っていれば Enter だけで登録できるようにする
+            let input = cx.new(|cx| {
+                let mut input = TextInput::new("意味を入力", cx);
+                input.set_text(&guess, cx);
+                input
+            });
+            let key = term.clone();
+            let sub = cx.subscribe(&input, move |board: &mut BoardWindow, _, event: &InputEvent, cx| {
+                if matches!(event, InputEvent::Submit { .. }) {
+                    board.answer_term(&key, cx);
+                }
+            });
+            self.term_inputs.insert(term, (input, sub));
+        }
+    }
+
+    fn answer_term(&mut self, term: &str, cx: &mut Context<Self>) {
+        let Some(meaning) = self.term_inputs.get(term).map(|(input, _)| input.read(cx).text().trim().to_string()) else { return };
+        if meaning.is_empty() {
+            return self.show_toast("意味を入力してください。".into(), Tone::Warning, cx);
+        }
+        let (text, tone) = match self.service.answer_term(term, &meaning) {
+            Ok(()) => (format!("用語集に登録しました：{term}"), Tone::Success),
+            Err(ServiceError::ReadOnly) => ("この画面は表示のみのため、登録できません。".into(), Tone::Warning),
+            Err(ServiceError::Store(e)) => (format!("登録できませんでした。（{e}）"), Tone::Danger),
+            Err(ServiceError::Decide(_)) => return,
+        };
+        self.snapshot = self.service.snapshot();
+        self.sync_term_inputs(cx);
+        self.show_toast(text, tone, cx);
     }
 
     fn show_toast(&mut self, text: String, tone: Tone, cx: &mut Context<Self>) {
@@ -288,8 +340,10 @@ impl BoardWindow {
             .into_any_element()
     }
 
-    fn term_row(&self, term: &TermEntry, p: &Palette) -> AnyElement {
+    fn term_row(&self, term: &TermEntry, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
         let example = term.examples.last().map(|e| e.excerpt.clone()).unwrap_or_default();
+        let enabled = self.can_act();
+        let name = term.term.clone();
         div()
             .flex()
             .flex_col()
@@ -305,10 +359,38 @@ impl BoardWindow {
                     .gap_2()
                     .text_sm()
                     .child(div().flex_none().font_weight(gpui::FontWeight::BOLD).child(term.term.clone()))
-                    .child(div().flex_1().min_w_0().child(term.guess.clone()))
+                    .child(div().flex_1())
                     .child(div().flex_none().text_xs().text_color(p.muted).child(format!("{}回", term.count))),
             )
             .when(!example.is_empty(), |d| d.child(div().text_xs().text_color(p.muted).child(example)))
+            .when_some(self.term_inputs.get(&term.term).map(|(input, _)| input.clone()), |d, input| {
+                d.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .child(div().flex_1().min_w_0().px_2().py_1().rounded_md().border_1().border_color(p.border).bg(p.term_bg).text_sm().child(input))
+                        .child(
+                            div()
+                                .id(SharedString::from(format!("term-{}-save", term.term)))
+                                .flex()
+                                .flex_none()
+                                .items_center()
+                                .gap_1()
+                                .h(px(26.0))
+                                .px_2()
+                                .rounded_md()
+                                .border_1()
+                                .border_color(p.border)
+                                .text_xs()
+                                .text_color(if enabled { p.text } else { p.muted })
+                                .when(!enabled, |d| d.opacity(0.5))
+                                .when(enabled, |d| d.hover(|s| s.bg(p.hover)).on_click(cx.listener(move |board, _: &ClickEvent, _, cx| board.answer_term(&name, cx))))
+                                .child(crate::ui::icon("check", 12.0, if enabled { p.text } else { p.muted }))
+                                .child("登録する"),
+                        ),
+                )
+            })
             .into_any_element()
     }
 }
@@ -388,7 +470,7 @@ impl Render for BoardWindow {
         let approvals: Vec<AnyElement> = snap.approvals.iter().map(|t| self.wide_row(t, true, wide_reason, &today, &p, cx)).collect();
         let active: Vec<AnyElement> = snap.active.iter().map(|t| self.wide_row(t, false, tight_reason, &today, &p, cx)).collect();
         let waiting: Vec<AnyElement> = snap.waiting.iter().map(|t| self.narrow_row(t, &today, &p, cx)).collect();
-        let terms: Vec<AnyElement> = snap.terms.iter().map(|t| self.term_row(t, &p)).collect();
+        let terms: Vec<AnyElement> = snap.terms.iter().map(|t| self.term_row(t, &p, cx)).collect();
         let columns = |reason_w: f32| [("件名", None), ("出どころ", Some(SOURCE_W)), ("期限", Some(DUE_W)), ("理由", Some(reason_w)), ("", Some(ACTIONS_W))];
         let approvals_header = header_row(&[&[("種類", Some(KIND_W))][..], &columns(wide_reason)[..]].concat(), &p);
         let active_header = header_row(&columns(tight_reason), &p);
@@ -435,7 +517,7 @@ impl Render for BoardWindow {
                     .flex_col()
                     .gap_3()
                     .p_3()
-                    .child(paper("board-approvals", "承認を待つもの", snap.approvals.len(), None, Some(approvals_header), approvals, "承認を待つものはありません", &p).flex_1())
+                    .child(paper("board-approvals", "承認を待つもの", snap.approvals.len(), None, Some(approvals_header), approvals, "承認を待つものはありません", &p).flex_none().h(relative(0.4)))
                     .child(
                         div()
                             .flex_1()
@@ -451,13 +533,13 @@ impl Render for BoardWindow {
                                     .flex()
                                     .flex_col()
                                     .gap_3()
-                                    .child(paper("board-waiting", "待ち", snap.waiting.len(), None, None, waiting, "待ちのものはありません", &p).flex_1())
+                                    .child(paper("board-waiting", "待ち", snap.waiting.len(), None, None, waiting, "待ちのものはありません", &p).flex_none().h(relative(0.36)))
                                     .child(
                                         paper(
                                             "board-terms",
                                             "意味を確かめたい用語",
                                             snap.terms.len(),
-                                            Some("用語集（~/.local/state/jarvis/glossary.md）に意味を書くと、ここから消えます。"),
+                                            Some("登録した意味は、AI の判定に使われます。"),
                                             None,
                                             terms,
                                             "確かめたい用語はありません",
@@ -515,7 +597,7 @@ impl TerpApp {
             cx.new(|cx| {
                 let back = app.clone();
                 cx.observe_window_bounds(w, move |_: &mut BoardWindow, w, cx| remember(&back, w, cx, false)).detach();
-                BoardWindow { snapshot: service.snapshot(), service, toast: None }
+                BoardWindow::new(service, cx)
             })
         });
         match opened {

@@ -271,6 +271,27 @@ impl Service {
         }
     }
 
+    /// 画面で入力された用語の意味を用語集に足し、確かめたい用語の一覧から外す。
+    pub fn answer_term(&self, term: &str, meaning: &str) -> Result<(), ServiceError> {
+        let mut guard = self.inner.lock().unwrap();
+        let inner = &mut *guard;
+        if inner.status.read_only.is_some() {
+            return Err(ServiceError::ReadOnly);
+        }
+        let Some(state) = inner.state.as_mut() else {
+            return Err(ServiceError::Store(inner.status.store_error.clone().unwrap_or_default()));
+        };
+        glossary::append(&self.cfg.glossary_file, term, meaning).map_err(ServiceError::Store)?;
+        let key = glossary::normalize(term);
+        inner.glossary.insert(key.clone(), (term.trim().to_string(), meaning.trim().to_string()));
+        state.terms.remove(&key);
+        self.save(inner);
+        match &inner.status.store_error {
+            Some(e) => Err(ServiceError::Store(e.clone())),
+            None => Ok(()),
+        }
+    }
+
     /// 受け口の常駐の起動の結果を、画面に出す状態へ写す。
     pub fn set_host_state(&self, state: &super::host::HostState) {
         self.inner.lock().unwrap().status.host_error = match state {
@@ -435,6 +456,22 @@ mod tests {
         assert_eq!(b.service.decide("t1", "approve", None).unwrap().state, engine::ACTIVE);
         assert_eq!(saved(&b).version, crate::tasks::store::STATE_VERSION);
         let _ = std::fs::remove_dir_all(&b.root);
+    }
+
+    #[test]
+    fn answered_term_goes_to_the_glossary_and_leaves_the_list() {
+        let state = json!({"version": 3, "tasks": [], "judge_queue": [], "next_id": 1,
+            "terms": {"zx-01": {"term": "ZX-01", "guess": "社内の案件名", "count": 2}}}).to_string();
+        let b = bench("term", Some(&state));
+        assert_eq!(b.service.snapshot().terms.len(), 1);
+        assert!(matches!(b.service.answer_term("ZX-01", " "), Err(ServiceError::Store(_))));
+        b.service.answer_term("ZX-01", "全社の定例").unwrap();
+        assert!(b.service.snapshot().terms.is_empty());
+        let book = glossary::load(&b.root.join("jarvis/glossary.md")).unwrap();
+        assert_eq!(book["zx-01"].1, "全社の定例");
+        // 次の取得でも、答えた用語は一覧に戻らない
+        b.service.poll_once(&no_ai);
+        assert!(b.service.snapshot().terms.is_empty());
     }
 
     #[test]
