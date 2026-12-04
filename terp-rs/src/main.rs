@@ -347,6 +347,8 @@ fn main() {
             }
             let full = cx.windows().iter().any(|w| w.update(cx, |_, window, _| window.is_fullscreen()).unwrap_or(false));
             if !full {
+                // 片付け（受け口の常駐を止めるなど）に時間がかかっても、押した時点で窓を消す
+                cx.hide();
                 cx.quit();
                 return;
             }
