@@ -181,15 +181,15 @@ pub fn bind_keys(cx: &mut App) {
 
 fn set_menus(cx: &mut App) {
     cx.set_menus([
-        Menu::new("terp").items([
+        Menu::new("Jarvis").items([
             MenuItem::action("設定…", OpenSettings),
             MenuItem::action("設定ファイルを開く", OpenConfig),
             MenuItem::separator(),
-            MenuItem::action("terp を隠す", Hide),
+            MenuItem::action("Jarvis を隠す", Hide),
             MenuItem::action("ほかを隠す", HideOthers),
             MenuItem::action("すべて表示", ShowAll),
             MenuItem::separator(),
-            MenuItem::action("terp を終了", Quit),
+            MenuItem::action("Jarvis を終了", Quit),
         ]),
         Menu::new("ターミナル").items([
             MenuItem::action("新しいターミナル", NewTerminal),
@@ -257,7 +257,7 @@ fn open_window(cx: &mut App) {
     let options = WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(bounds)),
         titlebar: Some(TitlebarOptions {
-            title: Some("terp".into()),
+            title: Some("Jarvis".into()),
             appears_transparent: true,
             traffic_light_position: Some(point(px(12.0), px(13.0))),
         }),
