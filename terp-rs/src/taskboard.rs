@@ -371,6 +371,8 @@ impl BoardWindow {
     fn act_button(&self, task: &Task, act: &'static Act, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
         let enabled = self.can_act();
         let (id, state, title) = (task.id.clone(), task.state.clone(), task.title.clone());
+        // 各状態の先頭の操作（承認・完了・再開）を強調色で示す
+        let primary = enabled && acts(&task.state).first().is_some_and(|first| std::ptr::eq(first, act));
         div()
             .id(SharedString::from(format!("task-{}-{}", task.id, act.action)))
             .flex()
@@ -381,19 +383,19 @@ impl BoardWindow {
             .px_2()
             .rounded_md()
             .border_1()
-            .border_color(p.border)
+            .border_color(if primary { p.accent } else { p.border })
             .text_xs()
             .text_color(if enabled { p.text } else { p.muted })
             .when(!enabled, |d| d.opacity(0.5))
             .when(enabled, |d| {
-                d.hover(|s| s.bg(p.hover)).on_click(cx.listener(move |board, _: &ClickEvent, _, cx| {
+                d.hover(|s| s.bg(if primary { p.accent_fill } else { p.hover })).on_click(cx.listener(move |board, _: &ClickEvent, _, cx| {
                     cx.stop_propagation();
                     board.decide(&id, &state, &title, act, cx);
                 }))
             })
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .when(!enabled, |d| d.on_click(|_, _, cx| cx.stop_propagation()))
-            .child(crate::ui::icon(act.icon, 12.0, if enabled { p.text } else { p.muted }))
+            .child(crate::ui::icon(act.icon, 12.0, if primary { p.accent } else if enabled { p.text } else { p.muted }))
             .child(act.label)
             .into_any_element()
     }
@@ -495,22 +497,23 @@ impl BoardWindow {
     }
 
     fn link_count(&self, task: &Task, p: &Palette) -> AnyElement {
-        div().flex_none().w(px(LINKS_W)).text_xs().text_color(p.muted).when(!task.links.is_empty(), |d| d.child(format!("リンク {}", task.links.len()))).into_any_element()
+        div().flex_none().w(px(LINKS_W)).text_xs().text_color(p.accent).when(!task.links.is_empty(), |d| d.child(format!("リンク {}", task.links.len()))).into_any_element()
     }
 
     fn expandable(&self, task: &Task, summary: gpui::Div, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
         let id = task.id.clone();
+        let open = self.expanded.contains(&task.id);
         div()
             .flex()
             .flex_col()
             .flex_none()
-            .child(summary.id(SharedString::from(format!("task-{}-row", task.id))).on_click(cx.listener(move |board, _: &ClickEvent, _, cx| {
+            .child(summary.when(open, |d| d.bg(p.accent_fill_dim)).id(SharedString::from(format!("task-{}-row", task.id))).on_click(cx.listener(move |board, _: &ClickEvent, _, cx| {
                 if !board.expanded.remove(&id) {
                     board.expanded.insert(id.clone());
                 }
                 cx.notify();
             })))
-            .when(self.expanded.contains(&task.id), |d| d.child(self.details(task, p)))
+            .when(open, |d| d.child(self.details(task, p)))
             .into_any_element()
     }
 
@@ -518,7 +521,7 @@ impl BoardWindow {
         let all = ordered_links(task);
         let urls: Vec<String> = all.iter().map(|l| related_url(task, l)).collect();
         let first_group = all.first().and_then(|l| link_group(&l.kind));
-        let mut details = div().flex().flex_col().gap_2().px_3().py_2().border_b_1().border_color(p.border.opacity(0.5));
+        let mut details = div().flex().flex_col().gap_2().px_3().py_2().border_l_2().border_color(p.accent);
         if all.is_empty() {
             return details
                 .text_sm()
@@ -694,8 +697,9 @@ fn paper(
                 .py_2()
                 .border_b_1()
                 .border_color(p.border)
+                .child(div().flex_none().w(px(3.0)).h(px(14.0)).rounded_sm().bg(p.accent))
                 .child(div().font_weight(gpui::FontWeight::BOLD).child(title))
-                .child(div().text_xs().text_color(p.muted).child(format!("{count}件"))),
+                .child(div().text_xs().text_color(p.accent).child(format!("{count}件"))),
         )
         .when_some(note, |d, note| d.child(div().flex_none().px_4().py_1().border_b_1().border_color(p.border.opacity(0.5)).text_xs().text_color(p.muted).child(note)))
         // 見出しと行を同じ箱で横に送る。下段の狭い紙でも固定の列幅を保つ。
@@ -740,8 +744,6 @@ impl Render for BoardWindow {
             .size_full()
             .flex()
             .flex_col()
-            // 端末の面と同じ色と透け方にする
-            .bg(p.term_bg)
             .text_color(p.text)
             .font_family(font.family)
             .key_context("TaskBoard")
@@ -767,6 +769,8 @@ impl Render for BoardWindow {
                     .pr_4()
                     .border_b_1()
                     .border_color(p.border)
+                    // 帯はサイドバーと同じ枠の地、その下は端末の面と同じ地にする
+                    .bg(p.bg)
                     .map(crate::ui::titlebar)
                     .child(div().font_weight(gpui::FontWeight::BOLD).child("タスク"))
                     .child(div().flex_1())
@@ -780,7 +784,7 @@ impl Render for BoardWindow {
                     ),
             )
             .when_some(banner_text(&snap), |d, (text, tone)| {
-                d.child(div().flex_none().px_4().py_2().border_b_1().border_color(p.border).text_sm().text_color(tone_color(tone, &p)).child(text))
+                d.child(div().flex_none().px_4().py_2().border_b_1().border_color(p.border).bg(p.term_bg).text_sm().text_color(tone_color(tone, &p)).child(text))
             })
             .child(
                 div()
@@ -790,6 +794,7 @@ impl Render for BoardWindow {
                     .flex_col()
                     .gap_3()
                     .p_3()
+                    .bg(p.term_bg)
                     .child(
                         paper(
                             "board-active",
