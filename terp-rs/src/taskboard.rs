@@ -15,6 +15,13 @@ use std::time::{Duration, Instant};
 const BOARD_WIDTH: f32 = 1280.0;
 const BOARD_HEIGHT: f32 = 800.0;
 const TOAST_SECS: u64 = 5;
+// 列の幅。見出しと行で同じ値を使い、縦にそろえる
+const KIND_W: f32 = 84.0;
+const SOURCE_W: f32 = 72.0;
+const DUE_W: f32 = 112.0;
+// 操作の列は、ボタン2つの最も広い組み合わせ（完了にする・待ちにする）に合わせる
+const ACTIONS_W: f32 = 224.0;
+const SIDE_W: f32 = 380.0;
 
 pub struct Board {
     pub service: Arc<Service>,
@@ -210,7 +217,7 @@ impl BoardWindow {
             .flex_none()
             .items_center()
             .gap_2()
-            .w(px(128.0))
+            .w(px(DUE_W))
             .text_sm()
             .child(text)
             .when_some(mark, |d, (label, overdue)| d.child(div().text_xs().text_color(if overdue { p.danger } else { p.warning }).child(label)))
@@ -218,17 +225,16 @@ impl BoardWindow {
     }
 
     fn actions_cell(&self, task: &Task, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
-        div().flex().flex_none().items_center().gap_2().children(acts(&task.state).iter().map(|act| self.act_button(task, act, p, cx))).into_any_element()
+        div().flex().flex_none().items_center().justify_end().gap_2().w(px(ACTIONS_W)).children(acts(&task.state).iter().map(|act| self.act_button(task, act, p, cx))).into_any_element()
     }
 
-    fn reason_cell(&self, task: &Task, p: &Palette) -> AnyElement {
+    fn reason_cell(&self, task: &Task, width: f32, p: &Palette) -> AnyElement {
         div()
             .flex()
+            .flex_none()
             .items_center()
             .gap_2()
-            .w(px(260.0))
-            .flex_shrink(1.0)
-            .min_w_0()
+            .w(px(width))
             .text_xs()
             .text_color(p.muted)
             .when(task.decided_by == "ai", |d| d.child(div().flex_none().text_color(p.info).child("AI")))
@@ -237,14 +243,14 @@ impl BoardWindow {
     }
 
     /// 広い欄の行。種類の列は、承認を待つものだけに出す。
-    fn wide_row(&self, task: &Task, with_kind: bool, today: &str, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
+    fn wide_row(&self, task: &Task, with_kind: bool, reason_w: f32, today: &str, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
         let kind = if task.state == engine::DONE_SUGGESTED { ("完了の候補", p.success) } else { ("候補", p.accent) };
         row(p)
-            .when(with_kind, |d| d.child(div().flex_none().w(px(84.0)).text_xs().text_color(kind.1).child(kind.0)))
+            .when(with_kind, |d| d.child(div().flex_none().w(px(KIND_W)).text_xs().text_color(kind.1).child(kind.0)))
             .child(self.title_cell(task, p))
-            .child(div().flex_none().w(px(76.0)).text_sm().child(source_label(&task.key)))
+            .child(div().flex_none().w(px(SOURCE_W)).text_sm().child(source_label(&task.key)))
             .child(self.due_cell(task, today, p))
-            .child(self.reason_cell(task, p))
+            .child(self.reason_cell(task, reason_w, p))
             .child(self.actions_cell(task, p, cx))
             .into_any_element()
     }
@@ -372,13 +378,15 @@ impl Render for BoardWindow {
         let status = &snap.status;
         let updated = status.last_poll_at.as_deref().and_then(|t| t.get(11..16)).map(|t| format!("{t}に更新"));
 
-        let approvals: Vec<AnyElement> = snap.approvals.iter().map(|t| self.wide_row(t, true, &today, &p, cx)).collect();
-        let active: Vec<AnyElement> = snap.active.iter().map(|t| self.wide_row(t, false, &today, &p, cx)).collect();
+        // 理由の列は、幅のある上の欄では広く、左下の欄では件名に幅を譲る
+        let (wide_reason, tight_reason) = (280.0, 150.0);
+        let approvals: Vec<AnyElement> = snap.approvals.iter().map(|t| self.wide_row(t, true, wide_reason, &today, &p, cx)).collect();
+        let active: Vec<AnyElement> = snap.active.iter().map(|t| self.wide_row(t, false, tight_reason, &today, &p, cx)).collect();
         let waiting: Vec<AnyElement> = snap.waiting.iter().map(|t| self.narrow_row(t, &today, &p, cx)).collect();
         let terms: Vec<AnyElement> = snap.terms.iter().map(|t| self.term_row(t, &p)).collect();
-        let tail: [(&'static str, Option<f32>); 4] = [("件名", None), ("出どころ", Some(76.0)), ("期限", Some(128.0)), ("理由", Some(260.0))];
-        let approvals_header = header_row(&[&[("種類", Some(84.0))][..], &tail[..]].concat(), &p);
-        let active_header = header_row(&tail, &p);
+        let columns = |reason_w: f32| [("件名", None), ("出どころ", Some(SOURCE_W)), ("期限", Some(DUE_W)), ("理由", Some(reason_w)), ("", Some(ACTIONS_W))];
+        let approvals_header = header_row(&[&[("種類", Some(KIND_W))][..], &columns(wide_reason)[..]].concat(), &p);
+        let active_header = header_row(&columns(tight_reason), &p);
 
         div()
             .size_full()
@@ -432,7 +440,7 @@ impl Render for BoardWindow {
                             .child(paper("board-active", "今動かすもの", snap.active.len(), None, Some(active_header), active, "今動かすものはありません", &p).flex_1())
                             .child(
                                 div()
-                                    .w(px(420.0))
+                                    .w(px(SIDE_W))
                                     .flex_none()
                                     .min_h_0()
                                     .flex()
