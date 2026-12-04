@@ -173,10 +173,7 @@ pub struct TerpApp {
     pub(crate) theme_ai: Option<crate::themeai::ThemeAi>,
     pub(crate) swipe: crate::sidebar::Swipe,
     pub(crate) sidebar_state: crate::sidebar::SidebarState,
-    // 全画面のときに後ろへ敷く壁紙。全画面に入るたびに読み直す
-    wallpaper: Option<std::path::PathBuf>,
-    wallpaper_requested: bool,
-    wallpaper_task: Option<Task<()>>,
+    backdrop: Backdrop,
     // 題名の自動の予測。次に見る時刻と、断られたときに休む期限
     auto_title_next: Instant,
     auto_title_paused_until: Option<Instant>,
@@ -236,44 +233,52 @@ pub fn apply_dock_icon(cx: &App) {
     crate::dock::set_bundle_icon(Some(svg));
 }
 
-impl TerpApp {
-    // 全画面で、背景を透かしているときだけ壁紙を敷く。全画面に入ったら読み直し、抜けたら次に備えて忘れる
-    fn render_wallpaper(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Option<AnyElement> {
-        if !window.is_fullscreen() {
-            self.wallpaper_requested = false;
-            return None;
-        }
-        let config = &cx.global::<Appearance>().config;
-        if config.background_opacity >= 1.0 {
-            return None;
-        }
-        if !self.wallpaper_requested {
-            self.wallpaper_requested = true;
-            let blur = config.background_blur.radius();
-            if let Some((source, width)) = crate::wallpaper::current() {
-                let task = cx.background_executor().spawn(async move { crate::wallpaper::prepare(&source, blur, width) });
-                self.wallpaper_task = Some(cx.spawn(async move |this, cx| {
-                    let result = task.await;
-                    let _ = this.update(cx, |app, cx| {
-                        app.wallpaper = result.ok();
-                        cx.notify();
-                    });
-                }));
-            }
-        }
-        let path = self.wallpaper.clone()?;
-        // ぼかした縁が見えないよう、窓より少し大きく敷く
-        Some(
-            div()
-                .absolute()
-                .top(px(-24.0))
-                .bottom(px(-24.0))
-                .left(px(-24.0))
-                .right(px(-24.0))
-                .child(gpui::img(path).size_full().object_fit(gpui::ObjectFit::Cover))
-                .into_any_element(),
-        )
+// 全画面のときに窓の後ろへ敷く壁紙。全画面に入るたびに読み直す。
+// 全画面になりうる窓（端末の窓・タスクの窓）が1つずつ持つ
+#[derive(Default)]
+pub(crate) struct Backdrop {
+    path: Option<std::path::PathBuf>,
+    requested: bool,
+    task: Option<Task<()>>,
+}
+
+// 全画面で、背景を透かしているときだけ壁紙を敷く。全画面に入ったら読み直し、抜けたら次に備えて忘れる。
+// 返した絵は窓の根の最初の子に置き、色の付いた面をその上に重ねる
+pub(crate) fn render_backdrop<T: 'static>(slot: fn(&mut T) -> &mut Backdrop, view: &mut T, window: &mut Window, cx: &mut Context<T>) -> Option<AnyElement> {
+    if !window.is_fullscreen() {
+        slot(view).requested = false;
+        return None;
     }
+    let config = &cx.global::<Appearance>().config;
+    if config.background_opacity >= 1.0 {
+        return None;
+    }
+    if !slot(view).requested {
+        slot(view).requested = true;
+        let blur = config.background_blur.radius();
+        if let Some((source, width)) = crate::wallpaper::current() {
+            let task = cx.background_executor().spawn(async move { crate::wallpaper::prepare(&source, blur, width) });
+            slot(view).task = Some(cx.spawn(async move |this, cx| {
+                let result = task.await;
+                let _ = this.update(cx, |view, cx| {
+                    slot(view).path = result.ok();
+                    cx.notify();
+                });
+            }));
+        }
+    }
+    let path = slot(view).path.clone()?;
+    // ぼかした縁が見えないよう、窓より少し大きく敷く
+    Some(
+        div()
+            .absolute()
+            .top(px(-24.0))
+            .bottom(px(-24.0))
+            .left(px(-24.0))
+            .right(px(-24.0))
+            .child(gpui::img(path).size_full().object_fit(gpui::ObjectFit::Cover))
+            .into_any_element(),
+    )
 }
 
 pub fn apply_blur(cx: &App) {
@@ -486,9 +491,7 @@ impl TerpApp {
             theme_ai: None,
             swipe: crate::sidebar::Swipe::default(),
             sidebar_state: crate::sidebar::SidebarState::new(cx),
-            wallpaper: None,
-            wallpaper_requested: false,
-            wallpaper_task: None,
+            backdrop: Backdrop::default(),
             auto_title_next: Instant::now() + Duration::from_secs(60),
             auto_title_paused_until: None,
             panel: None,
@@ -2465,7 +2468,7 @@ impl Render for TerpApp {
             self.layout_mut();
         }
         let panes = self.render_node(&root, Vec::new(), &p, window, cx);
-        let wallpaper = self.render_wallpaper(window, cx);
+        let wallpaper = render_backdrop(|app: &mut TerpApp| &mut app.backdrop, self, window, cx);
 
         div()
             .key_context("Terp")

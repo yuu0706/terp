@@ -82,6 +82,7 @@ pub struct BoardWindow {
     focus: FocusHandle,
     // 窓に掛けてある背景の種類。設定で透過が変わったら掛け直す
     background: Option<gpui::WindowBackgroundAppearance>,
+    backdrop: crate::app::Backdrop,
     // 文字の範囲の選択。1つの欄の中で選ぶ
     selection: Option<Selection>,
     expanded: HashSet<String>,
@@ -235,7 +236,7 @@ fn ordered_links(task: &Task) -> Vec<&Link> {
 
 impl BoardWindow {
     pub fn new(service: Arc<Service>, cx: &mut Context<Self>) -> Self {
-        let mut board = BoardWindow { snapshot: service.snapshot(), service, toast: None, term_inputs: HashMap::new(), focus: cx.focus_handle(), background: None, selection: None, expanded: HashSet::new() };
+        let mut board = BoardWindow { snapshot: service.snapshot(), service, toast: None, term_inputs: HashMap::new(), focus: cx.focus_handle(), background: None, backdrop: Default::default(), selection: None, expanded: HashSet::new() };
         board.sync_term_inputs(cx);
         board
     }
@@ -733,7 +734,9 @@ impl Render for BoardWindow {
         let approvals_header = header_row(&[&[("種類", Some(KIND_W))][..], &columns(tight_reason)[..]].concat(), &p);
         let active_header = header_row(&columns(wide_reason), &p);
 
-        div()
+        // 全画面では窓の後ろに何も無いため、端末の窓と同じく壁紙を敷いてから色の面を重ねる
+        let wallpaper = crate::app::render_backdrop(|board: &mut BoardWindow| &mut board.backdrop, self, window, cx);
+        let content = div()
             .size_full()
             .flex()
             .flex_col()
@@ -849,6 +852,8 @@ impl Render for BoardWindow {
                     div().absolute().right(px(16.0)).bottom(px(16.0)).max_w(px(480.0)).px_3().py_2().rounded_md().border_1().border_color(tone_color(tone, &p)).bg(p.solid_bg).shadow_md().text_sm().child(text),
                 )
             })
+;
+        div().size_full().relative().children(wallpaper).child(content)
     }
 }
 
