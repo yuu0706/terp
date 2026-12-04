@@ -703,8 +703,13 @@ impl TerpApp {
         self.update_dock(cx);
         self.persist(cx);
         self.update_pets(window, cx);
+        // この窓かタスクの窓が前面にあるか。端末は、どちらも前面に無い間は描き直しを粗くする
+        let board_active = self.board.window.as_ref().is_some_and(|w| w.update(cx, |_, w, _| w.is_window_active()).unwrap_or(false));
+        let app_active = window.is_window_active() || board_active;
+        crate::terminal_view::APP_ACTIVE.store(app_active, std::sync::atomic::Ordering::Relaxed);
         self.poll_count += 1;
-        if self.poll_count % 5 == 0 {
+        // 前面に無い間は読み直さない。窓に戻ったときに読み直す
+        if app_active && self.poll_count % 5 == 0 {
             self.refresh_repos(cx);
             self.scan_new_repos(cx);
         }
@@ -2384,8 +2389,10 @@ impl TerpApp {
         let hint = self.drop_hint.filter(|(id, _)| *id == pane_id).map(|(_, side)| side);
         let file = pane.active.and_then(|id| self.file_tab(id)).map(|t| t.editor.clone());
         let content: AnyElement = match pane.active.and_then(|id| self.session(id)) {
-            Some(session) => div().size_full().bg(p.term_bg).child(session.view.clone()).into_any_element(),
-            None if file.is_some() => div().size_full().bg(p.term_bg).children(file).into_any_element(),
+            // 端末の中身は、その端末が変わったときだけ描き直す。ほかの端末の出力や上の帯の動きでは、前のフレームの絵を使い回す
+            // 地の色は外側の面が塗っている。ここでも塗ると半透明が二重になり、枠の中だけ透けなくなる
+            Some(session) => div().size_full().child(gpui::AnyView::from(session.view.clone()).cached(gpui::StyleRefinement::default().size_full())).into_any_element(),
+            None if file.is_some() => div().size_full().children(file).into_any_element(),
             None => div()
                 .flex_1()
                 .flex()
@@ -2393,7 +2400,6 @@ impl TerpApp {
                 .items_center()
                 .justify_center()
                 .gap_2()
-                .bg(p.term_bg)
                 .text_color(p.muted)
                 .child("このワークスペースにターミナルはありません")
                 .child(

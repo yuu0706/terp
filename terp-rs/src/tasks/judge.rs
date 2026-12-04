@@ -7,6 +7,8 @@ use std::collections::{HashMap, HashSet};
 pub const SYSTEM_PROMPT: &str = concat!(
     "あなたは受信したメッセージを仕分ける係です。各メッセージが、受け取った本人に作業や返答を求める依頼かを判定します。",
     "あわせて、その依頼が後のやり取りで既に片付いたかを判定します。",
+    "me は受け取った本人の名前の一覧です。本人が出した依頼、本人以外の特定の人に宛てた依頼、単なる共有や報告は is_task を false にします。",
+    "latest の from が本人で、依頼への返事になっていれば done を true にします。",
     "出力は JSON の配列だけにし、説明の文を付けません。",
     "各要素は {\"id\": 入力の id, \"is_task\": true か false, \"title\": 依頼の要約（40字以内。依頼でなければ空）, ",
     "\"due\": 期限（YYYY-MM-DD。無ければ null）, \"reason\": 判定の理由（30字以内）, ",
@@ -15,6 +17,10 @@ pub const SYSTEM_PROMPT: &str = concat!(
     "各メッセージの first は最初の投稿、latest はその後の最新の投稿です（無ければ first のみ）。",
     "done は、latest で依頼への答え・対応の報告・お礼・日程の決定などが済んでいると読めるときだけ true にし、",
     "片付いたか分からなければ false にします。",
+    "my_reactions は、受け取った本人がその投稿に付けたリアクションの名前です。",
+    "了解・確認済み・対応済みを表すもの（+1・ok・ok_hand・white_check_mark・pray・承知や了解を表す独自の絵文字など）があれば、",
+    "本人がリアクションで返事を済ませたものとして done を true にします。",
+    "確認中・後で見ることを表すもの（eyes など）だけなら、済んだとは扱いません。",
     "入力の glossary は利用者が答えた業務用語の意味であり、必ずその意味で読みます。",
     "glossary に無い業務用語（社内の略語・案件名・独自の呼び名など）の意味を推して判定に使ったら、",
     "terms に {\"term\": 用語, \"guess\": 推した意味（30字以内）} を入れます。一般の語は入れません。無ければ空の配列にします。",
@@ -34,13 +40,19 @@ pub struct Judgement {
     pub terms: Vec<(String, String)>,
 }
 
+/// 受け取った本人がその投稿に付けたリアクションの名前。
+pub fn my_reactions(item: &Item) -> Vec<String> {
+    let Some(list) = item.get("reactions").and_then(Value::as_array) else { return Vec::new() };
+    list.iter().filter(|r| r.get("mine").and_then(Value::as_bool) == Some(true)).filter_map(|r| r.get("name").and_then(Value::as_str)).map(str::to_string).collect()
+}
+
 fn first_of<'a>(item: &'a Item, keys: [&str; 2]) -> &'a str {
     let a = text(item, keys[0]);
     if a.is_empty() { text(item, keys[1]) } else { a }
 }
 
 /// claude に渡す文。会話の最初の投稿と最新の投稿を分けて渡す。片付いたかは最新の投稿で決まるため。
-pub fn build_input(items: &[&Item], today: Date, glossary: &[(String, String)]) -> String {
+pub fn build_input(items: &[&Item], today: Date, glossary: &[(String, String)], me: &[String]) -> String {
     let rows: Vec<Value> = items
         .iter()
         .map(|it| {
@@ -51,6 +63,10 @@ pub fn build_input(items: &[&Item], today: Date, glossary: &[(String, String)]) 
                 "kind": it.get("kind").cloned().unwrap_or(Value::Null),
                 "first": {"from": first_of(it, ["user_display", "latest_user_display"]), "text": take_chars(first, TEXT_LIMIT)},
             });
+            let mine = my_reactions(it);
+            if !mine.is_empty() {
+                row["my_reactions"] = json!(mine);
+            }
             let latest = text(it, "latest_text");
             if !latest.is_empty() && latest != first {
                 row["latest"] = json!({"from": text(it, "latest_user_display"), "text": take_chars(latest, TEXT_LIMIT)});
@@ -59,7 +75,11 @@ pub fn build_input(items: &[&Item], today: Date, glossary: &[(String, String)]) 
         })
         .collect();
     let known: Vec<Value> = glossary.iter().map(|(term, meaning)| json!({"term": term, "meaning": meaning})).collect();
-    format!("今日は {} です。次のメッセージを判定してください。\n{}", today.iso(), json!({"glossary": known, "messages": rows}))
+    let mut input = json!({"glossary": known, "messages": rows});
+    if !me.is_empty() {
+        input["me"] = json!(me);
+    }
+    format!("今日は {} です。次のメッセージを判定してください。\n{}", today.iso(), input)
 }
 
 fn is_due(s: &str) -> bool {
@@ -118,7 +138,7 @@ mod tests {
     #[test]
     fn input_has_glossary_and_output_has_terms() {
         let it = item(json!({"id": "x", "text": "ZX-01 の件"}));
-        let sent = build_input(&[&it], Date::new(2026, 12, 3).unwrap(), &[("ZX-01".into(), "全社の定例".into())]);
+        let sent = build_input(&[&it], Date::new(2026, 12, 3).unwrap(), &[("ZX-01".into(), "全社の定例".into())], &[]);
         assert!(sent.starts_with("今日は 2026-12-03 です。"));
         let sent: Value = serde_json::from_str(sent.split_once('\n').unwrap().1).unwrap();
         assert_eq!(sent["glossary"], json!([{"term": "ZX-01", "meaning": "全社の定例"}]));
@@ -134,17 +154,46 @@ mod tests {
     }
 
     #[test]
+    fn input_has_only_my_own_reactions() {
+        let a = item(json!({"id": "x", "text": "確認をお願いします", "reactions": [
+            {"name": "eyes", "count": 2, "mine": false}, {"name": "ok_hand", "count": 1, "mine": true}]}));
+        let b = item(json!({"id": "y", "text": "共有です", "reactions": [{"name": "+1", "count": 3, "mine": false}]}));
+        let sent = build_input(&[&a, &b], Date::new(2026, 12, 3).unwrap(), &[], &[]);
+        let rows = serde_json::from_str::<Value>(sent.split_once('\n').unwrap().1).unwrap()["messages"].clone();
+        assert_eq!(rows[0]["my_reactions"], json!(["ok_hand"]));
+        assert!(rows[1].get("my_reactions").is_none());
+    }
+
+    #[test]
     fn input_separates_first_and_latest_posts() {
         let a = item(json!({"id": "x", "text": "確認をお願いします", "user_display": "test_user_01",
             "latest_text": "確認しました", "latest_user_display": "test_user_02"}));
         let b = item(json!({"id": "y", "text": "同じ文", "latest_text": "同じ文"}));
-        let sent = build_input(&[&a, &b], Date::new(2026, 12, 3).unwrap(), &[]);
+        let sent = build_input(&[&a, &b], Date::new(2026, 12, 3).unwrap(), &[], &[]);
         let rows = serde_json::from_str::<Value>(sent.split_once('\n').unwrap().1).unwrap()["messages"].clone();
         assert_eq!(rows[0]["first"], json!({"from": "test_user_01", "text": "確認をお願いします"}));
         assert_eq!(rows[0]["latest"], json!({"from": "test_user_02", "text": "確認しました"}));
         assert!(rows[1].get("latest").is_none());
         let out = parse_result(&result(json!([{"id": "x", "is_task": true, "done": true}, {"id": "y", "is_task": true, "done": "yes"}])), &ids(&["x", "y"])).unwrap();
         assert_eq!((out["x"].done, out["y"].done), (true, false));
+    }
+
+    #[test]
+    fn 本人名は空でなければ最上位へ渡し本人の依頼と返答を区別する() {
+        let it = item(json!({"id": "x", "text": "確認をお願いします", "user_display": "test_user_02",
+            "latest_text": "確認しました", "latest_user_display": "test_user_01"}));
+        for me in [vec![], vec!["test_user_01".to_string(), "test_user_03".to_string()]] {
+            let sent = build_input(&[&it], Date::new(2026, 12, 3).unwrap(), &[], &me);
+            let input: Value = serde_json::from_str(sent.split_once('\n').unwrap().1).unwrap();
+            if me.is_empty() {
+                assert!(input.get("me").is_none());
+            } else {
+                assert_eq!(input["me"], json!(me));
+                assert_eq!(input["messages"][0]["latest"]["from"], "test_user_01");
+            }
+        }
+        assert!(SYSTEM_PROMPT.contains("本人が出した依頼、本人以外の特定の人に宛てた依頼、単なる共有や報告は is_task を false"));
+        assert!(SYSTEM_PROMPT.contains("latest の from が本人で、依頼への返事になっていれば done を true"));
     }
 
     #[test]

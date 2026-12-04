@@ -13,7 +13,8 @@ pub const PET_MAX: usize = 6;
 const DONE_JUMP: Duration = Duration::from_millis(3000);
 const HOP_HEIGHT: f32 = 7.0;
 // 1秒に60回動かす。Electron 版の requestAnimationFrame に合わせる
-const TICK: Duration = Duration::from_micros(16_667);
+// 毎秒30回。動く速さは経過時間で決めるため、刻みを粗くしても変わらない
+const TICK: Duration = Duration::from_micros(33_333);
 
 struct Kind {
     sheet: &'static str,
@@ -73,6 +74,20 @@ pub struct Pets {
     seed: u64,
     last: Instant,
     _tick: Option<Task<()>>,
+}
+
+impl Pets {
+    // 画面に出る状態（位置は画素の半分の刻み、絵、絵のコマ）
+    fn shown(&self) -> Vec<(u64, i32, &'static str, usize)> {
+        let mut shown: Vec<_> = self.pets.iter().map(|(id, pet)| (*id, (pet.x * 2.0).round() as i32, pet.anim, pet.frame)).collect();
+        shown.sort_by_key(|s| s.0);
+        shown
+    }
+
+    // 跳ねている間は、高さが時刻で変わる
+    fn hopping(&self) -> bool {
+        self.pets.values().any(|pet| pet.hop_started.is_some())
+    }
 }
 
 impl Default for Pets {
@@ -221,8 +236,12 @@ impl TerpApp {
                 loop {
                     cx.background_executor().timer(TICK).await;
                     if this.update_in(cx, |app, window, cx| {
+                        // 見た目が変わったときだけ描き直す。立ち止まっている間は、絵のコマが進むまで窓を描き直さない
+                        let (before, hopping) = (app.pets.shown(), app.pets.hopping());
                         app.update_pets(window, cx);
-                        cx.notify();
+                        if hopping || app.pets.shown() != before {
+                            cx.notify();
+                        }
                     })
                     .is_err()
                     {

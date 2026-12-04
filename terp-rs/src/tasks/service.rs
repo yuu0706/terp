@@ -13,7 +13,7 @@ use std::time::Duration;
 #[derive(Clone, Debug)]
 pub struct TasksConfig {
     pub poll_interval_sec: u64,
-    /// 最新の動きがこの日数より古い会話は、新しい候補にしない
+    /// 最新の動きがこの日数より古い会話は、新しいタスクにしない
     pub chat_max_age_days: u64,
     pub state_dir: PathBuf,
     pub inbox_state_dir: PathBuf,
@@ -79,10 +79,8 @@ pub enum ReadOnly {
 /// 画面に出す一式
 #[derive(Clone, Debug, Default)]
 pub struct Snapshot {
-    /// 候補と完了の候補
-    pub approvals: Vec<Task>,
+    /// 今動かすものと完了の候補
     pub active: Vec<Task>,
-    pub waiting: Vec<Task>,
     pub terms: Vec<TermEntry>,
     pub status: Status,
 }
@@ -245,7 +243,8 @@ impl Service {
         let texts: Vec<&str> = batch.iter().map(|it| rules::item_text(it)).collect();
         let relevant = glossary::relevant(&self.inner.lock().unwrap().glossary, &texts);
         // claude の応答は数十秒かかるため、状態の鍵を持たずに呼ぶ
-        let answered = ask(judge::SYSTEM_PROMPT, &judge::build_input(&refs, Date::today(), &relevant)).and_then(|body| judge::parse_result(&body, &ids));
+        let me = load_self_names(&self.cfg.inbox_state_dir.join("self_names.json"));
+        let answered = ask(judge::SYSTEM_PROMPT, &judge::build_input(&refs, Date::today(), &relevant, &me)).and_then(|body| judge::parse_result(&body, &ids));
         let mut guard = self.inner.lock().unwrap();
         let inner = &mut *guard;
         let Some(state) = inner.state.as_mut() else {
@@ -335,13 +334,20 @@ impl Service {
                 .collect()
         };
         Snapshot {
-            approvals: pick(&[engine::PROPOSED, engine::DONE_SUGGESTED]),
-            active: pick(&[engine::ACTIVE]),
-            waiting: pick(&[engine::WAITING]),
+            active: pick(&[engine::ACTIVE, engine::DONE_SUGGESTED]),
             terms: engine::pending_terms(state).into_iter().cloned().collect(),
             status,
         }
     }
+}
+
+fn load_self_names(path: &std::path::Path) -> Vec<String> {
+    type Names = std::collections::BTreeMap<String, std::collections::BTreeMap<String, Vec<String>>>;
+    let names = std::fs::read(path).ok().and_then(|body| serde_json::from_slice::<Names>(&body).ok()).unwrap_or_default();
+    let mut all: Vec<String> = names.into_values().flat_map(|accounts| accounts.into_values().flatten()).collect();
+    all.sort();
+    all.dedup();
+    all
 }
 
 fn load_links(path: &std::path::Path) -> Result<links::ManualLinks, String> {
@@ -420,14 +426,13 @@ mod tests {
         std::fs::write(b.root.join("manual.md"), "- [ ] 見積もりの返事を送る\n").unwrap();
         b.service.poll_once(&no_ai);
         let snap = b.service.snapshot();
-        assert!(snap.approvals.is_empty());
         assert_eq!(snap.active.iter().map(|t| t.title.as_str()).collect::<Vec<_>>(), vec!["検索の速度を直す", "見積もりの返事を送る"]);
         assert!(snap.status.inbox_error.is_none() && snap.status.last_poll_at.is_some() && snap.status.read_only.is_none());
         assert_eq!(saved(&b).tasks.len(), 2);
         assert_eq!(std::fs::read_to_string(b.root.join("jarvis/glossary.md")).unwrap(), glossary::TEMPLATE);
         let id = snap.active[0].id.clone();
-        assert_eq!(b.service.decide(&id, "wait", Some(engine::ACTIVE)).unwrap().state, engine::WAITING);
-        assert_eq!(b.service.decide(&id, "wait", Some(engine::ACTIVE)), Err(ServiceError::Decide(DecideError::Stale)));
+        assert_eq!(b.service.decide(&id, "done", Some(engine::ACTIVE)).unwrap().state, engine::DONE);
+        assert_eq!(b.service.decide(&id, "done", Some(engine::ACTIVE)), Err(ServiceError::Decide(DecideError::Stale)));
         assert_eq!(saved(&b).tasks.iter().filter(|t| t.state == engine::ACTIVE).count(), 1);
         let _ = std::fs::remove_dir_all(&b.root);
     }
@@ -451,7 +456,7 @@ mod tests {
         assert_eq!(prompts.borrow().len(), 1);
         assert!(prompts.borrow()[0].contains(r#""meaning":"見積もりの相談""#) && !prompts.borrow()[0].contains(ids[2]));
         let snap = b.service.snapshot();
-        assert_eq!(snap.approvals.iter().map(|t| (t.title.as_str(), t.decided_by.as_str())).collect::<Vec<_>>(), vec![("状況を返す", "ai")]);
+        assert_eq!(snap.active.iter().map(|t| (t.title.as_str(), t.decided_by.as_str())).collect::<Vec<_>>(), vec![("状況を返す", "ai")]);
         assert_eq!(snap.status.judge_queue, 1);
         // 残りの1件は、待ち時間が過ぎるまで判定しない
         b.service.poll_once(&ask);
@@ -466,7 +471,7 @@ mod tests {
         b.service.poll_once(&|_, _| Err("claude の実行に失敗しました".into()));
         let snap = b.service.snapshot();
         assert_eq!((snap.status.judge_error.as_deref(), snap.status.judge_queue), (Some("claude の実行に失敗しました"), 2));
-        assert!(snap.approvals.is_empty());
+        assert!(snap.active.is_empty());
         assert!(saved(&b).judge_queue.iter().all(|q| q.attempts == 1));
         let _ = std::fs::remove_dir_all(&b.root);
     }
@@ -484,7 +489,8 @@ mod tests {
         b.service.poll_once(&no_ai);
         let snap = b.service.snapshot();
         assert_eq!(snap.status.read_only, Some(ReadOnly::Legacy));
-        assert_eq!(snap.approvals.iter().map(|t| t.id.as_str()).collect::<Vec<_>>(), vec!["t1"]);
+        assert!(snap.active.is_empty());
+        assert_eq!(saved(&b).tasks[0].state, engine::PROPOSED);
         assert_eq!(b.service.decide("t1", "approve", None), Err(ServiceError::ReadOnly));
         assert_eq!(std::fs::read_to_string(state_dir.join("tasks.json")).unwrap(), old);
         // 以前の常駐が止まると、次の回から書き手を引き継ぐ
@@ -493,7 +499,7 @@ mod tests {
         let snap = b.service.snapshot();
         assert_eq!(snap.status.read_only, None);
         assert_eq!(snap.active[0].id, "t1");
-        assert_eq!(b.service.decide("t1", "wait", None).unwrap().state, engine::WAITING);
+        assert_eq!(b.service.decide("t1", "done", None).unwrap().state, engine::DONE);
         assert_eq!(saved(&b).version, crate::tasks::store::STATE_VERSION);
         let _ = std::fs::remove_dir_all(&b.root);
     }
@@ -538,7 +544,7 @@ mod tests {
         let b = bench("broken", Some("{ 壊れた"));
         b.service.poll_once(&no_ai);
         let snap = b.service.snapshot();
-        assert!(snap.status.store_error.is_some() && snap.approvals.is_empty());
+        assert!(snap.status.store_error.is_some() && snap.active.is_empty());
         assert!(matches!(b.service.decide("t1", "approve", None), Err(ServiceError::Store(_))));
         assert_eq!(std::fs::read_to_string(b.root.join("jarvis/tasks.json")).unwrap(), "{ 壊れた");
         std::fs::write(b.root.join("jarvis/tasks.json"), r#"{"tasks": []}"#).unwrap();
@@ -563,7 +569,7 @@ mod tests {
     #[test]
     fn migration_saves_the_new_version_even_without_changed_tasks() {
         let b = bench("migration-version", Some(r#"{"version":3,"tasks":[]}"#));
-        assert_eq!(saved(&b).version, 4);
+        assert_eq!(saved(&b).version, crate::tasks::store::STATE_VERSION);
         let _ = std::fs::remove_dir_all(&b.root);
     }
 
@@ -604,6 +610,52 @@ mod tests {
         let _ = std::fs::remove_dir_all(&b.root);
     }
 
+    #[test]
+    fn 本人名は判定ごとに全サービスから重複を除き整列して読み込む() {
+        let b = bench("self-names", None);
+        let path = b.service.cfg.inbox_state_dir.join("self_names.json");
+        let batch = [crate::tasks::rules::tests::item(chat("slack:test_account_01:C1:1", "mention", "確認をお願いします"))];
+        let check = |expected: Option<serde_json::Value>| {
+            b.service.judge(&batch, &|_, prompt| {
+                let input: serde_json::Value = serde_json::from_str(prompt.split_once('\n').unwrap().1).unwrap();
+                assert_eq!(input.get("me"), expected.as_ref());
+                Ok("[]".into())
+            });
+            assert!(b.service.snapshot().status.judge_error.is_none());
+        };
+        check(None);
+        std::fs::write(&path, json!({"slack": {"test_account_01": ["test_user_03", "test_user_01"],
+            "test_account_02": ["test_user_01"]}, "github": {"test_account_03": ["test_user_02", "test_user_03"]},
+            "chatwork": {"test_account_04": []}}).to_string()).unwrap();
+        check(Some(json!(["test_user_01", "test_user_02", "test_user_03"])));
+        std::fs::write(&path, json!({"github": {"test_account_01": ["test_user_04"]}}).to_string()).unwrap();
+        check(Some(json!(["test_user_04"])));
+        std::fs::write(&path, "{ 不正な形式").unwrap();
+        check(None);
+        std::fs::remove_file(&path).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        check(None);
+        let _ = std::fs::remove_dir_all(&b.root);
+    }
+
+    #[test]
+    fn 稼働中と完了の候補を同じ一覧に期限順で表示する() {
+        let state = json!({"version": crate::tasks::store::STATE_VERSION, "tasks": [
+            {"id": "t1", "key": "manual:1", "title": "確認する", "state": "active", "due": "2026-12-05"},
+            {"id": "t2", "key": "manual:2", "title": "返答する", "state": "done_suggested", "due": "2026-12-04"},
+            {"id": "t4", "key": "manual:4", "title": "完了", "state": "done"},
+            {"id": "t5", "key": "manual:5", "title": "除外", "state": "dismissed"}
+        ]}).to_string();
+        let b = bench("unified-snapshot", Some(&state));
+        let snap = b.service.snapshot();
+        assert_eq!(snap.active.iter().map(|t| t.id.as_str()).collect::<Vec<_>>(), vec!["t2", "t1"]);
+        b.service.decide("t2", "dismiss", Some(engine::DONE_SUGGESTED)).unwrap();
+        assert_eq!(b.service.snapshot().active[0].state, engine::ACTIVE);
+        b.service.decide("t1", "dismiss", Some(engine::ACTIVE)).unwrap();
+        assert_eq!(b.service.snapshot().active.len(), 1);
+        let _ = std::fs::remove_dir_all(&b.root);
+    }
+
     /// 手元の受け口を実際に読み、空の状態へ反映した件数を見る。状態ファイルは一時の場所に書き、AI は呼ばない。
     /// `cargo test real_inbox -- --ignored --nocapture` で回す。
     #[test]
@@ -614,7 +666,7 @@ mod tests {
         let service = Service::new(cfg);
         service.poll_once(&no_ai);
         let snap = service.snapshot();
-        println!("approvals={} active={} waiting={} queue={} status={:?}", snap.approvals.len(), snap.active.len(), snap.waiting.len(), snap.status.judge_queue, snap.status);
+        println!("active={} queue={} status={:?}", snap.active.len(), snap.status.judge_queue, snap.status);
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -629,12 +681,12 @@ mod tests {
         *b.body.lock().unwrap() = json!([done, chat(ids[1], "dm", "来週の打ち合わせの日程を教えてもらえますか")]).to_string();
         b.service.poll_once(&ask_claude("haiku", 120));
         let snap = b.service.snapshot();
-        println!("judge_error={:?} approvals={:?}", snap.status.judge_error, snap.approvals.iter().map(|t| (&t.title, &t.reason)).collect::<Vec<_>>());
+        println!("judge_error={:?} active={:?}", snap.status.judge_error, snap.active.iter().map(|t| (&t.title, &t.reason)).collect::<Vec<_>>());
         let all = saved(&b);
         println!("all={:?}", all.tasks.iter().map(|t| (&t.state, &t.title, &t.reason)).collect::<Vec<_>>());
         assert!(snap.status.judge_error.is_none());
         assert_eq!(all.tasks.iter().filter(|t| t.state == engine::DISMISSED && t.reason == engine::DONE_INFERRED_REASON).count(), 1);
-        assert_eq!(snap.approvals.len(), 1);
+        assert_eq!(snap.active.len(), 1);
         let _ = std::fs::remove_dir_all(&b.root);
     }
 }
