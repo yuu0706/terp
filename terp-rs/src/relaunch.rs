@@ -301,7 +301,10 @@ impl TerpApp {
 
     /// 端末の窓の位置と大きさを控えに写す。全画面の間は、全画面に入る前の位置を残す。
     pub(crate) fn remember_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if window.is_fullscreen() {
+        let display = window.display(cx).map(|d| u64::from(d.id()));
+        // 全画面の間は、全画面に入る前の位置を残す。ただし残した位置が別の画面のもの（全画面のまま使い続けて、前の位置を知らない）なら、
+        // 開き直すと別の画面で全画面に戻ってしまうため、この画面いっぱいの位置を残す
+        if window.is_fullscreen() && self.ui.window.as_ref().is_some_and(|w| w.display == display) {
             return;
         }
         let b = window.bounds();
@@ -310,7 +313,7 @@ impl TerpApp {
             y: f32::from(b.origin.y),
             width: f32::from(b.size.width),
             height: f32::from(b.size.height),
-            display: window.display(cx).map(|d| u64::from(d.id())),
+            display,
         });
     }
 }
