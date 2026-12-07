@@ -4,7 +4,7 @@
 use super::engine::{self, DecideError};
 use super::glossary::{self, Glossary};
 use super::store::{State, Store, Task, TermEntry};
-use super::{Date, Item, inbox, judge, linked, links, now_iso, now_ts, rules};
+use super::{Date, Item, handoff_link, inbox, judge, linked, links, now_iso, now_ts, rules};
 use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::Mutex;
@@ -22,6 +22,8 @@ pub struct TasksConfig {
     // AI への指示文の差し替えを置く場所（crate::prompts）
     pub prompts_dir: PathBuf,
     pub links_file: PathBuf,
+    /// 引き継ぎ資料の置き場所（crate::handoff）。読むだけで書き換えない
+    pub handoff_dir: PathBuf,
     pub judge_enabled: bool,
     pub judge_batch_size: usize,
     pub judge_max_wait_sec: f64,
@@ -45,6 +47,7 @@ impl Default for TasksConfig {
             glossary_file: state.join("jarvis/glossary.md"),
             prompts_dir: crate::prompts::dir(),
             links_file: state.join("jarvis/links.md"),
+            handoff_dir: crate::handoff::root(),
             judge_enabled: true,
             judge_batch_size: 5,
             judge_max_wait_sec: 600.0,
@@ -86,6 +89,8 @@ pub struct Snapshot {
     pub active: Vec<Task>,
     pub terms: Vec<TermEntry>,
     pub status: Status,
+    /// 引き継ぎ資料（保管済みを含む）。行ごとに、つながる資料を出すのに使う
+    pub handoffs: Vec<crate::handoff::Found>,
 }
 
 #[derive(Debug, PartialEq)]
@@ -230,6 +235,7 @@ impl Service {
                 Err(e) => inner.status.manual_error = Some(e.clone()),
             }
             linked::follow(state, &now);
+            handoff_link::follow(state, &self.handoffs(), &now);
             inner.status.last_poll_at = Some(now.clone());
             let due = engine::judge_due(state, self.cfg.judge_enabled, self.cfg.judge_batch_size, self.cfg.judge_max_wait_sec, now_ts());
             let batch = if due { state.judge_queue.iter().take(self.cfg.judge_batch_size).map(|q| q.item.clone()).collect() } else { Vec::new() };
@@ -323,6 +329,13 @@ impl Service {
         };
     }
 
+    /// 引き継ぎ資料を、保管済みも含めて読む。
+    fn handoffs(&self) -> Vec<crate::handoff::Found> {
+        let mut docs = crate::handoff::scan(&self.cfg.handoff_dir, false);
+        docs.extend(crate::handoff::scan(&self.cfg.handoff_dir, true));
+        docs
+    }
+
     pub fn snapshot(&self) -> Snapshot {
         let inner = self.inner.lock().unwrap();
         let mut status = inner.status.clone();
@@ -347,6 +360,7 @@ impl Service {
                 .collect()
         };
         Snapshot {
+            handoffs: self.handoffs(),
             active: pick(&[engine::ACTIVE, engine::DONE_SUGGESTED]),
             terms: engine::pending_terms(state).into_iter().cloned().collect(),
             status,
@@ -406,6 +420,7 @@ mod tests {
             glossary_file: state_dir.join("glossary.md"),
             prompts_dir: root.join("prompts"),
             links_file: state_dir.join("links.md"),
+            handoff_dir: root.join("handoff"),
             manual_file: root.join("manual.md"),
             state_dir,
             inbox_state_dir: inbox_dir,
@@ -681,7 +696,7 @@ mod tests {
     #[ignore]
     fn real_inbox_dry_run() {
         let root = temp_dir("service-real");
-        let cfg = TasksConfig { state_dir: root.join("jarvis"), judge_enabled: false, ..Default::default() };
+        let cfg = TasksConfig { state_dir: root.join("jarvis"), handoff_dir: root.join("handoff"), judge_enabled: false, ..Default::default() };
         let service = Service::new(cfg);
         service.poll_once(&no_ai);
         let snap = service.snapshot();

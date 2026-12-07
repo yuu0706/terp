@@ -490,6 +490,8 @@ impl BoardWindow {
                     .min_w_0()
                     .items_center()
                     .gap_2()
+                    // タスクの番号。消さず使い回さないため、会話や引き継ぎ資料からこの番号で指せる
+                    .when_some(crate::tasks::handoff_link::number(task), |d, n| d.child(div().flex_none().text_xs().text_color(p.muted).child(format!("#{n}"))))
                     .when(!task_kind(task).is_empty(), |d| {
                         d.child(div().flex_none().px_1().rounded_sm().border_1().border_color(p.success).text_xs().text_color(p.success).child(task_kind(task)))
                     })
@@ -536,8 +538,61 @@ impl BoardWindow {
                     .child(div().flex_1()),
             );
         }
+        let handoff = self.handoff_block(task, indent, p);
         // 行は1件ずつカードにして区切る
-        div().flex().flex_col().flex_none().mx(px(CARD_GAP)).my(px(CARD_GAP / 2.0)).rounded_md().border_1().border_color(p.border).bg(p.card).overflow_hidden().child(summary).when(!all.is_empty(), |d| d.child(links)).into_any_element()
+        div()
+            .flex()
+            .flex_col()
+            .flex_none()
+            .mx(px(CARD_GAP))
+            .my(px(CARD_GAP / 2.0))
+            .rounded_md()
+            .border_1()
+            .border_color(p.border)
+            .bg(p.card)
+            .overflow_hidden()
+            .child(summary)
+            .children(handoff)
+            .when(!all.is_empty(), |d| d.child(links))
+            .into_any_element()
+    }
+
+    /// つながる引き継ぎ資料の状態・残りの作業・止めている条件。資料が無ければ出さない。
+    fn handoff_block(&self, task: &Task, indent: f32, p: &Palette) -> Option<AnyElement> {
+        let found = crate::tasks::handoff_link::doc_for(task, &self.snapshot.handoffs)?;
+        let doc = found.doc.as_ref()?;
+        let open: Vec<&crate::handoff::Item> = doc.open_remaining().collect();
+        let status = if found.archived { "保管済み".to_string() } else { doc.status.clone() };
+        let head = match open.len() {
+            0 => format!("{status}・残りの作業なし"),
+            n => format!("{status}・残り {n} 件"),
+        };
+        let first_line = |t: &str| t.lines().next().unwrap_or_default().to_string();
+        let line = |label: &'static str, body: gpui::Div| {
+            div().flex().items_start().gap_2().min_h(px(22.0)).text_sm().child(div().flex_none().w(px(LINK_KIND_W)).pt(px(2.0)).text_xs().text_color(p.muted).child(label)).child(body)
+        };
+        let mut block = div().flex().flex_col().pl(px(indent)).pr_3().pb_2().child(line(
+            "引き継ぎ資料",
+            div()
+                .flex_1()
+                .min_w_0()
+                .flex()
+                .gap_2()
+                .child(div().truncate().child(doc.title.clone()))
+                .child(div().flex_none().text_color(if crate::tasks::handoff_link::finished(found) { p.success } else { p.muted }).child(head))
+                .child(div().flex_none().text_xs().pt(px(2.0)).text_color(p.muted).child(found.name.clone())),
+        ));
+        // 多いと行が縦に伸びるため、残りの作業は先頭の3件まで出す
+        for item in open.iter().take(3) {
+            block = block.child(line("", div().flex_1().min_w_0().truncate().child(format!("{}. {}", item.id, first_line(&item.text)))));
+        }
+        if open.len() > 3 {
+            block = block.child(line("", div().text_xs().text_color(p.muted).child(format!("ほか {} 件", open.len() - 3))));
+        }
+        for waiting in doc.waiting.iter().take(2) {
+            block = block.child(line("止めている条件", div().flex_1().min_w_0().truncate().text_color(p.warning).child(first_line(waiting))));
+        }
+        Some(block.into_any_element())
     }
 
     fn example_cell(&self, term: &str, example: String, source: Option<String>, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
