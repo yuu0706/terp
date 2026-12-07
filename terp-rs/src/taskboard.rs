@@ -155,6 +155,11 @@ pub fn link_of(task: &Task) -> Option<String> {
     task.sources.iter().find_map(|s| s.app_url.clone()).or_else(|| task.sources.iter().find_map(|s| s.url.clone()))
 }
 
+/// 用語の行に出す使用例と、それを押したときに開く先。いちばん新しい例を使う。
+pub fn term_source(term: &TermEntry) -> (String, Option<String>) {
+    term.examples.last().map(|e| (e.excerpt.clone(), e.url.clone().filter(|u| !u.is_empty()))).unwrap_or_default()
+}
+
 /// 期限の表示（月/日）と、期限切れ・今日までの札。
 pub fn due_label(due: Option<&str>, today: &str) -> (String, Option<(&'static str, bool)>) {
     let Some(date) = due.and_then(Date::parse_iso) else {
@@ -509,8 +514,26 @@ impl BoardWindow {
         div().flex().flex_col().flex_none().mx(px(CARD_GAP)).my(px(CARD_GAP / 2.0)).rounded_md().border_1().border_color(p.border).bg(p.card).overflow_hidden().child(summary).when(!all.is_empty(), |d| d.child(links)).into_any_element()
     }
 
+    fn example_cell(&self, term: &str, example: String, source: Option<String>, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
+        let name = format!("term-{term}-example");
+        let cell = div().id(SharedString::from(name.clone())).text_xs().text_color(p.muted).child(self.selectable(name.clone(), example, p, cx));
+        match source {
+            Some(url) => cell
+                .hover(|s| s.text_color(p.accent))
+                .tooltip(|_, cx| crate::tooltip::text("元の投稿を開く（引くと文字を選ぶ）", cx))
+                // 引いて文字を選んだ後の離す動きでは開かない
+                .on_click(cx.listener(move |board, _: &ClickEvent, _, cx| {
+                    if !board.has_selection(&name) {
+                        cx.open_url(&url);
+                    }
+                }))
+                .into_any_element(),
+            None => cell.into_any_element(),
+        }
+    }
+
     fn term_row(&self, term: &TermEntry, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
-        let example = term.examples.last().map(|e| e.excerpt.clone()).unwrap_or_default();
+        let (example, source) = term_source(term);
         let enabled = self.can_act();
         let name = term.term.clone();
         div()
@@ -531,7 +554,7 @@ impl BoardWindow {
                     .child(div().flex_1())
                     .child(div().flex_none().text_xs().text_color(p.muted).child(format!("{}回", term.count))),
             )
-            .when(!example.is_empty(), |d| d.child(div().text_xs().text_color(p.muted).child(self.selectable(format!("term-{}-example", term.term), example, p, cx))))
+            .when(!example.is_empty(), |d| d.child(self.example_cell(&term.term, example, source, p, cx)))
             .when_some(self.term_inputs.get(&term.term).map(|(input, _)| input.clone()), |d, input| {
                 d.child(
                     div()
@@ -861,6 +884,16 @@ mod tests {
 
     fn task(key: &str, sources: Vec<Source>) -> Task {
         serde_json::from_value(serde_json::json!({"id": "t1", "key": key, "state": "proposed", "title": "設定", "sources": sources})).unwrap()
+    }
+
+    #[test]
+    fn term_example_and_its_link_come_from_the_latest_example() {
+        let term = |examples: serde_json::Value| -> TermEntry { serde_json::from_value(serde_json::json!({"term": "ZX-01", "examples": examples})).unwrap() };
+        let two = term(serde_json::json!([{"excerpt": "古い例", "url": "https://example.com/old"}, {"excerpt": "新しい例", "url": "https://example.com/new"}]));
+        assert_eq!(term_source(&two), ("新しい例".to_string(), Some("https://example.com/new".to_string())));
+        assert_eq!(term_source(&term(serde_json::json!([{"excerpt": "例", "url": ""}]))), ("例".to_string(), None));
+        assert_eq!(term_source(&term(serde_json::json!([{"excerpt": "例"}]))), ("例".to_string(), None));
+        assert_eq!(term_source(&term(serde_json::json!([]))), (String::new(), None));
     }
 
     #[test]
