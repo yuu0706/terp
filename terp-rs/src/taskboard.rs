@@ -11,8 +11,7 @@ use gpui::{
     WindowKind, WindowOptions, div, point, prelude::*, px, size,
 };
 use crate::input::{InputEvent, TextInput};
-use gpui::{ClipboardItem, Entity, FocusHandle, HighlightStyle, MouseDownEvent, MouseMoveEvent, MouseUpEvent, StyledText, Subscription};
-use std::collections::HashMap;
+use gpui::{ClipboardItem, Entity, FocusHandle, Focusable, HighlightStyle, MouseDownEvent, MouseMoveEvent, MouseUpEvent, StyledText, Subscription};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -77,8 +76,8 @@ pub struct BoardWindow {
     service: Arc<Service>,
     snapshot: Snapshot,
     toast: Option<(String, Tone, Instant)>,
-    // 確かめたい用語ごとの、意味の入力欄。鍵は用語と場面の組（glossary::key）
-    term_inputs: HashMap<String, (Entity<TextInput>, Subscription)>,
+    // 用語の意味を入力するポップアップ。開いている間だけ持つ
+    term_dialog: Option<TermDialog>,
     focus: FocusHandle,
     // 窓に掛けてある背景の種類。設定で透過が変わったら掛け直す
     background: Option<gpui::WindowBackgroundAppearance>,
@@ -153,6 +152,19 @@ pub fn source_label(key: &str) -> &'static str {
 /// 件名を押したときに開く先。Slack はアプリで直接開くリンクを優先する。
 pub fn link_of(task: &Task) -> Option<String> {
     task.sources.iter().find_map(|s| s.app_url.clone()).or_else(|| task.sources.iter().find_map(|s| s.url.clone()))
+}
+
+/// 意味の入力欄に全角40字（text_sm の 14px）が1行で入る幅。560px に、欄の余白と枠 18px・「登録する」と間 92px・ポップアップの余白と枠 26px を足して切り上げた
+const TERM_POPUP_W: f32 = 720.0;
+/// 押した位置からポップアップの上端までの間。押したボタンに重ならないようにする
+const TERM_POPUP_GAP: f32 = 18.0;
+
+struct TermDialog {
+    term: TermEntry,
+    // ポップアップの右上の角を置く位置
+    at: gpui::Point<gpui::Pixels>,
+    input: Entity<TextInput>,
+    _sub: Subscription,
 }
 
 /// 用語の行の鍵。同じ用語でも場面が違えば別の行になる。
@@ -242,56 +254,58 @@ fn ordered_links(task: &Task) -> Vec<&Link> {
 
 impl BoardWindow {
     pub fn new(service: Arc<Service>, cx: &mut Context<Self>) -> Self {
-        let mut board = BoardWindow { snapshot: service.snapshot(), service, toast: None, term_inputs: HashMap::new(), focus: cx.focus_handle(), background: None, backdrop: Default::default(), selection: None };
-        board.sync_term_inputs(cx);
-        board
+        BoardWindow { snapshot: service.snapshot(), service, toast: None, term_dialog: None, focus: cx.focus_handle(), background: None, backdrop: Default::default(), selection: None }
     }
 
     pub fn refresh(&mut self, cx: &mut Context<Self>) {
         self.snapshot = self.service.snapshot();
-        self.sync_term_inputs(cx);
         cx.notify();
     }
 
-    /// 一覧にある用語の分だけ入力欄を持つ。入力の途中の欄は、取得で一覧が新しくなっても作り直さない。
-    fn sync_term_inputs(&mut self, cx: &mut Context<Self>) {
-        let terms: Vec<(String, String)> = self.snapshot.terms.iter().map(|t| (term_key(t), t.guess.clone())).collect();
-        self.term_inputs.retain(|term, _| terms.iter().any(|(t, _)| t == term));
-        for (term, guess) in terms {
-            if self.term_inputs.contains_key(&term) {
-                continue;
-            }
-            // AI の推測を初めの値にし、合っていれば Enter だけで登録できるようにする
-            let input = cx.new(|cx| {
-                let mut input = TextInput::new("意味を入力", cx);
-                input.set_text(&guess, cx);
-                input
-            });
-            let key = term.clone();
-            let sub = cx.subscribe(&input, move |board: &mut BoardWindow, _, event: &InputEvent, cx| {
-                if matches!(event, InputEvent::Submit { .. }) {
-                    board.answer_term(&key, cx);
-                }
-            });
-            self.term_inputs.insert(term, (input, sub));
+    /// 用語の意味を入力するポップアップを、押した位置のすぐ下に開く。AI の推測を初めの値にし、合っていれば Enter だけで登録できるようにする。
+    fn open_term_dialog(&mut self, key: &str, at: gpui::Point<gpui::Pixels>, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(term) = self.snapshot.terms.iter().find(|t| term_key(t) == key).cloned() else { return };
+        let input = cx.new(|cx| {
+            let mut input = TextInput::new("意味を入力", cx);
+            input.set_text(&term.guess, cx);
+            input.select_all_text(cx);
+            input
+        });
+        let sub = cx.subscribe_in(&input, window, |board, _, event: &InputEvent, window, cx| match event {
+            InputEvent::Submit { .. } => board.answer_term(window, cx),
+            InputEvent::Cancel => board.close_term_dialog(window, cx),
+            _ => {}
+        });
+        window.focus(&input.read(cx).focus_handle(cx), cx);
+        self.term_dialog = Some(TermDialog { term, at: gpui::point(at.x, at.y + px(TERM_POPUP_GAP)), input, _sub: sub });
+        cx.notify();
+    }
+
+    fn close_term_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.term_dialog.take().is_some() {
+            window.focus(&self.focus, cx);
+            cx.notify();
         }
     }
 
-    fn answer_term(&mut self, key: &str, cx: &mut Context<Self>) {
-        let Some(meaning) = self.term_inputs.get(key).map(|(input, _)| input.read(cx).text().trim().to_string()) else { return };
-        let Some((term, scene)) = self.snapshot.terms.iter().find(|t| term_key(t) == key).map(|t| (t.term.clone(), t.scene.clone())) else { return };
-        let (term, scene) = (term.as_str(), scene.as_str());
+    /// ポップアップの意味を用語集に登録する。登録できなかったときは、入力を残して開いたままにする。
+    fn answer_term(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(dialog) = self.term_dialog.as_ref() else { return };
+        let meaning = dialog.input.read(cx).text().trim().to_string();
+        let (term, scene) = (dialog.term.term.clone(), dialog.term.scene.clone());
         if meaning.is_empty() {
             return self.show_toast("意味を入力してください。".into(), Tone::Warning, cx);
         }
-        let (text, tone) = match self.service.answer_term(term, scene, &meaning) {
-            Ok(()) => (format!("用語集に登録しました：{}", crate::tasks::glossary::display(term, scene)), Tone::Success),
+        let (text, tone) = match self.service.answer_term(&term, &scene, &meaning) {
+            Ok(()) => (format!("用語集に登録しました：{}", crate::tasks::glossary::display(&term, &scene)), Tone::Success),
             Err(ServiceError::ReadOnly) => ("この画面は表示のみのため、登録できません。".into(), Tone::Warning),
             Err(ServiceError::Store(e)) => (format!("登録できませんでした。（{e}）"), Tone::Danger),
             Err(ServiceError::Decide(_)) => return,
         };
+        if tone == Tone::Success {
+            self.close_term_dialog(window, cx);
+        }
         self.snapshot = self.service.snapshot();
-        self.sync_term_inputs(cx);
         self.show_toast(text, tone, cx);
     }
 
@@ -563,35 +577,93 @@ impl BoardWindow {
                     .child(div().flex_none().text_xs().text_color(p.muted).child(format!("{}回", term.count))),
             )
             .when(!example.is_empty(), |d| d.child(self.example_cell(&key, example, source, p, cx)))
-            .when_some(self.term_inputs.get(&key).map(|(input, _)| input.clone()), |d, input| {
-                d.child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap_2()
-                        .child(div().flex_1().min_w_0().px_2().py_1().rounded_md().border_1().border_color(p.border).bg(p.term_bg).text_sm().child(input))
-                        .child(
-                            div()
-                                .id(SharedString::from(format!("term-{key}-save")))
-                                .flex()
-                                .flex_none()
-                                .items_center()
-                                .gap_1()
-                                .h(px(26.0))
-                                .px_2()
-                                .rounded_md()
-                                .border_1()
-                                .border_color(p.border)
-                                .text_xs()
-                                .text_color(if enabled { p.text } else { p.muted })
-                                .when(!enabled, |d| d.opacity(0.5))
-                                .when(enabled, |d| d.hover(|s| s.bg(p.hover)).on_click(cx.listener(move |board, _: &ClickEvent, _, cx| board.answer_term(&name, cx))))
-                                .child(crate::ui::icon("check", 12.0, if enabled { p.text } else { p.muted }))
-                                .child("登録する"),
-                        ),
-                )
-            })
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .text_sm()
+                    .child(div().flex_1().min_w_0().child(self.selectable(format!("term-{key}-guess"), if term.guess.is_empty() { "推測なし".to_string() } else { format!("推測：{}", term.guess) }, p, cx)))
+                    .child(
+                        div()
+                            .id(SharedString::from(format!("term-{key}-open")))
+                            .flex()
+                            .flex_none()
+                            .items_center()
+                            .h(px(26.0))
+                            .px_2()
+                            .rounded_md()
+                            .border_1()
+                            .border_color(p.border)
+                            .text_xs()
+                            .text_color(if enabled { p.text } else { p.muted })
+                            .when(!enabled, |d| d.opacity(0.5))
+                            .when(enabled, |d| d.hover(|s| s.bg(p.hover)).on_click(cx.listener(move |board, event: &ClickEvent, window, cx| board.open_term_dialog(&name, event.position(), window, cx))))
+                            .child("意味を入力"),
+                    ),
+            )
             .into_any_element()
+    }
+
+    /// 用語の意味を入力するポップアップ。「意味を入力」を押した位置のすぐ下に、右端をそろえて出す。
+    /// 入力欄は、全角40字が1行に収まる幅にする。外側を押すと、登録せずに閉じる。
+    fn render_term_dialog(&self, p: &Palette, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let d = self.term_dialog.as_ref()?;
+        let (example, source) = term_source(&d.term);
+        let card = div()
+            .id("term-popup")
+            .occlude()
+            .w(px(TERM_POPUP_W))
+            .flex()
+            .flex_col()
+            .gap_2()
+            .p_3()
+            .rounded_lg()
+            .border_1()
+            .border_color(p.border)
+            .bg(p.solid_bg)
+            .shadow_lg()
+            .text_sm()
+            .text_color(p.text)
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .child(div().font_weight(gpui::FontWeight::BOLD).child(crate::tasks::glossary::display(&d.term.term, &d.term.scene)))
+            .when(!example.is_empty(), |c| c.child(self.example_cell("popup", example, source, p, cx)))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(div().flex_1().min_w_0().px_2().py_1().rounded_md().border_1().border_color(p.accent).bg(p.term_bg).child(d.input.clone()))
+                    .child(
+                        div()
+                            .id("term-popup-save")
+                            .flex()
+                            .flex_none()
+                            .items_center()
+                            .h(px(28.0))
+                            .px_3()
+                            .rounded_md()
+                            .bg(p.accent)
+                            .text_color(p.on_accent)
+                            .hover(|s| s.opacity(0.9))
+                            .on_click(cx.listener(|board, _: &ClickEvent, window, cx| board.answer_term(window, cx)))
+                            .child("登録する"),
+                    ),
+            );
+        Some(
+            gpui::deferred(
+                div()
+                    .id("term-popup-backdrop")
+                    .absolute()
+                    .inset_0()
+                    .size_full()
+                    .on_mouse_down(MouseButton::Left, cx.listener(|board, _, window, cx| board.close_term_dialog(window, cx)))
+                    .on_mouse_down(MouseButton::Right, cx.listener(|board, _, window, cx| board.close_term_dialog(window, cx)))
+                    .child(gpui::anchored().position(d.at).anchor(gpui::Anchor::TopRight).snap_to_window_with_margin(px(8.0)).child(card)),
+            )
+            .with_priority(3)
+            .into_any_element(),
+        )
     }
 }
 
@@ -782,7 +854,9 @@ impl Render for BoardWindow {
                 )
             })
 ;
-        div().size_full().relative().children(wallpaper).child(content)
+        // ポップアップにも窓の書体と文字の色が当たるよう、中身の側に重ねる
+        let dialog = self.render_term_dialog(&p, cx);
+        div().size_full().relative().children(wallpaper).child(content.children(dialog))
     }
 }
 
