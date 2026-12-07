@@ -675,8 +675,8 @@ fn board_body() -> gpui::Div {
     div().flex_1().min_h_0().flex().flex_row().gap_3().p_3()
 }
 
-fn side_column() -> gpui::Div {
-    div().w(px(SIDE_W)).flex_none().min_h_0().flex().flex_col().gap_3()
+fn side_column(width: f32) -> gpui::Div {
+    div().w(px(width)).flex_none().min_h_0().flex().flex_col().gap_3()
 }
 
 fn row(p: &Palette) -> gpui::Div {
@@ -772,11 +772,14 @@ impl Render for BoardWindow {
         let status = &snap.status;
         let updated = status.last_poll_at.as_deref().and_then(|t| t.get(11..16)).map(|t| format!("{t}に更新"));
 
-        let active: Vec<AnyElement> = snap.active.iter().map(|t| self.wide_row(t, REASON_W, &today, &p, cx)).collect();
+        // 理由の列と右の欄の幅は設定の "ui" から読む。見出し・行・最小幅に同じ値を渡し、縦にそろえる
+        let reason_w = f32::from(crate::ui::size("taskReasonWidth", REASON_W, cx));
+        let side_w = f32::from(crate::ui::size("taskSideWidth", SIDE_W, cx));
+        let active: Vec<AnyElement> = snap.active.iter().map(|t| self.wide_row(t, reason_w, &today, &p, cx)).collect();
         let terms: Vec<AnyElement> = snap.terms.iter().map(|t| self.term_row(t, &p, cx)).collect();
         let active_header = header_row(&[
             ("件名", None), ("出どころ", Some(SOURCE_W)),
-            ("期限", Some(DUE_W)), ("理由", Some(REASON_W)), ("", Some(ACTIONS_W)),
+            ("期限", Some(DUE_W)), ("理由", Some(reason_w)), ("", Some(ACTIONS_W)),
         ], &p);
 
         // 全画面では窓の後ろに何も無いため、端末の窓と同じく壁紙を敷いてから色の面を重ねる
@@ -836,7 +839,7 @@ impl Render for BoardWindow {
                             "今動かすもの",
                             snap.active.len(),
                             None,
-                            Some((active_header, table_min_width(REASON_W))),
+                            Some((active_header, table_min_width(reason_w))),
                             active,
                             "今動かすものはありません",
                             &p,
@@ -844,7 +847,7 @@ impl Render for BoardWindow {
                         .flex_1(),
                     )
                     .child(
-                        side_column()
+                        side_column(side_w)
                             .child(paper("board-terms", "用語", snap.terms.len(), None, None, terms, "確かめる用語はありません", &p).flex_1()),
                     ),
             )
@@ -1059,7 +1062,7 @@ mod tests {
         assert_eq!(body.style().flex_direction, Some(gpui::FlexDirection::Row));
         assert_eq!(body.style().flex_grow, Some(1.0));
         assert_eq!(body.style().min_size.height, Some(px(0.0).into()));
-        let mut side = side_column();
+        let mut side = side_column(SIDE_W);
         assert_eq!(side.style().size.width, Some(px(SIDE_W).into()));
         assert_eq!(side.style().flex_direction, Some(gpui::FlexDirection::Column));
         assert_eq!(side.style().flex_grow, Some(0.0));

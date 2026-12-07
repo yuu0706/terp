@@ -209,7 +209,8 @@ impl TerpApp {
         });
         let (bounds, display_id) = saved.unwrap_or_else(|| {
             let main = window.bounds();
-            let size = size(px(QUICK_WIDTH).min(main.size.width * 0.9), px(QUICK_HEIGHT).min(main.size.height * 0.8));
+            let (w, h) = (crate::ui::size("quickWidth", QUICK_WIDTH, cx), crate::ui::size("quickHeight", QUICK_HEIGHT, cx));
+            let size = size(w.min(main.size.width * 0.9), h.min(main.size.height * 0.8));
             (Bounds::new(point(main.right() - size.width - px(22.0), main.bottom() - size.height - px(60.0)), size), window.display(cx).map(|d| d.id()))
         });
         let options = WindowOptions {

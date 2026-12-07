@@ -81,6 +81,10 @@ terp-rs/scripts/bundle.sh
 | `quickButtonSize` | 端末の枠の右下の、小さいターミナルのボタンの直径 | 40 |
 | `quickButtonIconSize` | 同じボタンの中のアイコンの大きさ | 20 |
 | `termPopupWidth` | タスクの画面で用語の意味を入力するポップアップの幅 | 720 |
+| `taskReasonWidth` | タスクの画面の一覧の「理由」の列の幅 | 220 |
+| `taskSideWidth` | タスクの画面の右の欄の幅 | 380 |
+| `quickWidth` | 小さいターミナルの窓を初めて開くときの幅。一度動かした後は、最後の位置と大きさが優先される | 560 |
+| `quickHeight` | 同じ窓を初めて開くときの高さ | 340 |
 
 ### AI への指示文
 
@@ -94,8 +98,11 @@ AI に渡す指示文（system prompt）は、`~/.config/terp/prompts/<名前>.m
 | `tab-name` | ターミナルのタブの名前を AI に付けさせるとき |
 | `commit-message` | 「変更」の面のコミットメッセージの下書き |
 | `theme` | 設定の「AI で好みを作成」のテーマの生成 |
+| `self-edit` | 「Jarvis に改修を頼む…」で claude に渡す指示。依頼の本文は、この文の後ろに「依頼:」として足される |
 
 `task-judge` の返答の形（JSON の項目）を変えると、Jarvis が返答を読めなくなる。直すのは判定の基準の文に留める。
+
+`self-edit` を差し替えるときは、最後の行に「件名: 」で件名を書かせる指示を残す。無いと、コミットの件名が依頼の1行目になる。
 
 ぼかしは macOS の非公開の関数（`CGSSetWindowBackgroundBlurRadius`）を呼んでいる。macOS の更新で使えなくなった場合は、ぼかしだけが無くなり、透過は残る。
 

@@ -131,16 +131,21 @@ fn uuid_v4() -> String {
     format!("{}-{}-{}-{}-{}", &h[0..8], &h[8..12], &h[12..16], &h[16..20], &h[20..32])
 }
 
-/// claude に渡す依頼の文。
+/// 改修を頼むときの指示の組み込みの文。prompts の "self-edit" で差し替えられる。
+pub const SELF_EDIT_PROMPT: &str = "あなたは、このリポジトリのアプリ Jarvis を、利用者の依頼どおりに改修する。\n\
+     最初にリポジトリ直下の CLAUDE.md を読み、その決まりに従う。\n\
+     守ること: この作業場所の外のファイルを書き換えない。git の commit・push はしない（Jarvis が行う）。アプリを起動しない。\n\
+     直したら terp-rs で cargo test を通し、警告を残さない。\n\
+     終えたら、最後の行に「件名: 」に続けて、変更を表すコミットの件名を日本語30字以内で書く。";
+
+/// claude に渡す依頼の文。依頼の本文は差し替えの文の中に埋め込まず、末尾に足す。
+/// 埋め込みの印（{request} など）を差し替えの文に求めると、書き忘れたときに依頼が渡らなくなるため。
 pub fn prompt(request: &str) -> String {
-    format!(
-        "あなたは、このリポジトリのアプリ Jarvis を、利用者の依頼どおりに改修する。\n\
-         最初にリポジトリ直下の CLAUDE.md を読み、その決まりに従う。\n\
-         守ること: この作業場所の外のファイルを書き換えない。git の commit・push はしない（Jarvis が行う）。アプリを起動しない。\n\
-         直したら terp-rs で cargo test を通し、警告を残さない。\n\
-         終えたら、最後の行に「件名: 」に続けて、変更を表すコミットの件名を日本語30字以内で書く。\n\n\
-         依頼:\n{request}"
-    )
+    prompt_with(&crate::prompts::system("self-edit", SELF_EDIT_PROMPT), request)
+}
+
+fn prompt_with(instructions: &str, request: &str) -> String {
+    format!("{instructions}\n\n依頼:\n{request}")
 }
 
 /// claude の返答の最後の「件名:」の行を読む。無ければ依頼の先頭を使う。
@@ -253,7 +258,9 @@ mod tests {
         assert_eq!(subject_of("直しました。\n件名: タスクの文字を大きくする\n", "依頼"), "タスクの文字を大きくする");
         assert_eq!(subject_of("件名：「ボタンを足す」", "依頼"), "ボタンを足す");
         assert_eq!(subject_of("報告だけ", "用語の欄を広げて\n詳しく"), "用語の欄を広げて");
-        assert!(prompt("文字を大きく").contains("CLAUDE.md") && prompt("文字を大きく").ends_with("文字を大きく"));
+        let text = prompt_with(SELF_EDIT_PROMPT, "文字を大きく");
+        assert!(text.contains("CLAUDE.md") && text.ends_with("依頼:\n文字を大きく"));
+        assert!(prompt_with("差し替えた指示", "文字を大きく").starts_with("差し替えた指示\n\n依頼:"));
     }
 
     // 本物の claude を呼び、jarvis/live を進めて /Applications へ写す。手で通すときだけ回す:

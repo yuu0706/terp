@@ -9,6 +9,7 @@ pub fn builtins() -> Vec<(&'static str, &'static str)> {
         ("tab-name", crate::assist::TAB_NAME_PROMPT),
         ("commit-message", crate::assist::COMMIT_MESSAGE_PROMPT),
         ("theme", crate::themegen::THEME_PROMPT),
+        ("self-edit", crate::selfedit::SELF_EDIT_PROMPT),
     ]
 }
 
