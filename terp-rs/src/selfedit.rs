@@ -190,6 +190,18 @@ mod tests {
         assert!(prompt("文字を大きく").contains("CLAUDE.md") && prompt("文字を大きく").ends_with("文字を大きく"));
     }
 
+    // 本物の claude を呼び、jarvis/live を進めて /Applications へ写す。手で通すときだけ回す:
+    // TERP_SELFEDIT_REQUEST="依頼" cargo test end_to_end_with_real_claude -- --ignored --nocapture
+    #[test]
+    #[ignore]
+    fn end_to_end_with_real_claude() {
+        let request = std::env::var("TERP_SELFEDIT_REQUEST").expect("TERP_SELFEDIT_REQUEST に依頼を書く");
+        let job = new_job(&request);
+        let result = execute(&job, &|s| eprintln!("段階: {}", s.label()));
+        eprintln!("結果: {result:?}\n会話: {}\n作業場所: {}", job.session, job.worktree.display());
+        assert!(result.is_ok());
+    }
+
     #[test]
     fn job_ids_and_sessions_are_well_formed() {
         let job = new_job("  依頼  ");
