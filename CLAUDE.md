@@ -58,7 +58,7 @@ scripts/bundle.sh                         # 作って /Applications/Jarvis.app �
 2. その中で claude にこの手引きを読ませて直させる。claude に許すのは、読み書きと `cargo` の check・test・build だけである。
 3. Jarvis が自分で `cargo test` を回し、通ればコミットして `jarvis/live` を進め、`scripts/bundle.sh` で `/Applications` へ写す。
 
-手で直すときも `jarvis/live` を起点にし、終えたら `jarvis/live` を進める。`jarvis/live` を置いていくと、次の依頼が古い版から始まる。
+手で直すときも `jarvis/live` を起点に別のブランチを切り、終えたら `git branch -f jarvis/live <ブランチ>` で早送りする。`jarvis/live` そのものは checkout しない（checkout していると、Jarvis が `jarvis/live` を進められない）。`jarvis/live` を置いていくと、次の依頼が古い版から始まる。
 
 ## 再起動なしで変えられるようにする
 

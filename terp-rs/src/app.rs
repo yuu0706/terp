@@ -772,6 +772,7 @@ impl Render for TerpApp {
             .children(self.render_offer(&p, cx))
             .children(self.render_host_offer(&p, cx))
             .children(self.render_selfedit(&p, cx))
+            .children(self.render_selfedit_panel(&p, cx))
             .children(self.render_toast(&p))
             .children(self.render_menu(&p, cx))
             .children(self.render_dialog(&p, cx))

@@ -1,7 +1,8 @@
-// Jarvis に改修を頼む窓口。依頼の入力、進み具合と結果の案内、会話の再開、再起動を持つ。処理の中身は selfedit.rs にある。
+// Jarvis に改修を頼む窓口。依頼の入力と改修の履歴のパネル、進み具合と結果の案内、会話の再開、再起動を持つ。処理の中身は selfedit.rs にある。
 use crate::app::*;
-use crate::selfedit::{self, Job, Step};
-use gpui::{AnyElement, ClickEvent, Context, FontWeight, Window, div, prelude::*, px};
+use crate::input::{InputEvent, TextInput};
+use crate::selfedit::{self, Job, Record, Step};
+use gpui::{AnyElement, ClickEvent, Context, Entity, Focusable, FontWeight, MouseButton, Subscription, Window, div, prelude::*, px};
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -11,34 +12,48 @@ pub(crate) struct SelfEdit {
     queue: VecDeque<String>,
     running: Option<(Job, Arc<Mutex<Step>>)>,
     // 終わった改修。案内を閉じるまで持つ
-    finished: Option<(Job, Result<String, String>)>,
+    finished: Option<(Job, Result<(String, String), String>)>,
+    // 依頼の入力と履歴のパネル。開いている間だけ持つ
+    panel: Option<Panel>,
+}
+
+pub(crate) struct Panel {
+    input: Entity<TextInput>,
+    history: Vec<Record>,
+    _sub: Subscription,
 }
 
 impl TerpApp {
+    /// 依頼の入力欄と、これまでの改修の履歴を出す。もう一度押すと閉じる。
     pub(crate) fn open_selfedit_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let spec = crate::overlay::DialogSpec {
-            title: "Jarvis に改修を頼む".into(),
-            body: vec!["裏で claude が直し、試験とビルドが通れば入れ替えます。動いている Jarvis は止めず、再起動したときから新しい版になります。".into()],
-            fields: vec![("依頼".into(), String::new(), "例: タスクの画面の文字を1段大きくする".into())],
-            choice: None,
-            confirm: "頼む".into(),
-            danger: false,
-            blocked: None,
-        };
-        self.open_dialog(
-            spec,
-            std::rc::Rc::new(|app, values, _, _, cx| {
-                let request = values.first().map(|v| v.trim().to_string()).unwrap_or_default();
+        if self.selfedit.panel.is_some() {
+            return self.close_selfedit_panel(window, cx);
+        }
+        let input = cx.new(|cx| TextInput::new("例: タスクの画面の文字を1段大きくする", cx));
+        let sub = cx.subscribe_in(&input, window, |app, input, event: &InputEvent, window, cx| match event {
+            InputEvent::Submit { .. } => {
+                let request = input.read(cx).text().trim().to_string();
                 if request.is_empty() {
-                    return Err("依頼を入力してください".into());
+                    return;
                 }
                 app.selfedit.queue.push_back(request);
+                app.close_selfedit_panel(window, cx);
                 app.start_next_selfedit(cx);
-                Ok(())
-            }),
-            window,
-            cx,
-        );
+            }
+            InputEvent::Cancel => app.close_selfedit_panel(window, cx),
+            _ => {}
+        });
+        window.focus(&input.read(cx).focus_handle(cx), cx);
+        let history = selfedit::load_history(&selfedit::history_path());
+        self.selfedit.panel = Some(Panel { input, history, _sub: sub });
+        cx.notify();
+    }
+
+    fn close_selfedit_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.selfedit.panel.take().is_some() {
+            self.refocus(window, cx);
+            cx.notify();
+        }
     }
 
     fn start_next_selfedit(&mut self, cx: &mut Context<Self>) {
@@ -78,9 +93,12 @@ impl TerpApp {
                 })
                 .await;
             let _ = this.update(cx, |app, cx| {
+                if let Err(e) = selfedit::append_history(&selfedit::history_path(), Record::new(&job, &result, selfedit::now_secs())) {
+                    app.show_toast(e, cx);
+                }
                 let title = if result.is_ok() { "Jarvis の改修が入りました" } else { "Jarvis の改修ができませんでした" };
                 let body = match &result {
-                    Ok(subject) => format!("{subject}。再起動すると反映されます"),
+                    Ok((subject, _)) => format!("{subject}。再起動すると反映されます"),
                     Err(e) => e.clone(),
                 };
                 show_notification(0x5e1f_ed17, title.into(), body, cx);
@@ -95,8 +113,22 @@ impl TerpApp {
 
     fn open_selfedit_session(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some((job, _)) = self.selfedit.finished.as_ref() else { return };
-        let line = format!("claude --resume {}", job.session);
-        self.run_in_new_terminal(job.worktree.clone(), line, false, window, cx);
+        let (worktree, session) = (job.worktree.clone(), job.session.clone());
+        self.resume_selfedit(worktree, &session, window, cx);
+    }
+
+    // 会話の記録は作業場所ごとに残るため、作業場所で再開する。片付け済みなら開けない
+    fn resume_selfedit(&mut self, worktree: std::path::PathBuf, session: &str, window: &mut Window, cx: &mut Context<Self>) {
+        if !worktree.is_dir() {
+            return self.show_toast("この改修の作業場所は片付け済みのため、会話を開けません".into(), cx);
+        }
+        self.close_selfedit_panel(window, cx);
+        self.run_in_new_terminal(worktree, format!("claude --resume {session}"), false, window, cx);
+    }
+
+    fn show_selfedit_diff(&mut self, commit: String, window: &mut Window, cx: &mut Context<Self>) {
+        self.close_selfedit_panel(window, cx);
+        self.run_in_new_terminal(selfedit::repo(), format!("git show --stat --patch {commit}"), false, window, cx);
     }
 
     // 終わるのを待ってから開き直す。先に開くと、1つだけ動かす決まりで新しい側がすぐ終わるため
@@ -170,7 +202,7 @@ impl TerpApp {
                 d.child(button("selfedit-restart", "今すぐ再起動", true).on_click(cx.listener(|app, _: &ClickEvent, window, cx| app.restart_for_selfedit(window, cx))))
             });
         Some(match result {
-            Ok(subject) => card(p.accent)
+            Ok((subject, _)) => card(p.accent)
                 .child(div().font_weight(FontWeight::SEMIBOLD).child(format!("改修が入りました: {subject}")))
                 .child(div().text_color(p.muted).child("再起動すると反映されます。今の作業が片付いてからで構いません。"))
                 .child(actions)
@@ -182,5 +214,96 @@ impl TerpApp {
                 .child(actions)
                 .into_any_element(),
         })
+    }
+
+    /// 依頼の入力と履歴のパネル。窓の上寄りの中央に出し、外側を押すと閉じる。
+    pub(crate) fn render_selfedit_panel(&self, p: &Palette, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let panel = self.selfedit.panel.as_ref()?;
+        let small = |id: String, label: &'static str| {
+            div().id(gpui::SharedString::from(id)).flex_none().px_2().py(px(2.0)).rounded_md().border_1().border_color(p.border).text_xs().hover(|s| s.bg(p.hover)).child(label)
+        };
+        let row = |mark: &'static str, mark_color, title: String, sub: String| {
+            div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .px_3()
+                .py_2()
+                .border_b_1()
+                .border_color(p.border.opacity(0.5))
+                .child(div().flex_none().w(px(16.0)).text_color(mark_color).child(mark))
+                .child(div().flex_1().min_w_0().flex().flex_col().child(div().text_sm().truncate().child(title)).child(div().text_xs().text_color(p.muted).truncate().child(sub)))
+        };
+        let mut list = div().id("selfedit-history").flex().flex_col().max_h(px(360.0)).overflow_y_scroll();
+        if let Some((job, step)) = &self.selfedit.running {
+            list = list.child(row("…", p.accent, job.request.clone(), step.lock().unwrap().label().to_string()));
+        }
+        for request in &self.selfedit.queue {
+            list = list.child(row("・", p.muted, request.clone(), "順番待ち".into()));
+        }
+        for (i, r) in panel.history.iter().rev().enumerate() {
+            let when = selfedit::local_time(r.finished_at);
+            let (mark, color, title, sub) = if r.ok {
+                ("✓", p.accent, r.summary.clone(), format!("{when}　{}", r.request))
+            } else {
+                ("×", p.warning, r.request.clone(), format!("{when}　できなかった: {}", r.summary))
+            };
+            let (worktree, session, commit) = (r.worktree.clone(), r.session.clone(), r.commit.clone());
+            list = list.child(
+                row(mark, color, title, sub)
+                    .when_some(commit, |d, commit| {
+                        d.child(small(format!("selfedit-diff-{i}"), "差分").on_click(cx.listener(move |app, _: &ClickEvent, window, cx| app.show_selfedit_diff(commit.clone(), window, cx))))
+                    })
+                    .child(small(format!("selfedit-resume-{i}"), "会話を開く").on_click(cx.listener(move |app, _: &ClickEvent, window, cx| {
+                        app.resume_selfedit(worktree.clone(), &session, window, cx)
+                    }))),
+            );
+        }
+        let empty = self.selfedit.running.is_none() && self.selfedit.queue.is_empty() && panel.history.is_empty();
+        let card = div()
+            .id("selfedit-panel")
+            .occlude()
+            .w(px(640.0))
+            .flex()
+            .flex_col()
+            .rounded_lg()
+            .border_1()
+            .border_color(p.border)
+            .bg(p.solid_bg)
+            .shadow_lg()
+            .text_color(p.text)
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .p_3()
+                    .border_b_1()
+                    .border_color(p.border)
+                    .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).child("Jarvis に改修を頼む"))
+                    .child(div().px_2().py_1().rounded_md().border_1().border_color(p.accent).bg(p.term_bg).text_sm().child(panel.input.clone()))
+                    .child(div().text_xs().text_color(p.muted).child("Enter で頼む。裏で直して試験とビルドを通し、再起動したときから新しい版になる")),
+            )
+            .child(div().px_3().pt_2().pb_1().text_xs().text_color(p.muted).child("これまでの改修"))
+            .when(empty, |d| d.child(div().px_3().pb_3().text_sm().text_color(p.muted).child("まだ改修はありません")))
+            .when(!empty, |d| d.child(list));
+        Some(
+            gpui::deferred(
+                div()
+                    .id("selfedit-panel-backdrop")
+                    .absolute()
+                    .inset_0()
+                    .size_full()
+                    .flex()
+                    .justify_center()
+                    .items_start()
+                    .pt(px(72.0))
+                    .on_mouse_down(MouseButton::Left, cx.listener(|app, _, window, cx| app.close_selfedit_panel(window, cx)))
+                    .child(card),
+            )
+            .with_priority(3)
+            .into_any_element(),
+        )
     }
 }

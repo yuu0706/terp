@@ -9,6 +9,7 @@ use std::process::Command;
 use std::time::Duration;
 
 pub const LIVE: &str = "jarvis/live";
+const HISTORY_MAX: usize = 100;
 const EDIT_TIMEOUT: Duration = Duration::from_secs(40 * 60);
 const BUILD_TIMEOUT: Duration = Duration::from_secs(20 * 60);
 const KEEP_WORKTREES: usize = 5;
@@ -39,6 +40,70 @@ pub struct Job {
     // claude の会話の ID。後から「会話を開く」で再開する
     pub session: String,
     pub worktree: PathBuf,
+}
+
+/// 終わった改修の記録。失敗も残す。新しいものが後ろ
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct Record {
+    pub id: String,
+    pub request: String,
+    pub session: String,
+    pub worktree: PathBuf,
+    // 終わった時刻（UNIX 秒）
+    pub finished_at: u64,
+    pub ok: bool,
+    // 成功ならコミットの件名、失敗なら理由
+    pub summary: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub commit: Option<String>,
+}
+
+impl Record {
+    pub fn new(job: &Job, result: &Result<(String, String), String>, finished_at: u64) -> Record {
+        let (ok, summary, commit) = match result {
+            Ok((subject, commit)) => (true, subject.clone(), Some(commit.clone())),
+            Err(e) => (false, e.clone(), None),
+        };
+        Record { id: job.id.clone(), request: job.request.clone(), session: job.session.clone(), worktree: job.worktree.clone(), finished_at, ok, summary, commit }
+    }
+}
+
+pub fn history_path() -> PathBuf {
+    let state = std::env::var_os("JARVIS_STATE_HOME").map(PathBuf::from).unwrap_or_else(|| crate::config::home_dir().join(".local/state"));
+    state.join("jarvis/selfedit-history.json")
+}
+
+/// 記録を読む。無い・壊れているときは空にする。表示だけに使うため、壊れていても改修は止めない。
+pub fn load_history(path: &Path) -> Vec<Record> {
+    std::fs::read_to_string(path).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default()
+}
+
+/// 記録の末尾に1件足す。古いものから HISTORY_MAX 件を超えた分を捨てる。
+pub fn append_history(path: &Path, record: Record) -> Result<(), String> {
+    let mut list = load_history(path);
+    list.push(record);
+    let extra = list.len().saturating_sub(HISTORY_MAX);
+    list.drain(..extra);
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir).map_err(|e| format!("改修の記録を書けません: {}", e.kind()))?;
+    }
+    let tmp = path.with_extension("json.tmp");
+    std::fs::write(&tmp, serde_json::to_string_pretty(&list).unwrap_or_default()).map_err(|e| format!("改修の記録を書けません: {}", e.kind()))?;
+    std::fs::rename(&tmp, path).map_err(|e| format!("改修の記録を書けません: {}", e.kind()))
+}
+
+/// 一覧に出す時刻（月/日 時:分）
+pub fn local_time(secs: u64) -> String {
+    let t = secs as libc::time_t;
+    unsafe {
+        let mut tm: libc::tm = std::mem::zeroed();
+        libc::localtime_r(&t, &mut tm);
+        format!("{}/{} {:02}:{:02}", tm.tm_mon + 1, tm.tm_mday, tm.tm_hour, tm.tm_min)
+    }
+}
+
+pub fn now_secs() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
 }
 
 /// このアプリのリポジトリ。作ったときのソースの場所から決める。
@@ -113,8 +178,8 @@ fn git(dir: &Path, args: &[&str]) -> Result<String, String> {
     run(dir, "/usr/bin/git", args, Duration::from_secs(120))
 }
 
-/// 依頼を1件こなす。成功したらコミットの件名を返す。失敗しても作業場所は残し、会話を開いて続きを頼めるようにする。
-pub fn execute(job: &Job, progress: &dyn Fn(Step)) -> Result<String, String> {
+/// 依頼を1件こなす。成功したらコミットの件名と番号を返す。失敗しても作業場所は残し、会話を開いて続きを頼めるようにする。
+pub fn execute(job: &Job, progress: &dyn Fn(Step)) -> Result<(String, String), String> {
     let repo = repo();
     progress(Step::Preparing);
     if git(&repo, &["rev-parse", "--verify", "--quiet", LIVE]).is_err() {
@@ -160,10 +225,11 @@ pub fn execute(job: &Job, progress: &dyn Fn(Step)) -> Result<String, String> {
     // 1件ずつ行うため、jarvis/live はこの依頼の起点のまま。早送りで進める
     git(&repo, &["merge-base", "--is-ancestor", LIVE, &branch]).map_err(|_| format!("{LIVE} が改修の間に動いたため、取り込みませんでした"))?;
     git(&repo, &["branch", "-f", LIVE, &branch])?;
+    let commit = git(&job.worktree, &["rev-parse", "HEAD"])?.trim().to_string();
 
     progress(Step::Building);
     run(&job.worktree.join("terp-rs"), "/bin/sh", &["scripts/bundle.sh"], BUILD_TIMEOUT)?;
-    Ok(subject)
+    Ok((subject, commit))
 }
 
 /// 古い作業場所を片付ける。新しいものから KEEP_WORKTREES 件は、会話を開き直せるよう残す。消すのはこの仕組みが作った場所だけ。
@@ -200,6 +266,26 @@ mod tests {
         let result = execute(&job, &|s| eprintln!("段階: {}", s.label()));
         eprintln!("結果: {result:?}\n会話: {}\n作業場所: {}", job.session, job.worktree.display());
         assert!(result.is_ok());
+    }
+
+    #[test]
+    fn history_keeps_failures_and_drops_the_oldest_over_the_limit() {
+        let dir = crate::tasks::inbox::tests::temp_dir("selfedit-history");
+        let path = dir.join("jarvis/selfedit-history.json");
+        assert!(load_history(&path).is_empty());
+        let job = Job { id: "1".into(), request: "文字を大きく".into(), session: "s".into(), worktree: dir.join("w") };
+        append_history(&path, Record::new(&job, &Ok(("文字を大きくする".into(), "abc".into())), 10)).unwrap();
+        append_history(&path, Record::new(&job, &Err("変更がありませんでした".into()), 20)).unwrap();
+        let list = load_history(&path);
+        assert_eq!(list.iter().map(|r| (r.ok, r.summary.as_str(), r.commit.as_deref())).collect::<Vec<_>>(), vec![(true, "文字を大きくする", Some("abc")), (false, "変更がありませんでした", None)]);
+        for i in 0..HISTORY_MAX {
+            append_history(&path, Record::new(&job, &Err(format!("{i}")), 30)).unwrap();
+        }
+        let list = load_history(&path);
+        assert_eq!(list.len(), HISTORY_MAX);
+        assert_eq!(list[0].summary, "0");
+        std::fs::write(&path, "壊れた記録").unwrap();
+        assert!(load_history(&path).is_empty());
     }
 
     #[test]
