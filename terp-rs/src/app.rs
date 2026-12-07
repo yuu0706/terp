@@ -59,6 +59,7 @@ actions!(
         RenameTab,
         ToggleOverview,
         ToggleQuick,
+        ImproveJarvis,
         ToggleTasks,
         RecentTabBack,
         NewWork,
@@ -184,6 +185,7 @@ pub struct TerpApp {
     pub(crate) offers: crate::offers::Offers,
     // 常駐のプロセスが古い版のまま動いている（入れ替えの案内を出す）
     pub(crate) host_outdated: bool,
+    pub(crate) selfedit: crate::selfedit_view::SelfEdit,
     // 常駐のプロセスを入れ替えている間は、控えを書かない
     pub(crate) replacing: bool,
     // 右下に数秒出す知らせ
@@ -499,6 +501,7 @@ impl TerpApp {
             current_visit: None,
             offers: Default::default(),
             host_outdated: false,
+            selfedit: Default::default(),
             replacing: false,
             toast: None,
             dismissed_prompts: HashMap::new(),
@@ -680,6 +683,7 @@ impl Render for TerpApp {
             .on_mouse_up(MouseButton::Left, cx.listener(Self::on_drag_end))
             .on_action(cx.listener(Self::new_terminal))
             .on_action(cx.listener(|app, _: &ToggleQuick, window, cx| app.toggle_quick(window, cx)))
+            .on_action(cx.listener(|app, _: &ImproveJarvis, window, cx| app.open_selfedit_dialog(window, cx)))
             .on_action(cx.listener(|app, _: &ToggleTasks, window, cx| app.toggle_board(window, cx)))
             .on_action(cx.listener(Self::split_right))
             .on_action(cx.listener(Self::close_tab))
@@ -767,6 +771,7 @@ impl Render for TerpApp {
             .children(self.render_permission_cards(&p, cx))
             .children(self.render_offer(&p, cx))
             .children(self.render_host_offer(&p, cx))
+            .children(self.render_selfedit(&p, cx))
             .children(self.render_toast(&p))
             .children(self.render_menu(&p, cx))
             .children(self.render_dialog(&p, cx))

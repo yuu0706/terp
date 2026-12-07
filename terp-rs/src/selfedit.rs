@@ -1,0 +1,203 @@
+// Jarvis 自身の改修。依頼を受けて、作業用の worktree で claude に直させ、試験とビルドを通して /Applications へ写す。
+// 画面を知らない。進み具合は呼び出し側から渡された関数で知らせる。
+//
+// 起点は統合用のブランチ jarvis/live。無ければ、いま動いている版のコミットから作る。依頼ごとに jarvis/req-<id> を切り、
+// 試験が通ればコミットして jarvis/live を進める。push はしない。動いている Jarvis は止めず、次に開いたときから新しい版になる。
+// 改修は1件ずつ行う。並べて行うと jarvis/live が枝分かれし、取り込みに手が要るため。
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::time::Duration;
+
+pub const LIVE: &str = "jarvis/live";
+const EDIT_TIMEOUT: Duration = Duration::from_secs(40 * 60);
+const BUILD_TIMEOUT: Duration = Duration::from_secs(20 * 60);
+const KEEP_WORKTREES: usize = 5;
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Step {
+    Preparing,
+    Editing,
+    Testing,
+    Building,
+}
+
+impl Step {
+    pub fn label(&self) -> &'static str {
+        match self {
+            Step::Preparing => "作業場所を用意しています",
+            Step::Editing => "claude が直しています",
+            Step::Testing => "試験を回しています",
+            Step::Building => "アプリを作り直しています",
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct Job {
+    pub id: String,
+    pub request: String,
+    // claude の会話の ID。後から「会話を開く」で再開する
+    pub session: String,
+    pub worktree: PathBuf,
+}
+
+/// このアプリのリポジトリ。作ったときのソースの場所から決める。
+pub fn repo() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).parent().map(Path::to_path_buf).unwrap_or_default()
+}
+
+fn work_root() -> PathBuf {
+    crate::config::home_dir().join("claude-work").join("jarvis-self")
+}
+
+pub fn new_job(request: &str) -> Job {
+    let id = format!("{}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0));
+    Job { worktree: work_root().join(&id), id, request: request.trim().to_string(), session: uuid_v4() }
+}
+
+fn uuid_v4() -> String {
+    let mut b = [0u8; 16];
+    if let Ok(mut f) = std::fs::File::open("/dev/urandom") {
+        let _ = std::io::Read::read_exact(&mut f, &mut b);
+    }
+    b[6] = (b[6] & 0x0f) | 0x40;
+    b[8] = (b[8] & 0x3f) | 0x80;
+    let h: String = b.iter().map(|x| format!("{x:02x}")).collect();
+    format!("{}-{}-{}-{}-{}", &h[0..8], &h[8..12], &h[12..16], &h[16..20], &h[20..32])
+}
+
+/// claude に渡す依頼の文。
+pub fn prompt(request: &str) -> String {
+    format!(
+        "あなたは、このリポジトリのアプリ Jarvis を、利用者の依頼どおりに改修する。\n\
+         最初にリポジトリ直下の CLAUDE.md を読み、その決まりに従う。\n\
+         守ること: この作業場所の外のファイルを書き換えない。git の commit・push はしない（Jarvis が行う）。アプリを起動しない。\n\
+         直したら terp-rs で cargo test を通し、警告を残さない。\n\
+         終えたら、最後の行に「件名: 」に続けて、変更を表すコミットの件名を日本語30字以内で書く。\n\n\
+         依頼:\n{request}"
+    )
+}
+
+/// claude の返答の最後の「件名:」の行を読む。無ければ依頼の先頭を使う。
+pub fn subject_of(reply: &str, request: &str) -> String {
+    let found = reply.lines().rev().map(str::trim).find_map(|l| l.strip_prefix("件名:").or_else(|| l.strip_prefix("件名：")).map(str::trim)).filter(|s| !s.is_empty());
+    let text = found.map(str::to_string).unwrap_or_else(|| request.lines().next().unwrap_or("").trim().to_string());
+    let text = text.trim_matches(|c| "`「」\"".contains(c)).trim();
+    text.chars().take(50).collect()
+}
+
+fn env() -> std::collections::HashMap<String, String> {
+    let mut env = crate::git::login_env().clone();
+    // 依頼ごとに作り直さないよう、ビルドの出力先を共有する
+    env.insert("CARGO_TARGET_DIR".into(), work_root().join("target").to_string_lossy().into_owned());
+    let path = env.get("PATH").cloned().unwrap_or_default();
+    env.insert("PATH".into(), format!("{}:{path}", crate::config::home_dir().join(".cargo/bin").to_string_lossy()));
+    env
+}
+
+fn run(dir: &Path, program: &str, args: &[&str], timeout: Duration) -> Result<String, String> {
+    let mut cmd = Command::new(program);
+    cmd.args(args).current_dir(dir).env_clear().envs(env());
+    let out = crate::git::run_with_timeout(&mut cmd, None, timeout).map_err(|e| format!("{program} を実行できません: {e}"))?;
+    let text = String::from_utf8_lossy(&out.stdout).into_owned();
+    if out.status == Some(0) {
+        Ok(text)
+    } else {
+        let err = String::from_utf8_lossy(&out.stderr);
+        let tail: Vec<&str> = err.lines().chain(text.lines()).filter(|l| !l.trim().is_empty()).collect();
+        Err(format!("{program} {} が失敗しました: {}", args.first().unwrap_or(&""), tail.iter().rev().take(3).rev().cloned().collect::<Vec<_>>().join(" / ")))
+    }
+}
+
+fn git(dir: &Path, args: &[&str]) -> Result<String, String> {
+    run(dir, "/usr/bin/git", args, Duration::from_secs(120))
+}
+
+/// 依頼を1件こなす。成功したらコミットの件名を返す。失敗しても作業場所は残し、会話を開いて続きを頼めるようにする。
+pub fn execute(job: &Job, progress: &dyn Fn(Step)) -> Result<String, String> {
+    let repo = repo();
+    progress(Step::Preparing);
+    if git(&repo, &["rev-parse", "--verify", "--quiet", LIVE]).is_err() {
+        let base = Some(env!("TERP_COMMIT")).filter(|c| !c.is_empty()).unwrap_or("HEAD");
+        git(&repo, &["branch", LIVE, base])?;
+    }
+    prune_worktrees(&repo);
+    std::fs::create_dir_all(work_root()).map_err(|e| format!("作業場所を作れません: {e}"))?;
+    let branch = format!("jarvis/req-{}", job.id);
+    let path = job.worktree.to_string_lossy().into_owned();
+    git(&repo, &["worktree", "add", "-b", &branch, &path, LIVE])?;
+
+    progress(Step::Editing);
+    let claude = env().get("PATH").and_then(|p| p.split(':').map(|d| Path::new(d).join("claude")).find(|p| p.is_file())).ok_or("claude が見つかりません")?;
+    let prompt = prompt(&job.request);
+    let reply = run(
+        &job.worktree,
+        &claude.to_string_lossy(),
+        &[
+            "-p", &prompt, "--output-format", "json", "--session-id", &job.session, "--permission-mode", "acceptEdits",
+            "--allowedTools", "Read", "Edit", "Write", "Glob", "Grep", "Bash(cargo check:*)", "Bash(cargo test:*)", "Bash(cargo build:*)",
+            "Bash(git diff:*)", "Bash(git status:*)", "Bash(git log:*)",
+            "--disallowedTools", "Bash(git push:*)", "Bash(git commit:*)",
+        ],
+        EDIT_TIMEOUT,
+    )?;
+    let reply: serde_json::Value = serde_json::from_str(&reply).map_err(|_| "claude の出力を読めません".to_string())?;
+    if reply.get("is_error").and_then(serde_json::Value::as_bool) == Some(true) {
+        return Err("claude が改修を終えられませんでした".into());
+    }
+    let text = reply.get("result").and_then(serde_json::Value::as_str).unwrap_or("");
+    if git(&job.worktree, &["status", "--porcelain"])?.trim().is_empty() {
+        return Err(format!("変更がありませんでした。{}", text.lines().find(|l| !l.trim().is_empty()).unwrap_or("").chars().take(80).collect::<String>()));
+    }
+
+    // claude の報告を鵜呑みにせず、自分で試験を回す
+    progress(Step::Testing);
+    run(&job.worktree.join("terp-rs"), "cargo", &["test", "--quiet"], BUILD_TIMEOUT)?;
+
+    let subject = subject_of(text, &job.request);
+    git(&job.worktree, &["add", "-A"])?;
+    git(&job.worktree, &["commit", "-q", "-m", &subject, "-m", &format!("依頼: {}", job.request)])?;
+    // 1件ずつ行うため、jarvis/live はこの依頼の起点のまま。早送りで進める
+    git(&repo, &["merge-base", "--is-ancestor", LIVE, &branch]).map_err(|_| format!("{LIVE} が改修の間に動いたため、取り込みませんでした"))?;
+    git(&repo, &["branch", "-f", LIVE, &branch])?;
+
+    progress(Step::Building);
+    run(&job.worktree.join("terp-rs"), "/bin/sh", &["scripts/bundle.sh"], BUILD_TIMEOUT)?;
+    Ok(subject)
+}
+
+/// 古い作業場所を片付ける。新しいものから KEEP_WORKTREES 件は、会話を開き直せるよう残す。消すのはこの仕組みが作った場所だけ。
+fn prune_worktrees(repo: &Path) {
+    let Ok(entries) = std::fs::read_dir(work_root()) else { return };
+    let mut ids: Vec<String> = entries.flatten().filter(|e| e.path().is_dir()).map(|e| e.file_name().to_string_lossy().into_owned()).filter(|n| n.chars().all(|c| c.is_ascii_digit())).collect();
+    ids.sort();
+    let extra = ids.len().saturating_sub(KEEP_WORKTREES - 1);
+    for id in &ids[..extra] {
+        let path = work_root().join(id);
+        let _ = git(repo, &["worktree", "remove", "--force", &path.to_string_lossy()]);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn subject_comes_from_the_last_subject_line_or_the_request() {
+        assert_eq!(subject_of("直しました。\n件名: タスクの文字を大きくする\n", "依頼"), "タスクの文字を大きくする");
+        assert_eq!(subject_of("件名：「ボタンを足す」", "依頼"), "ボタンを足す");
+        assert_eq!(subject_of("報告だけ", "用語の欄を広げて\n詳しく"), "用語の欄を広げて");
+        assert!(prompt("文字を大きく").contains("CLAUDE.md") && prompt("文字を大きく").ends_with("文字を大きく"));
+    }
+
+    #[test]
+    fn job_ids_and_sessions_are_well_formed() {
+        let job = new_job("  依頼  ");
+        assert_eq!(job.request, "依頼");
+        assert!(job.id.chars().all(|c| c.is_ascii_digit()));
+        let parts: Vec<usize> = job.session.split('-').map(str::len).collect();
+        assert_eq!(parts, vec![8, 4, 4, 4, 12]);
+        assert_eq!(job.session.chars().nth(14), Some('4'));
+        assert!(job.worktree.ends_with(&job.id));
+    }
+}

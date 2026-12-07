@@ -50,6 +50,16 @@ scripts/bundle.sh                         # 作って /Applications/Jarvis.app �
 
 各ファイルの1行目に、そのファイルの役割を書く。
 
+## Jarvis が自身を直すとき
+
+`⇧⌘I`（メニューの「Jarvis に改修を頼む…」）の依頼は、`src/selfedit.rs` が次の順で処理する。
+
+1. 統合用のブランチ `jarvis/live` から `jarvis/req-<番号>` を切り、`~/claude-work/jarvis-self/<番号>` に worktree を作る。
+2. その中で claude にこの手引きを読ませて直させる。claude に許すのは、読み書きと `cargo` の check・test・build だけである。
+3. Jarvis が自分で `cargo test` を回し、通ればコミットして `jarvis/live` を進め、`scripts/bundle.sh` で `/Applications` へ写す。
+
+手で直すときも `jarvis/live` を起点にし、終えたら `jarvis/live` を進める。`jarvis/live` を置いていくと、次の依頼が古い版から始まる。
+
 ## 再起動なしで変えられるようにする
 
 利用者が後から調整しそうな値は、コードに直書きせず、設定から読む。

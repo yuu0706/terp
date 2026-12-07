@@ -2,6 +2,8 @@ mod agent;
 mod agents;
 mod agentsettings;
 mod app;
+mod selfedit;
+mod selfedit_view;
 mod prompts;
 mod agent_launch;
 mod attention;
@@ -78,6 +80,7 @@ fn shortcuts() -> Vec<(&'static str, &'static str, Box<dyn Action>)> {
         ("new", "Command+T", Box::new(NewTerminal)),
         ("quick-terminal", "Command+Alt+N", Box::new(ToggleQuick)),
         ("tasks", "Command+Shift+K", Box::new(ToggleTasks)),
+        ("improve-jarvis", "Command+Shift+I", Box::new(ImproveJarvis)),
         ("split-right", "Command+\\", Box::new(SplitRight)),
         ("next-attention", "Command+Shift+J", Box::new(NextAttention)),
         ("pane-left", "Command+Alt+Left", Box::new(PaneLeft)),
@@ -194,6 +197,7 @@ fn set_menus(cx: &mut App) {
         Menu::new("Jarvis").items([
             MenuItem::action("設定…", OpenSettings),
             MenuItem::action("設定ファイルを開く", OpenConfig),
+            MenuItem::action("Jarvis に改修を頼む…", ImproveJarvis),
             MenuItem::separator(),
             MenuItem::action("Jarvis を隠す", Hide),
             MenuItem::action("ほかを隠す", HideOthers),

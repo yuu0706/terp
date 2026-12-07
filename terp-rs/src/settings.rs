@@ -178,6 +178,7 @@ pub const SHORTCUT_LABELS: &[(&str, &str, &str)] = &[
     ("font-smaller", "文字を小さく", "表示"),
     ("font-reset", "文字を元の大きさに", "表示"),
     ("settings", "設定", "Jarvis"),
+    ("improve-jarvis", "Jarvis に改修を頼む", "Jarvis"),
 ];
 
 // "Command+Shift+T" を ⇧⌘T のように見せる
