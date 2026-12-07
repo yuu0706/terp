@@ -44,11 +44,19 @@ scripts/bundle.sh                         # 作って /Applications/Jarvis.app �
 | ファイルの閲覧と編集 | `editor.rs`・`filetabs.rs`・`textbuf.rs`・`rows.rs`・`syntax.rs`・`markdown.rs` |
 | 設定と見た目 | `config.rs`・`settings.rs`・`agentsettings.rs`・`appearance.rs`・`ghostty.rs`・`themeai.rs`・`themegen.rs`・`dock.rs` |
 | 小さいターミナル | `quick.rs` |
-| AI の手伝い | `assist.rs` |
+| AI の手伝い | `assist.rs`・`prompts.rs`（指示文の差し替え） |
 | タスクの画面 | `taskboard.rs`（画面）・`tasks/`（取得・判定・保存。画面を知らない） |
 | 入力欄 | `input.rs` |
 
 各ファイルの1行目に、そのファイルの役割を書く。
+
+## 再起動なしで変えられるようにする
+
+利用者が後から調整しそうな値は、コードに直書きせず、設定から読む。
+
+- 画面の寸法: `crate::ui::size("名前", 既定値, cx)` で読む。利用者は `config.json` の `ui` に名前と値を書く。名前を足したら、`README.md` の `ui` の表に1行足す。
+- AI への指示文: `crate::prompts::system("名前", 組み込みの文)` で読む。組み込みの文は `pub const` で置き、`prompts.rs` の `builtins()` に足す。名前を足したら、`README.md` の指示文の表に1行足す。
+- 設定ファイルは保存すると自動で読み直される。指示文のファイルは呼ぶたびに読む。
 
 ## 書き方
 

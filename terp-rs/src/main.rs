@@ -2,6 +2,7 @@ mod agent;
 mod agents;
 mod agentsettings;
 mod app;
+mod prompts;
 mod agent_launch;
 mod attention;
 mod chrome;
@@ -331,6 +332,7 @@ fn main() {
         }
     });
     app.run(|cx: &mut App| {
+        prompts::write_builtins();
         load_appearance(0.0, cx);
         bind_keys(cx);
         set_menus(cx);

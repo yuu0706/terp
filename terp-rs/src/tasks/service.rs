@@ -19,6 +19,8 @@ pub struct TasksConfig {
     pub inbox_state_dir: PathBuf,
     pub manual_file: PathBuf,
     pub glossary_file: PathBuf,
+    // AI への指示文の差し替えを置く場所（crate::prompts）
+    pub prompts_dir: PathBuf,
     pub links_file: PathBuf,
     pub judge_enabled: bool,
     pub judge_batch_size: usize,
@@ -41,6 +43,7 @@ impl Default for TasksConfig {
             inbox_state_dir: state.join("work-inbox"),
             manual_file: state.join("tasks/manual.md"),
             glossary_file: state.join("jarvis/glossary.md"),
+            prompts_dir: crate::prompts::dir(),
             links_file: state.join("jarvis/links.md"),
             judge_enabled: true,
             judge_batch_size: 5,
@@ -247,7 +250,8 @@ impl Service {
         };
         // claude の応答は数十秒かかるため、状態の鍵を持たずに呼ぶ
         let me = load_self_names(&self.cfg.inbox_state_dir.join("self_names.json"));
-        let answered = ask(judge::SYSTEM_PROMPT, &judge::build_input(&refs, Date::today(), &relevant, &pending, &me)).and_then(|body| judge::parse_result(&body, &ids));
+        let system = crate::prompts::system_in(&self.cfg.prompts_dir, "task-judge", judge::SYSTEM_PROMPT);
+        let answered = ask(&system, &judge::build_input(&refs, Date::today(), &relevant, &pending, &me)).and_then(|body| judge::parse_result(&body, &ids));
         let mut guard = self.inner.lock().unwrap();
         let inner = &mut *guard;
         let Some(state) = inner.state.as_mut() else {
@@ -394,6 +398,7 @@ mod tests {
         fake_inbox(&inbox_dir, body.clone());
         let cfg = TasksConfig {
             glossary_file: state_dir.join("glossary.md"),
+            prompts_dir: root.join("prompts"),
             links_file: state_dir.join("links.md"),
             manual_file: root.join("manual.md"),
             state_dir,

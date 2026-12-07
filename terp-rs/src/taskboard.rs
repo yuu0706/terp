@@ -613,7 +613,7 @@ impl BoardWindow {
         let card = div()
             .id("term-popup")
             .occlude()
-            .w(px(TERM_POPUP_W))
+            .w(crate::ui::size("termPopupWidth", TERM_POPUP_W, cx))
             .flex()
             .flex_col()
             .gap_2()

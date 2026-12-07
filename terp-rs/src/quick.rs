@@ -342,7 +342,7 @@ impl TerpApp {
             .flex()
             .items_center()
             .justify_center()
-            .size(px(40.0))
+            .size(crate::ui::size("quickButtonSize", 40.0, cx))
             .rounded_full()
             .border_1()
             .border_color(if open { p.accent } else { p.border })
@@ -352,7 +352,7 @@ impl TerpApp {
             .tooltip(move |_, cx| crate::tooltip::text(if open { "小さいターミナルを隠す（⌥⌘N）" } else { "小さいターミナルを出す（⌥⌘N）" }, cx))
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_click(cx.listener(|app, _: &ClickEvent, window, cx| app.toggle_quick(window, cx)))
-            .child(crate::ui::icon("terminal", 20.0, if open { p.accent } else { p.text }))
+            .child(crate::ui::icon("terminal", f32::from(crate::ui::size("quickButtonIconSize", 20.0, cx)), if open { p.accent } else { p.text }))
             .into_any_element()
     }
 }
