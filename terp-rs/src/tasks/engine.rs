@@ -20,6 +20,14 @@ pub const FIXED_REASON: &str = "work-inboxでfixされた";
 pub const DONE_INFERRED_REASON: &str = "文脈から完了と推した";
 pub const NOT_TASK_REASON: &str = "依頼ではないと判定した";
 const UNFIXED_REASON: &str = "work-inboxでfixが戻された";
+pub const MERGED_REASON: &str = "プルリクエストがマージされた";
+pub const CLOSED_REASON: &str = "プルリクエストが閉じられた";
+const PR_REOPENED_REASON: &str = "プルリクエストが開き直された";
+const REOPENED_REASON: &str = "自動の完了を戻した";
+/// 自動で完了にした時刻。画面の「自動で完了にしたもの」に出し、戻せるようにする。
+pub const AUTO_DONE: &str = "auto_done";
+/// 自動の完了を利用者が戻した印。同じ PR では、開き直されるまで自動で完了にしない。
+const KEEP_OPEN: &str = "keep_open";
 const MANUAL_REASON: &str = "手動のタスク";
 const JUDGE_FAILED_REASON: &str = "AIの判定に失敗したため一覧に入れた";
 const EXCERPT_RADIUS: usize = 30;
@@ -36,11 +44,12 @@ pub fn transition(action: &str, state: &str) -> Option<&'static str> {
         ("dismiss", ACTIVE) => Some(DISMISSED),
         ("dismiss", DONE_SUGGESTED) => Some(ACTIVE),
         ("done", ACTIVE) => Some(DONE),
+        ("reopen", DONE) => Some(ACTIVE),
         _ => None,
     }
 }
 
-const ACTIONS: [&str; 3] = ["approve", "dismiss", "done"];
+const ACTIONS: [&str; 4] = ["approve", "dismiss", "done", "reopen"];
 
 #[derive(Debug, PartialEq)]
 pub enum DecideError {
@@ -171,7 +180,7 @@ pub fn apply_items(state: &mut State, items: &[Item], now: &str, oldest_chat_ts:
     let mut queued: HashSet<String> = state.judge_queue.iter().map(|q| q.item_id.clone()).collect();
     for key in &order {
         let its = &groups[key];
-        let open_items: Vec<&Item> = its.iter().copied().filter(|it| !truthy(it, "fixed_at")).collect();
+        let open_items: Vec<&Item> = its.iter().copied().filter(|it| !truthy(it, "fixed_at") && !closed_pr(it)).collect();
         let newest = latest_ts(its);
         let Some(index) = find(state, key) else {
             let fresh: Vec<&Item> = open_items
@@ -191,6 +200,11 @@ pub fn apply_items(state: &mut State, items: &[Item], now: &str, oldest_chat_ts:
                 None => task.sources.push(source),
             }
         }
+        if its.iter().all(|it| closed_pr(it)) {
+            changed += close_pr(task, its, now);
+            continue;
+        }
+        changed += reopen_pr(task, now);
         let moved = !open_items.is_empty() && ts_key(&newest) > ts_key(task.seen_ts.as_deref().unwrap_or(""));
         changed += follow(task, &open_items, &newest, now);
         let flagged = check_done && std::mem::take(&mut task.needs_check);
@@ -223,6 +237,38 @@ pub fn apply_items(state: &mut State, items: &[Item], now: &str, oldest_chat_ts:
     let fixed: HashSet<String> = items.iter().filter(|it| truthy(it, "fixed_at")).map(|it| text_of(it, "id")).collect();
     state.judge_queue.retain(|q| !fixed.contains(&q.item_id));
     changed
+}
+
+/// work-inbox が閉じた PR に付ける pr_state（merged か closed）。
+fn closed_pr(it: &Item) -> bool {
+    truthy(it, "pr_state")
+}
+
+/// PR が閉じたタスクを、承認を待たずに完了にする。利用者が戻したタスクは閉じない。
+fn close_pr(task: &mut Task, items: &[&Item], now: &str) -> usize {
+    if task.extra.contains_key(KEEP_OPEN) || !matches!(task.state.as_str(), ACTIVE | DONE_SUGGESTED | PROPOSED) {
+        return 0;
+    }
+    let merged = items.iter().any(|it| text(it, "pr_state") == "merged");
+    set_state(task, DONE, if merged { MERGED_REASON } else { CLOSED_REASON }, now);
+    task.decided_at = None;
+    task.extra.insert(AUTO_DONE.into(), now.into());
+    1
+}
+
+/// 閉じた PR が開き直されたら、自動の完了を取り消し、戻した印も外す。
+fn reopen_pr(task: &mut Task, now: &str) -> usize {
+    task.extra.remove(KEEP_OPEN);
+    if task.extra.remove(AUTO_DONE).is_none() || task.state != DONE {
+        return 0;
+    }
+    set_state(task, ACTIVE, PR_REOPENED_REASON, now);
+    1
+}
+
+/// 自動で完了にしたものの一覧に出すか。since より後に自動で完了にしたものに限る。
+pub fn auto_done_since(task: &Task, since: f64) -> bool {
+    task.state == DONE && task.extra.get(AUTO_DONE).and_then(|v| v.as_str()).and_then(iso_to_ts).is_some_and(|t| t >= since)
 }
 
 fn propose_new(state: &mut State, key: &str, open_items: &[&Item], newest: &str, queued: &mut HashSet<String>, now: &str, check_done: bool) -> usize {
@@ -577,6 +623,10 @@ pub fn decide(state: &mut State, task_id: &str, action: &str, expected_state: Op
     task.state = target.into();
     task.updated_at = now.into();
     task.decided_at = Some(now.into());
+    if action == "reopen" && task.extra.remove(AUTO_DONE).is_some() {
+        task.reason = REOPENED_REASON.into();
+        task.extra.insert(KEEP_OPEN.into(), true.into());
+    }
     Ok(task.clone())
 }
 
@@ -703,6 +753,64 @@ mod tests {
         assert!(only(&state).sources[0].app_url.as_deref().unwrap().contains("message=1764720000.000200"));
         assert_eq!(slack_app_url(&slack("dm", "x")), None);
         assert_eq!(slack_app_url(&with(with(gh("own", 12, false, TS), "team_id", json!("T0123ABCD")), "channel_id", json!("C1"))), None);
+    }
+
+    fn closed(it: Item, state: &str) -> Item {
+        with(it, "pr_state", json!(state))
+    }
+
+    #[test]
+    fn 閉じたプルリクエストは承認なしで完了にし理由を分ける() {
+        let mut state = State::default();
+        apply(&mut state, &[gh("own", 12, false, TS), gh("review_requested", 13, false, TS)]);
+        apply(&mut state, &[closed(gh("own", 12, false, TS), "merged"), closed(gh("review_requested", 13, false, TS), "closed")]);
+        let reasons: Vec<(&str, &str)> = state.tasks.iter().map(|t| (t.state.as_str(), t.reason.as_str())).collect();
+        assert_eq!(reasons, [(DONE, MERGED_REASON), (DONE, CLOSED_REASON)]);
+        assert!(state.tasks.iter().all(|t| t.extra.contains_key(AUTO_DONE) && t.decided_at.is_none()));
+        assert!(auto_done_since(&state.tasks[0], iso_to_ts(NOW).unwrap()));
+        assert!(!auto_done_since(&state.tasks[0], iso_to_ts(NOW).unwrap() + 1.0));
+    }
+
+    #[test]
+    fn 閉じたプルリクエストからは新しいタスクを作らない() {
+        let mut state = State::default();
+        apply(&mut state, &[closed(gh("own", 14, false, TS), "merged")]);
+        assert!(state.tasks.is_empty());
+    }
+
+    #[test]
+    fn 自動の完了を戻すと開き直されるまで閉じない() {
+        let mut state = State::default();
+        apply(&mut state, &[gh("own", 15, false, TS)]);
+        apply(&mut state, &[closed(gh("own", 15, false, TS), "closed")]);
+        let task = decide(&mut state, "t1", "reopen", Some(DONE), NOW).unwrap();
+        assert_eq!((task.state.as_str(), task.reason.as_str()), (ACTIVE, REOPENED_REASON));
+        assert!(!task.extra.contains_key(AUTO_DONE));
+        apply(&mut state, &[closed(gh("own", 15, false, TS), "closed")]);
+        assert_eq!(only(&state).state, ACTIVE);
+        apply(&mut state, &[gh("own", 15, false, TS)]);
+        apply(&mut state, &[closed(gh("own", 15, false, TS), "merged")]);
+        assert_eq!((only(&state).state.as_str(), only(&state).reason.as_str()), (DONE, MERGED_REASON));
+    }
+
+    #[test]
+    fn 開き直されたプルリクエストは今動かすものに戻す() {
+        let mut state = State::default();
+        apply(&mut state, &[gh("own", 16, false, TS)]);
+        apply(&mut state, &[closed(gh("own", 16, false, TS), "closed")]);
+        apply(&mut state, &[gh("own", 16, false, TS)]);
+        assert_eq!((only(&state).state.as_str(), only(&state).reason.as_str()), (ACTIVE, PR_REOPENED_REASON));
+        assert!(!only(&state).extra.contains_key(AUTO_DONE));
+    }
+
+    #[test]
+    fn 手で完了にしたタスクは自動の完了の一覧に出さず戻せない() {
+        let mut state = State::default();
+        apply(&mut state, &[gh("own", 17, false, TS)]);
+        decide(&mut state, "t1", "done", None, NOW).unwrap();
+        apply(&mut state, &[closed(gh("own", 17, false, TS), "merged")]);
+        assert_eq!(only(&state).state, DONE);
+        assert!(!auto_done_since(only(&state), 0.0));
     }
 
     #[test]

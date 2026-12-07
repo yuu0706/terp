@@ -81,6 +81,8 @@ pub enum ReadOnly {
 pub struct Snapshot {
     /// 今動かすものと完了の候補
     pub active: Vec<Task>,
+    /// 直近に自動で完了にしたもの（新しい順）。誤りを1操作で戻せるように出す。
+    pub auto_done: Vec<Task>,
     pub terms: Vec<TermEntry>,
     pub status: Status,
 }
@@ -93,6 +95,8 @@ pub enum ServiceError {
 }
 
 const WRITER_FILE: &str = "writer.pid";
+/// 自動で完了にしたものを画面に残す日数
+const AUTO_DONE_DAYS: f64 = 7.0;
 
 struct Inner {
     state: Option<State>,
@@ -331,10 +335,14 @@ impl Service {
                     }
                     task
                 })
-                .collect()
+                .collect::<Vec<Task>>()
         };
+        let since = super::now_ts() - AUTO_DONE_DAYS * 86400.0;
+        let mut auto_done: Vec<Task> = pick(&[engine::DONE]).into_iter().filter(|t| engine::auto_done_since(t, since)).collect();
+        auto_done.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
         Snapshot {
             active: pick(&[engine::ACTIVE, engine::DONE_SUGGESTED]),
+            auto_done,
             terms: engine::pending_terms(state).into_iter().cloned().collect(),
             status,
         }

@@ -30,6 +30,9 @@ const SIDE_W: f32 = 380.0;
 const REASON_W: f32 = 220.0;
 // 行のカードの左右の余白と、カード同士の間隔
 const CARD_GAP: f32 = 8.0;
+// 自動で完了にしたものの紙の高さの上限と、理由の列の幅（右の列の幅に収める）
+const AUTO_DONE_MAX_H: f32 = 260.0;
+const AUTO_DONE_REASON_W: f32 = 130.0;
 const TITLE_MIN_W: f32 = 180.0;
 
 fn table_min_width(reason_w: f32) -> f32 {
@@ -134,6 +137,9 @@ fn acts(task: &Task) -> &'static [Act] {
             Act { action: "dismiss", label: "外す", icon: "close", done: "一覧から外しました" },
         ],
         engine::ACTIVE => &[Act { action: "done", label: "完了にする", icon: "check", done: "完了にしました" }],
+        engine::DONE if task.extra.contains_key(engine::AUTO_DONE) => {
+            &[Act { action: "reopen", label: "戻す", icon: "undo", done: "今動かすものに戻しました" }]
+        }
         _ => &[],
     }
 }
@@ -509,6 +515,15 @@ impl BoardWindow {
         div().flex().flex_col().flex_none().mx(px(CARD_GAP)).my(px(CARD_GAP / 2.0)).rounded_md().border_1().border_color(p.border).bg(p.card).overflow_hidden().child(summary).when(!all.is_empty(), |d| d.child(links)).into_any_element()
     }
 
+    /// 自動で完了にしたものの行。件名・理由・戻す操作だけを出す。
+    fn auto_done_row(&self, task: &Task, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
+        let summary = row(p)
+            .child(div().flex().flex_1().min_w_0().items_center().child(self.title_cell(task, p, cx)))
+            .child(self.reason_cell(task, AUTO_DONE_REASON_W, p, cx))
+            .child(div().flex().flex_none().items_center().children(acts(task).iter().map(|act| self.act_button(task, act, p, cx))));
+        div().flex().flex_col().flex_none().mx(px(CARD_GAP)).my(px(CARD_GAP / 2.0)).rounded_md().border_1().border_color(p.border).bg(p.card).overflow_hidden().child(summary).into_any_element()
+    }
+
     fn term_row(&self, term: &TermEntry, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
         let example = term.examples.last().map(|e| e.excerpt.clone()).unwrap_or_default();
         let enabled = self.can_act();
@@ -671,6 +686,7 @@ impl Render for BoardWindow {
 
         let active: Vec<AnyElement> = snap.active.iter().map(|t| self.wide_row(t, REASON_W, &today, &p, cx)).collect();
         let terms: Vec<AnyElement> = snap.terms.iter().map(|t| self.term_row(t, &p, cx)).collect();
+        let auto_done: Vec<AnyElement> = snap.auto_done.iter().map(|t| self.auto_done_row(t, &p, cx)).collect();
         let active_header = header_row(&[
             ("件名", None), ("出どころ", Some(SOURCE_W)),
             ("期限", Some(DUE_W)), ("理由", Some(REASON_W)), ("", Some(ACTIONS_W)),
@@ -742,6 +758,9 @@ impl Render for BoardWindow {
                     )
                     .child(
                         side_column()
+                            .when(!auto_done.is_empty(), |d| {
+                                d.child(paper("board-auto-done", "自動で完了にしたもの", snap.auto_done.len(), Some("直近7日。誤っていれば戻してください"), None, auto_done, "", &p).flex_none().max_h(px(AUTO_DONE_MAX_H)))
+                            })
                             .child(paper("board-terms", "用語", snap.terms.len(), None, None, terms, "確かめる用語はありません", &p).flex_1()),
                     ),
             )
@@ -962,6 +981,16 @@ mod tests {
                 assert_eq!(task_kind(&task), "");
             }
         }
+    }
+
+    #[test]
+    fn 自動で完了にしたものだけに戻す操作を出す() {
+        let mut task = task("github:owner/repo#12", vec![]);
+        task.state = engine::DONE.into();
+        assert!(acts(&task).is_empty());
+        task.extra.insert(engine::AUTO_DONE.into(), "2026-12-07T10:00:00+09:00".into());
+        let names: Vec<(&str, &str)> = acts(&task).iter().map(|a| (a.action, a.label)).collect();
+        assert_eq!(names, [("reopen", "戻す")]);
     }
 
     #[test]
