@@ -15,12 +15,12 @@ scripts/bundle.sh                         # 作って /Applications/Jarvis.app �
 
 - `cargo` が PATH に無いときは `~/.cargo/bin/cargo` を使う。
 - 直したら `cargo test` を通してから終える。警告も残さない。
-- `scripts/bundle.sh` は、動いている Jarvis を止めずに写す。新しい版は、次に Jarvis を開いたときから動く。
+- `scripts/bundle.sh` は、動いている Jarvis を止めずに写す。動いている Jarvis は、利用者が席を外している間に自分で新しい版へ開き直す（`src/relaunch.rs`）。
 
 ## してはいけないこと
 
 - 動いている Jarvis と同時に、作ったアプリをもう1つ起動しない。状態ファイル（`~/.local/state/jarvis/tasks.json`）の書き手は1つであり、2つ目は書き手を奪い合う。
-- 利用者の使っている Jarvis を終了・再起動しない。再起動は利用者が決める。
+- 利用者の使っている Jarvis を終了・再起動しない。新しい版への入れ替えは、Jarvis が利用者の不在を見て自分で行う。
 - 試験で利用者の設定（`~/.config/terp/`）と状態（`~/.local/state/jarvis/`）を書き換えない。試験は一時フォルダを使う。
 - push しない。
 
@@ -42,6 +42,7 @@ scripts/bundle.sh                         # 作って /Applications/Jarvis.app �
 | エージェント | `agent.rs`・`agents.rs`・`agent_launch.rs`・`attention.rs`・`permission.rs`・`inputbox.rs`・`transcript.rs` |
 | 左の一覧と右の面 | `sidebar.rs`・`projects.rs`・`offers.rs`・`rightpanel.rs`・`git.rs`・`gitops.rs` |
 | ファイルの閲覧と編集 | `editor.rs`・`filetabs.rs`・`textbuf.rs`・`rows.rs`・`syntax.rs`・`markdown.rs` |
+| 新しい版への入れ替え | `relaunch.rs`（席を外している間の開き直しと、状態の引き継ぎ） |
 | 設定と見た目 | `config.rs`・`settings.rs`・`agentsettings.rs`・`appearance.rs`・`ghostty.rs`・`themeai.rs`・`themegen.rs`・`dock.rs` |
 | 小さいターミナル | `quick.rs` |
 | AI の手伝い | `assist.rs`・`prompts.rs`（指示文の差し替え） |

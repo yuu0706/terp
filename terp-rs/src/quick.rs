@@ -124,7 +124,7 @@ impl Render for QuickWindow {
 }
 
 // 窓を範囲の内側に収める。大きすぎれば縮め、はみ出していれば寄せる
-fn clamp_into(b: Bounds<Pixels>, area: Bounds<Pixels>) -> Bounds<Pixels> {
+pub(crate) fn clamp_into(b: Bounds<Pixels>, area: Bounds<Pixels>) -> Bounds<Pixels> {
     let size = size(b.size.width.min(area.size.width), b.size.height.min(area.size.height));
     let x = b.origin.x.clamp(area.left(), area.right() - size.width);
     let y = b.origin.y.clamp(area.top(), area.bottom() - size.height);
@@ -220,6 +220,7 @@ impl TerpApp {
             display_id,
             window_background: crate::app::background_appearance(cx),
             window_min_size: Some(size(px(240.0), px(140.0))),
+            focus: !crate::relaunch::background(),
             ..Default::default()
         };
         let app = cx.entity().downgrade();

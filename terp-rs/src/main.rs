@@ -3,6 +3,7 @@ mod agents;
 mod agentsettings;
 mod app;
 mod selfedit;
+mod relaunch;
 mod selfedit_view;
 mod prompts;
 mod agent_launch;
@@ -267,9 +268,21 @@ fn set_menus(cx: &mut App) {
 }
 
 fn open_window(cx: &mut App) {
-    let bounds = Bounds::centered(None, size(px(1200.0), px(780.0)), cx);
+    // 前に置いた位置と大きさに戻す。その画面が外れていたら、真ん中に出す
+    // 解像度や並べ方が変わってはみ出すことがあるため、その画面の見える範囲の内側へ寄せる
+    let saved = state::UiState::load().window.and_then(|s| {
+        let display = cx.find_display(gpui::DisplayId::from(s.display?))?;
+        let (full, visible) = (display.bounds(), display.visible_bounds());
+        let area = Bounds::new(point(visible.origin.x - full.origin.x, visible.origin.y - full.origin.y), visible.size);
+        let bounds = Bounds::new(point(px(s.x), px(s.y)), size(px(s.width), px(s.height)));
+        Some((quick::clamp_into(bounds, area), Some(display.id())))
+    });
+    let (bounds, display_id) = saved.unwrap_or_else(|| (Bounds::centered(None, size(px(1200.0), px(780.0)), cx), None));
     let options = WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(bounds)),
+        display_id,
+        // 席を外している間に新しい版へ入れ替えたときは、前に出さない
+        focus: !relaunch::background(),
         titlebar: Some(TitlebarOptions {
             title: Some("Jarvis".into()),
             appears_transparent: true,
@@ -282,6 +295,9 @@ fn open_window(cx: &mut App) {
     let opened = cx.open_window(options, |window, cx| {
         // 窓ができた後でないと、ぼかしを掛ける窓の番号が無い
         window.on_next_frame(|_, cx| apply_blur(cx));
+        if relaunch::background() {
+            relaunch::send_to_back(window);
+        }
         cx.new(|cx| TerpApp::new(window, cx))
     });
     if let Err(err) = opened {
@@ -329,6 +345,7 @@ fn main() {
     if !claim_single_instance() {
         return;
     }
+    relaunch::begin_startup();
     let app = application().with_assets(assets::Assets);
     app.on_reopen(|cx| {
         if cx.windows().is_empty() {
@@ -399,7 +416,10 @@ fn main() {
             }
         })
         .detach();
+        let background = relaunch::background();
         open_window(cx);
-        cx.activate(true);
+        if !background {
+            cx.activate(true);
+        }
     });
 }

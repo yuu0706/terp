@@ -52,6 +52,8 @@ pub struct UiState {
     pub quick: Option<SavedQuick>,
     // タスクの窓を最後に置いた位置と大きさと、その画面
     pub board: Option<SavedQuick>,
+    // 端末の窓を最後に置いた位置と大きさと、その画面
+    pub window: Option<SavedQuick>,
 }
 
 impl Default for UiState {
@@ -67,6 +69,7 @@ impl Default for UiState {
             files: Vec::new(),
             quick: None,
             board: None,
+            window: None,
         }
     }
 }

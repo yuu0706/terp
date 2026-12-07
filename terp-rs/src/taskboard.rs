@@ -47,6 +47,11 @@ pub struct Board {
 }
 
 impl Board {
+    /// 用語の意味を入力している途中か。開き直すと入力が消えるため、その間は入れ替えない。
+    pub fn editing(&self, cx: &gpui::App) -> bool {
+        self.window.as_ref().is_some_and(|w| w.read(cx).is_ok_and(|b| b.term_dialog.is_some()))
+    }
+
     pub fn restored(saved: Option<&crate::state::SavedQuick>) -> Self {
         let bounds = saved.map(|s| (Bounds::new(point(px(s.x), px(s.y)), size(px(s.width), px(s.height))), s.display.map(DisplayId::from)));
         let cfg = TasksConfig::default();
@@ -890,6 +895,8 @@ impl TerpApp {
             // 透過とぼかしは、端末の窓と同じ設定に従う
             window_background: crate::app::background_appearance(cx),
             window_min_size: Some(size(px(960.0), px(560.0))),
+            // 席を外している間に開き直したときは、前に出さない
+            focus: !crate::relaunch::background(),
             ..Default::default()
         };
         let app = cx.entity().downgrade();
@@ -902,6 +909,9 @@ impl TerpApp {
                 true
             });
             w.on_next_frame(|_, cx| crate::app::apply_blur(cx));
+            if crate::relaunch::background() {
+                crate::relaunch::send_to_back(w);
+            }
             cx.new(|cx| {
                 let back = app.clone();
                 cx.observe_window_bounds(w, move |_: &mut BoardWindow, w, cx| remember(&back, w, cx, false)).detach();

@@ -55,7 +55,11 @@ impl TerpApp {
             self.refresh_intel(cx);
         }
         if self.poll_count % 10 == 0 {
+            self.remember_window(window, cx);
             self.write_snapshot(cx);
+        }
+        if self.poll_count % crate::relaunch::CHECK_EVERY == 0 {
+            self.check_relaunch(window, cx);
         }
         if self.poll_count % 2 == 0 {
             let waiting: Vec<_> = self.sessions.iter().filter(|s| s.view.read(cx).pending_rename.is_some()).map(|s| s.view.clone()).collect();

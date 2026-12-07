@@ -24,6 +24,15 @@ pub(crate) struct Panel {
 }
 
 impl TerpApp {
+    /// 改修を進めているか、順番待ちがあるか。改修は Jarvis の中で動くため、その間は開き直さない。
+    pub(crate) fn selfedit_busy(&self) -> bool {
+        self.selfedit.running.is_some() || !self.selfedit.queue.is_empty()
+    }
+
+    pub(crate) fn selfedit_panel_open(&self) -> bool {
+        self.selfedit.panel.is_some()
+    }
+
     /// 依頼の入力欄と、これまでの改修の履歴を出す。もう一度押すと閉じる。
     pub(crate) fn open_selfedit_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.selfedit.panel.is_some() {
@@ -98,7 +107,7 @@ impl TerpApp {
                 }
                 let title = if result.is_ok() { "Jarvis の改修が入りました" } else { "Jarvis の改修ができませんでした" };
                 let body = match &result {
-                    Ok((subject, _)) => format!("{subject}。再起動すると反映されます"),
+                    Ok((subject, _)) => format!("{subject}。席を外している間に新しい版へ入れ替えます"),
                     Err(e) => e.clone(),
                 };
                 show_notification(0x5e1f_ed17, title.into(), body, cx);
@@ -129,17 +138,6 @@ impl TerpApp {
     fn show_selfedit_diff(&mut self, commit: String, window: &mut Window, cx: &mut Context<Self>) {
         self.close_selfedit_panel(window, cx);
         self.run_in_new_terminal(selfedit::repo(), format!("git show --stat --patch {commit}"), false, window, cx);
-    }
-
-    // 終わるのを待ってから開き直す。先に開くと、1つだけ動かす決まりで新しい側がすぐ終わるため
-    fn restart_for_selfedit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let pid = std::process::id();
-        let script = format!("while kill -0 {pid} 2>/dev/null; do sleep 0.5; done; open -a /Applications/Jarvis.app");
-        if std::process::Command::new("/bin/sh").args(["-c", &script]).spawn().is_err() {
-            self.show_toast("再起動を始められませんでした".into(), cx);
-            return;
-        }
-        window.dispatch_action(Box::new(crate::Quit), cx);
     }
 
     pub(crate) fn render_selfedit(&self, p: &Palette, cx: &mut Context<Self>) -> Option<AnyElement> {
@@ -199,12 +197,12 @@ impl TerpApp {
                 cx.notify();
             })))
             .when(result.is_ok(), |d| {
-                d.child(button("selfedit-restart", "今すぐ再起動", true).on_click(cx.listener(|app, _: &ClickEvent, window, cx| app.restart_for_selfedit(window, cx))))
+                d.child(button("selfedit-restart", "今すぐ再起動", true).on_click(cx.listener(|app, _: &ClickEvent, window, cx| app.relaunch_now(window, cx))))
             });
         Some(match result {
             Ok((subject, _)) => card(p.accent)
                 .child(div().font_weight(FontWeight::SEMIBOLD).child(format!("改修が入りました: {subject}")))
-                .child(div().text_color(p.muted).child("再起動すると反映されます。今の作業が片付いてからで構いません。"))
+                .child(div().text_color(p.muted).child("席を外している間に、Jarvis が新しい版へ入れ替えます。すぐ使うときは今すぐ再起動してください。"))
                 .child(actions)
                 .into_any_element(),
             Err(reason) => card(p.warning)
@@ -283,7 +281,7 @@ impl TerpApp {
                     .border_color(p.border)
                     .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).child("Jarvis に改修を頼む"))
                     .child(div().px_2().py_1().rounded_md().border_1().border_color(p.accent).bg(p.term_bg).text_sm().child(panel.input.clone()))
-                    .child(div().text_xs().text_color(p.muted).child("Enter で頼む。裏で直して試験とビルドを通し、再起動したときから新しい版になる")),
+                    .child(div().text_xs().text_color(p.muted).child("Enter で頼む。裏で直して試験とビルドを通し、席を外している間に新しい版へ入れ替える")),
             )
             .child(div().px_3().pt_2().pb_1().text_xs().text_color(p.muted).child("これまでの改修"))
             .when(empty, |d| d.child(div().px_3().pb_3().text_sm().text_color(p.muted).child("まだ改修はありません")))

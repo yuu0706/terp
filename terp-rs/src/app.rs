@@ -186,6 +186,7 @@ pub struct TerpApp {
     // 常駐のプロセスが古い版のまま動いている（入れ替えの案内を出す）
     pub(crate) host_outdated: bool,
     pub(crate) selfedit: crate::selfedit_view::SelfEdit,
+    pub(crate) relaunch: crate::relaunch::Relaunch,
     // 常駐のプロセスを入れ替えている間は、控えを書かない
     pub(crate) replacing: bool,
     // 右下に数秒出す知らせ
@@ -502,6 +503,7 @@ impl TerpApp {
             offers: Default::default(),
             host_outdated: false,
             selfedit: Default::default(),
+            relaunch: Default::default(),
             replacing: false,
             toast: None,
             dismissed_prompts: HashMap::new(),
@@ -584,8 +586,9 @@ impl TerpApp {
             }
         })
         .detach();
-        // タスクの窓は、起動のたびに出す。前に閉じていても出し、位置と大きさは前のものを使う
-        app.show_board(window, cx);
+        // タスクの窓は、起動のたびに出す。前に閉じていても出し、位置と大きさは前のものを使う。
+        // 新しい版へ入れ替えた直後だけは、入れ替える前に出していたかに従う
+        app.finish_relaunch(crate::relaunch::take_pending(), window, cx);
         app
     }
 
