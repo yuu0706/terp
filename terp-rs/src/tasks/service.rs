@@ -241,10 +241,13 @@ impl Service {
         let refs: Vec<&Item> = batch.iter().collect();
         let ids: HashSet<String> = batch.iter().map(|it| super::text_of(it, "id")).collect();
         let texts: Vec<&str> = batch.iter().map(|it| rules::item_text(it)).collect();
-        let relevant = glossary::relevant(&self.inner.lock().unwrap().glossary, &texts);
+        let (relevant, pending) = {
+            let inner = self.inner.lock().unwrap();
+            (glossary::relevant(&inner.glossary, &texts), inner.state.as_ref().map(|s| engine::pending_relevant(s, &texts)).unwrap_or_default())
+        };
         // claude の応答は数十秒かかるため、状態の鍵を持たずに呼ぶ
         let me = load_self_names(&self.cfg.inbox_state_dir.join("self_names.json"));
-        let answered = ask(judge::SYSTEM_PROMPT, &judge::build_input(&refs, Date::today(), &relevant, &me)).and_then(|body| judge::parse_result(&body, &ids));
+        let answered = ask(judge::SYSTEM_PROMPT, &judge::build_input(&refs, Date::today(), &relevant, &pending, &me)).and_then(|body| judge::parse_result(&body, &ids));
         let mut guard = self.inner.lock().unwrap();
         let inner = &mut *guard;
         let Some(state) = inner.state.as_mut() else {
@@ -282,7 +285,7 @@ impl Service {
     }
 
     /// 画面で入力された用語の意味を用語集に足し、確かめたい用語の一覧から外す。
-    pub fn answer_term(&self, term: &str, meaning: &str) -> Result<(), ServiceError> {
+    pub fn answer_term(&self, term: &str, scene: &str, meaning: &str) -> Result<(), ServiceError> {
         let mut guard = self.inner.lock().unwrap();
         let inner = &mut *guard;
         if inner.status.read_only.is_some() {
@@ -291,9 +294,9 @@ impl Service {
         let Some(state) = inner.state.as_mut() else {
             return Err(ServiceError::Store(inner.status.store_error.clone().unwrap_or_default()));
         };
-        glossary::append(&self.cfg.glossary_file, term, meaning).map_err(ServiceError::Store)?;
-        let key = glossary::normalize(term);
-        inner.glossary.insert(key.clone(), (term.trim().to_string(), meaning.trim().to_string()));
+        glossary::append(&self.cfg.glossary_file, term, meaning, scene).map_err(ServiceError::Store)?;
+        let key = glossary::key(term, scene);
+        inner.glossary.insert(key.clone(), glossary::Entry { term: term.trim().to_string(), meaning: meaning.trim().to_string(), scene: scene.trim().to_string() });
         state.terms.remove(&key);
         self.save(inner);
         match &inner.status.store_error {
@@ -507,14 +510,19 @@ mod tests {
     #[test]
     fn answered_term_goes_to_the_glossary_and_leaves_the_list() {
         let state = json!({"version": 3, "tasks": [], "judge_queue": [], "next_id": 1,
-            "terms": {"zx-01": {"term": "ZX-01", "guess": "社内の案件名", "count": 2}}}).to_string();
+            "terms": {"zx-01": {"term": "ZX-01", "guess": "社内の案件名", "count": 2},
+                "zx-01\ta社の案件": {"term": "ZX-01", "scene": "A社の案件", "guess": "A社との会議", "count": 1}}}).to_string();
         let b = bench("term", Some(&state));
-        assert_eq!(b.service.snapshot().terms.len(), 1);
-        assert!(matches!(b.service.answer_term("ZX-01", " "), Err(ServiceError::Store(_))));
-        b.service.answer_term("ZX-01", "全社の定例").unwrap();
+        assert_eq!(b.service.snapshot().terms.len(), 2);
+        assert!(matches!(b.service.answer_term("ZX-01", "", " "), Err(ServiceError::Store(_))));
+        b.service.answer_term("ZX-01", "", "全社の定例").unwrap();
+        // 場面なしの行に答えても、同じ用語の場面付きの行は残る
+        assert_eq!(b.service.snapshot().terms.iter().map(|t| t.scene.as_str()).collect::<Vec<_>>(), vec!["A社の案件"]);
+        b.service.answer_term("ZX-01", "A社の案件", "A社との週次の会議").unwrap();
         assert!(b.service.snapshot().terms.is_empty());
         let book = glossary::load(&b.root.join("jarvis/glossary.md")).unwrap();
-        assert_eq!(book["zx-01"].1, "全社の定例");
+        assert_eq!(book["zx-01"].meaning, "全社の定例");
+        assert_eq!(book[&glossary::key("ZX-01", "A社の案件")].meaning, "A社との週次の会議");
         // 次の取得でも、答えた用語は一覧に戻らない
         b.service.poll_once(&no_ai);
         assert!(b.service.snapshot().terms.is_empty());

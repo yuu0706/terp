@@ -77,7 +77,7 @@ pub struct BoardWindow {
     service: Arc<Service>,
     snapshot: Snapshot,
     toast: Option<(String, Tone, Instant)>,
-    // 確かめたい用語ごとの、意味の入力欄。鍵は用語
+    // 確かめたい用語ごとの、意味の入力欄。鍵は用語と場面の組（glossary::key）
     term_inputs: HashMap<String, (Entity<TextInput>, Subscription)>,
     focus: FocusHandle,
     // 窓に掛けてある背景の種類。設定で透過が変わったら掛け直す
@@ -153,6 +153,11 @@ pub fn source_label(key: &str) -> &'static str {
 /// 件名を押したときに開く先。Slack はアプリで直接開くリンクを優先する。
 pub fn link_of(task: &Task) -> Option<String> {
     task.sources.iter().find_map(|s| s.app_url.clone()).or_else(|| task.sources.iter().find_map(|s| s.url.clone()))
+}
+
+/// 用語の行の鍵。同じ用語でも場面が違えば別の行になる。
+fn term_key(term: &TermEntry) -> String {
+    crate::tasks::glossary::key(&term.term, &term.scene)
 }
 
 /// 用語の行に出す使用例と、それを押したときに開く先。いちばん新しい例を使う。
@@ -250,7 +255,7 @@ impl BoardWindow {
 
     /// 一覧にある用語の分だけ入力欄を持つ。入力の途中の欄は、取得で一覧が新しくなっても作り直さない。
     fn sync_term_inputs(&mut self, cx: &mut Context<Self>) {
-        let terms: Vec<(String, String)> = self.snapshot.terms.iter().map(|t| (t.term.clone(), t.guess.clone())).collect();
+        let terms: Vec<(String, String)> = self.snapshot.terms.iter().map(|t| (term_key(t), t.guess.clone())).collect();
         self.term_inputs.retain(|term, _| terms.iter().any(|(t, _)| t == term));
         for (term, guess) in terms {
             if self.term_inputs.contains_key(&term) {
@@ -272,13 +277,15 @@ impl BoardWindow {
         }
     }
 
-    fn answer_term(&mut self, term: &str, cx: &mut Context<Self>) {
-        let Some(meaning) = self.term_inputs.get(term).map(|(input, _)| input.read(cx).text().trim().to_string()) else { return };
+    fn answer_term(&mut self, key: &str, cx: &mut Context<Self>) {
+        let Some(meaning) = self.term_inputs.get(key).map(|(input, _)| input.read(cx).text().trim().to_string()) else { return };
+        let Some((term, scene)) = self.snapshot.terms.iter().find(|t| term_key(t) == key).map(|t| (t.term.clone(), t.scene.clone())) else { return };
+        let (term, scene) = (term.as_str(), scene.as_str());
         if meaning.is_empty() {
             return self.show_toast("意味を入力してください。".into(), Tone::Warning, cx);
         }
-        let (text, tone) = match self.service.answer_term(term, &meaning) {
-            Ok(()) => (format!("用語集に登録しました：{term}"), Tone::Success),
+        let (text, tone) = match self.service.answer_term(term, scene, &meaning) {
+            Ok(()) => (format!("用語集に登録しました：{}", crate::tasks::glossary::display(term, scene)), Tone::Success),
             Err(ServiceError::ReadOnly) => ("この画面は表示のみのため、登録できません。".into(), Tone::Warning),
             Err(ServiceError::Store(e)) => (format!("登録できませんでした。（{e}）"), Tone::Danger),
             Err(ServiceError::Decide(_)) => return,
@@ -535,7 +542,8 @@ impl BoardWindow {
     fn term_row(&self, term: &TermEntry, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
         let (example, source) = term_source(term);
         let enabled = self.can_act();
-        let name = term.term.clone();
+        let key = term_key(term);
+        let name = key.clone();
         div()
             .flex()
             .flex_col()
@@ -550,12 +558,12 @@ impl BoardWindow {
                     .items_center()
                     .gap_2()
                     .text_sm()
-                    .child(div().flex_none().font_weight(gpui::FontWeight::BOLD).child(self.selectable(format!("term-{}-name", term.term), term.term.clone(), p, cx)))
+                    .child(div().flex_none().font_weight(gpui::FontWeight::BOLD).child(self.selectable(format!("term-{key}-name"), crate::tasks::glossary::display(&term.term, &term.scene), p, cx)))
                     .child(div().flex_1())
                     .child(div().flex_none().text_xs().text_color(p.muted).child(format!("{}回", term.count))),
             )
-            .when(!example.is_empty(), |d| d.child(self.example_cell(&term.term, example, source, p, cx)))
-            .when_some(self.term_inputs.get(&term.term).map(|(input, _)| input.clone()), |d, input| {
+            .when(!example.is_empty(), |d| d.child(self.example_cell(&key, example, source, p, cx)))
+            .when_some(self.term_inputs.get(&key).map(|(input, _)| input.clone()), |d, input| {
                 d.child(
                     div()
                         .flex()
@@ -564,7 +572,7 @@ impl BoardWindow {
                         .child(div().flex_1().min_w_0().px_2().py_1().rounded_md().border_1().border_color(p.border).bg(p.term_bg).text_sm().child(input))
                         .child(
                             div()
-                                .id(SharedString::from(format!("term-{}-save", term.term)))
+                                .id(SharedString::from(format!("term-{key}-save")))
                                 .flex()
                                 .flex_none()
                                 .items_center()
