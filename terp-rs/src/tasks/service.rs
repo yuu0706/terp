@@ -4,7 +4,7 @@
 use super::engine::{self, DecideError};
 use super::glossary::{self, Glossary};
 use super::store::{State, Store, Task, TermEntry};
-use super::{Date, Item, inbox, judge, links, now_iso, now_ts, rules};
+use super::{Date, Item, inbox, judge, linked, links, now_iso, now_ts, rules};
 use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::Mutex;
@@ -229,6 +229,7 @@ impl Service {
                 }
                 Err(e) => inner.status.manual_error = Some(e.clone()),
             }
+            linked::follow(state, &now);
             inner.status.last_poll_at = Some(now.clone());
             let due = engine::judge_due(state, self.cfg.judge_enabled, self.cfg.judge_batch_size, self.cfg.judge_max_wait_sec, now_ts());
             let batch = if due { state.judge_queue.iter().take(self.cfg.judge_batch_size).map(|q| q.item.clone()).collect() } else { Vec::new() };
@@ -264,7 +265,9 @@ impl Service {
         // 今回の分だけに結果を当てる。当てていない残りは、試行の回数を増やさずに列へ戻す
         let (head, rest): (Vec<_>, Vec<_>) = std::mem::take(&mut state.judge_queue).into_iter().partition(|q| ids.contains(&q.item_id));
         state.judge_queue = head;
-        engine::apply_judgements(state, &results, &now_iso(), self.cfg.judge_max_attempts, &inner.glossary.keys().cloned().collect());
+        let now = now_iso();
+        engine::apply_judgements(state, &results, &now, self.cfg.judge_max_attempts, &inner.glossary.keys().cloned().collect());
+        linked::follow(state, &now);
         state.judge_queue.extend(rest);
         inner.status.judge_error = error;
         self.save(inner);
@@ -280,7 +283,10 @@ impl Service {
         let Some(state) = inner.state.as_mut() else {
             return Err(ServiceError::Store(inner.status.store_error.clone().unwrap_or_default()));
         };
-        let task = engine::decide(state, task_id, action, expected, &now_iso()).map_err(ServiceError::Decide)?;
+        let now = now_iso();
+        let task = engine::decide(state, task_id, action, expected, &now).map_err(ServiceError::Decide)?;
+        // 課題の承認に合わせて、その課題を指す会話もすぐに閉じる
+        linked::follow(state, &now);
         self.save(inner);
         match &inner.status.store_error {
             Some(e) => Err(ServiceError::Store(e.clone())),

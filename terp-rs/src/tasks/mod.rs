@@ -7,6 +7,7 @@ pub mod glossary;
 pub mod host;
 pub mod inbox;
 pub mod judge;
+pub mod linked;
 pub mod links;
 pub mod rules;
 pub mod service;
