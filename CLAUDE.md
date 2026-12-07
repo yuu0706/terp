@@ -47,6 +47,7 @@ scripts/bundle.sh                         # 作って /Applications/Jarvis.app �
 | 小さいターミナル | `quick.rs` |
 | AI の手伝い | `assist.rs`・`prompts.rs`（指示文の差し替え） |
 | タスクの画面 | `taskboard.rs`（画面）・`tasks/`（取得・判定・保存。画面を知らない） |
+| 引き継ぎ資料 | `handoff/`（資料の形と `terp handoff` の命令。画面を知らない）・`tasks/handoff_link.rs`（タスクとのつなぎ） |
 | 入力欄 | `input.rs` |
 
 各ファイルの1行目に、そのファイルの役割を書く。

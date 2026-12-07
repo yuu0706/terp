@@ -4,6 +4,7 @@
 
 pub mod engine;
 pub mod glossary;
+pub mod handoff_link;
 pub mod host;
 pub mod inbox;
 pub mod judge;

@@ -3,6 +3,7 @@ mod agents;
 mod agentsettings;
 mod app;
 mod selfedit;
+mod handoff;
 mod relaunch;
 mod selfedit_view;
 mod prompts;
@@ -332,6 +333,10 @@ fn claim_single_instance() -> bool {
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
+    // 引き継ぎ資料の命令は、窓を開かずに済ませる。1つだけ動かす決まりにも、入れ替えの控えにも触れない
+    if args.get(1).map(String::as_str) == Some("handoff") {
+        std::process::exit(handoff::cli::run(&args[2..]));
+    }
     if args.get(1).map(String::as_str) == Some("--pty-host") {
         let socket = args.get(2).map(std::path::PathBuf::from).unwrap_or_else(ptyhost::socket_path);
         if let Err(err) = ptyhost::run_host(&socket, true) {
