@@ -205,10 +205,7 @@ impl TerpApp {
             return;
         }
         let limit = cx.global::<crate::appearance::Appearance>().config.quiet_restart_idle_minutes as u64 * 60;
-        let busy = self.relaunch_busy(cx).or_else(|| {
-            // 裏にある全画面の窓を抜けたり戻したりすると、macOS がその画面へ切り替えて見せてしまうため、前面にある間だけ入れ替える
-            (window.is_fullscreen() && !window.is_window_active()).then_some("全画面のまま裏にある")
-        });
+        let busy = self.relaunch_busy(cx);
         if hold_reason(Some(u64::MAX), limit, busy).is_some() {
             return;
         }
@@ -218,8 +215,7 @@ impl TerpApp {
             let _ = this.update_in(cx, |app, window, cx| {
                 app.relaunch.checking = false;
                 // 待っている間に入力を始めたかもしれないため、もう一度確かめる
-                let behind = window.is_fullscreen() && !window.is_window_active();
-                if !behind && hold_reason(idle, limit, app.relaunch_busy(cx)).is_none() {
+                if hold_reason(idle, limit, app.relaunch_busy(cx)).is_none() {
                     app.relaunch_now(window, cx);
                 }
             });
@@ -292,8 +288,8 @@ impl TerpApp {
                 });
             }
         }
-        // 前面に無かったときは全画面の入れ替えを待つため、ここで全画面に戻すのは前面にあったときだけになる
-        if h.fullscreen && h.active && !window.is_fullscreen() {
+        // 前面に無かったときも全画面に戻す。全画面は窓のある画面の上で動くため、利用者が使っている別の画面は切り替わらない（推測。外部モニターの全画面で使う前提）
+        if h.fullscreen && !window.is_fullscreen() {
             window.toggle_fullscreen();
         }
         self.show_toast("Jarvis を新しい版に入れ替えました".into(), cx);
