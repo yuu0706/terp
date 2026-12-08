@@ -704,6 +704,7 @@ fn wanted(row: &Value, kind: Kind) -> bool {
     match kind {
         Kind::Claude => match ty {
             Some("assistant") => true,
+            Some("attachment") => queued_prompt(row).is_some(),
             Some("user") => match row.pointer("/message/content") {
                 Some(Value::Array(blocks)) => blocks.iter().any(|b| b.get("type").and_then(Value::as_str) != Some("tool_result")),
                 _ => true,
@@ -919,6 +920,15 @@ fn claude_user_text(doc: &mut Doc, text: &str, time: &str) {
     doc.text(text);
 }
 
+// 考え中に送った文。claude は user の行でなく、添え物（attachment の queued_command）として記録する
+fn queued_prompt(row: &Value) -> Option<&str> {
+    let a = row.get("attachment")?;
+    if a.get("type").and_then(Value::as_str) != Some("queued_command") || a.pointer("/origin/kind").and_then(Value::as_str) != Some("human") {
+        return None;
+    }
+    a.get("typed").and_then(Value::as_str).or_else(|| a.get("prompt").and_then(Value::as_str))
+}
+
 fn claude_row(doc: &mut Doc, row: &Value) {
     let flag = |k: &str| row.get(k).and_then(Value::as_bool) == Some(true);
     if flag("isSidechain") || flag("isMeta") {
@@ -927,6 +937,11 @@ fn claude_row(doc: &mut Doc, row: &Value) {
     let time = local_time(row);
     let content = row.get("message").and_then(|m| m.get("content"));
     match row.get("type").and_then(Value::as_str) {
+        Some("attachment") => {
+            if let Some(text) = queued_prompt(row) {
+                claude_user_text(doc, text, &time);
+            }
+        }
         Some("user") => {
             if flag("isCompactSummary") {
                 doc.note("ここまでの会話を要約して続けています");
@@ -1028,6 +1043,22 @@ fn codex_row(doc: &mut Doc, row: &Value) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn 考え中に送った文も発言として出す() {
+        let rows: Vec<serde_json::Value> = [
+            r#"{"type":"user","message":{"role":"user","content":"最初の依頼"},"timestamp":"2026-01-01T00:00:00Z"}"#,
+            r#"{"type":"attachment","attachment":{"type":"queued_command","typed":"途中で足した依頼","prompt":"途中で足した依頼","origin":{"kind":"human"}},"timestamp":"2026-01-01T00:00:05Z"}"#,
+            r#"{"type":"attachment","attachment":{"type":"queued_command","prompt":"<task-notification>完了</task-notification>","origin":{"kind":"task"}},"timestamp":"2026-01-01T00:00:06Z"}"#,
+        ]
+        .iter()
+        .map(|r| serde_json::from_str(r).unwrap())
+        .collect();
+        assert!(rows.iter().filter(|r| super::wanted(r, crate::transcript::Kind::Claude)).count() == 2);
+        let text = super::to_markdown(&rows, crate::transcript::Kind::Claude, false);
+        assert!(text.contains("途中で足した依頼"), "{text}");
+        assert!(!text.contains("task-notification"), "{text}");
+    }
+
     #[test]
     fn 下の帯からモードを読む() {
         assert_eq!(super::mode_of("────\n❯ \n────\n  ⏵⏵ accept edits on (shift+tab to cycle)\n").as_deref(), Some("accept edits on"));
