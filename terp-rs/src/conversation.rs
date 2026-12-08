@@ -500,37 +500,38 @@ impl Render for ConversationView {
             .bg(field)
             .child(div().flex_1().min_w_0().py_1().text_size(px(base)).text_color(text).child(self.input.clone()))
             .child(send);
-        // 使用量の帯。文脈・5 時間・1 週間を横に並べ、使った割合で緑・黄・赤に塗る（ステータスラインの色の分け方に合わせる）
+        // 使用量の帯。文脈・5 時間・1 週間を1行に1本ずつ、欄の幅いっぱいに出し、使った割合で緑・黄・赤に塗る
+        // （ステータスラインの色の分け方に合わせる）。横に3本並べる案は、1本が短く割合の差が読み取りにくかったため採らない
         let usage = self.usage(cx);
         let palette = cx.global::<Appearance>().theme.palette;
         let meter = |label: &'static str, percent: f32, note: Option<String>| {
             let color = hsla(if percent >= 80.0 { palette[1] } else if percent >= 50.0 { palette[3] } else { palette[2] }, 1.0);
-            let w = base * 4.0;
             div()
                 .flex()
                 .flex_row()
                 .items_center()
-                .gap_1()
-                .child(div().text_color(muted).child(label))
+                .gap_2()
+                .w_full()
+                // 名前・割合・補足の幅をそろえ、3本のバーの左右の端を縦にそろえる
+                .child(div().flex_none().w(px(base * 3.2)).text_color(muted).child(label))
                 .child(
                     div()
-                        .w(px(w))
-                        .h(px(base * 0.36))
+                        .flex_1()
+                        .min_w_0()
+                        .h(px(base * 0.5))
                         .rounded_full()
                         .bg(hsla(chrome.border, 1.0))
-                        .child(div().h_full().rounded_full().bg(color).w(px(w * (percent / 100.0).clamp(0.0, 1.0)))),
+                        .child(div().h_full().rounded_full().bg(color).w(gpui::relative((percent / 100.0).clamp(0.0, 1.0)))),
                 )
-                .child(div().text_color(text).child(format!("{:.0}%", percent)))
-                .children(note.map(|n| div().text_color(muted).child(n)))
+                .child(div().flex_none().w(px(base * 2.6)).flex().justify_end().text_color(text).child(format!("{:.0}%", percent)))
+                .child(div().flex_none().w(px(base * 7.5)).whitespace_nowrap().text_color(muted).child(note.unwrap_or_default()))
         };
         let usage_row = (usage.context.is_some() || usage.five_hour.is_some() || usage.week.is_some()).then(|| {
             div()
                 .flex()
-                .flex_row()
-                .flex_wrap()
-                .items_center()
-                .gap_x_4()
-                .gap_y_1()
+                .flex_col()
+                .gap(px(base * 0.3))
+                .py_1()
                 .w_full()
                 .px_1()
                 .text_size(px(base * 0.86))
