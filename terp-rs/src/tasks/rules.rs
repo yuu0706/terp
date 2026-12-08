@@ -82,6 +82,10 @@ pub fn classify(item: &Item) -> (Verdict, String) {
     }
     if CHAT_SOURCES.contains(&source) {
         // work-inbox はスレッドの中のメンションをスレッドの項目にまとめるため、メンションを含むスレッドも対象にする。
+        // チャンネルの投稿は依頼の言い回しがあっても宛先が自分とは限らないため、規則で候補にせず AI に見せる。
+        if kind == "channel" {
+            return (Verdict::Judge, "チャンネルの投稿で、自分宛てかを文面から決められない".into());
+        }
         if !CHAT_KINDS.contains(&kind) && !(kind == "thread" && truthy(item, "has_mention")) {
             return (Verdict::Skip, "自分宛てでない会話".into());
         }
@@ -251,6 +255,13 @@ pub mod tests {
         assert_eq!(verdict(&slack("dm", "明日の件どうなりました")), Verdict::Judge);
         assert_eq!(verdict(&slack("thread", "お願いします")), Verdict::Skip);
         assert_eq!(verdict(&with(slack("thread", "お願いします"), "has_mention", json!(true))), Verdict::Candidate);
+    }
+
+    #[test]
+    fn channel_post_goes_to_ai_even_with_request_phrase() {
+        assert_eq!(verdict(&slack("channel", "資料の確認をお願いします")), Verdict::Judge);
+        assert_eq!(verdict(&slack("channel", "本日のリリースは完了しました")), Verdict::Judge);
+        assert_eq!(verdict(&with(slack("channel", "お願いします"), "is_bot", json!(true))), Verdict::Skip);
     }
 
     #[test]
