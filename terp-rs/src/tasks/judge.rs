@@ -1,5 +1,6 @@
 // 規則で決まらない会話と、片付いたかの判定を、数件ずつまとめて claude -p に任せる。
 // ここは渡す文と返った文の読み取りだけを持ち、claude の起動は呼び出し側が行う。
+use super::glossary::Entry;
 use super::{Date, Item, take_chars, text, text_of};
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
@@ -21,9 +22,15 @@ pub const SYSTEM_PROMPT: &str = concat!(
     "了解・確認済み・対応済みを表すもの（+1・ok・ok_hand・white_check_mark・pray・承知や了解を表す独自の絵文字など）があれば、",
     "本人がリアクションで返事を済ませたものとして done を true にします。",
     "確認中・後で見ることを表すもの（eyes など）だけなら、済んだとは扱いません。",
-    "入力の glossary は利用者が答えた業務用語の意味であり、必ずその意味で読みます。",
+    "入力の glossary は利用者が答えた業務用語の意味です。scene の無い行は、場面を問わない意味です。",
+    "scene のある行は、その場面（案件・相手・話題）で使われたときの意味です。同じ用語に複数の行があれば、文脈に合う行の意味で読みます。",
+    "入力の pending は、意味を推しただけで利用者がまだ確かめていない用語です。",
     "glossary に無い業務用語（社内の略語・案件名・独自の呼び名など）の意味を推して判定に使ったら、",
     "terms に {\"term\": 用語, \"guess\": 推した意味（30字以内）} を入れます。一般の語は入れません。無ければ空の配列にします。",
+    "glossary か pending にある用語が、文脈から、そこに書かれたどの意味とも別のものを指すと読めるときに限り、",
+    "terms に {\"term\": 用語, \"guess\": 推した意味, \"scene\": 見分けるための場面の名前（15字以内。案件名・相手・話題など）} を入れます。",
+    "同じ用語で当てはまる scene が glossary か pending に既にあれば、新しく作らずにその scene を使います。",
+    "言い回しが違うだけで同じものを指すときは、別の意味として扱わず、scene を付けません。",
 );
 const TEXT_LIMIT: usize = 1200;
 const MAX_TERMS: usize = 5;
@@ -36,8 +43,23 @@ pub struct Judgement {
     pub reason: String,
     /// 後の返信で既に片付いたと読めた
     pub done: bool,
-    /// 意味を推して読んだ業務用語 (用語, 推した意味)
-    pub terms: Vec<(String, String)>,
+    /// 意味を推して読んだ業務用語
+    pub terms: Vec<Guess>,
+}
+
+/// AI が意味を推した用語。scene は、用語集か確かめる前の一覧にある意味とは別のものと読んだときの場面
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Guess {
+    pub term: String,
+    pub guess: String,
+    pub scene: String,
+}
+
+impl Guess {
+    #[cfg(test)]
+    pub fn new(term: &str, guess: &str, scene: &str) -> Self {
+        Guess { term: term.into(), guess: guess.into(), scene: scene.into() }
+    }
 }
 
 /// 受け取った本人がその投稿に付けたリアクションの名前。
@@ -52,7 +74,7 @@ fn first_of<'a>(item: &'a Item, keys: [&str; 2]) -> &'a str {
 }
 
 /// claude に渡す文。会話の最初の投稿と最新の投稿を分けて渡す。片付いたかは最新の投稿で決まるため。
-pub fn build_input(items: &[&Item], today: Date, glossary: &[(String, String)], me: &[String]) -> String {
+pub fn build_input(items: &[&Item], today: Date, glossary: &[Entry], pending: &[Guess], me: &[String]) -> String {
     let rows: Vec<Value> = items
         .iter()
         .map(|it| {
@@ -74,8 +96,17 @@ pub fn build_input(items: &[&Item], today: Date, glossary: &[(String, String)], 
             row
         })
         .collect();
-    let known: Vec<Value> = glossary.iter().map(|(term, meaning)| json!({"term": term, "meaning": meaning})).collect();
+    let with_scene = |mut row: Value, scene: &str| {
+        if !scene.is_empty() {
+            row["scene"] = json!(scene);
+        }
+        row
+    };
+    let known: Vec<Value> = glossary.iter().map(|e| with_scene(json!({"term": e.term, "meaning": e.meaning}), &e.scene)).collect();
     let mut input = json!({"glossary": known, "messages": rows});
+    if !pending.is_empty() {
+        input["pending"] = pending.iter().map(|g| with_scene(json!({"term": g.term, "guess": g.guess}), &g.scene)).collect();
+    }
     if !me.is_empty() {
         input["me"] = json!(me);
     }
@@ -109,14 +140,15 @@ pub fn parse_result(body: &str, ids: &HashSet<String>) -> Result<HashMap<String,
     Ok(out)
 }
 
-fn terms(raw: Option<&Value>) -> Vec<(String, String)> {
+fn terms(raw: Option<&Value>) -> Vec<Guess> {
     raw.and_then(Value::as_array)
         .map(Vec::as_slice)
         .unwrap_or_default()
         .iter()
         .filter_map(|t| {
             let term = t.get("term")?.as_str()?.trim();
-            (!term.is_empty()).then(|| (take_chars(term, 40), take_chars(t.get("guess").and_then(Value::as_str).unwrap_or(""), 60)))
+            let field = |k: &str, n: usize| take_chars(t.get(k).and_then(Value::as_str).unwrap_or("").trim(), n);
+            (!term.is_empty()).then(|| Guess { term: take_chars(term, 40), guess: field("guess", 60), scene: field("scene", 30) })
         })
         .take(MAX_TERMS)
         .collect()
@@ -138,17 +170,19 @@ mod tests {
     #[test]
     fn input_has_glossary_and_output_has_terms() {
         let it = item(json!({"id": "x", "text": "ZX-01 の件"}));
-        let sent = build_input(&[&it], Date::new(2026, 12, 3).unwrap(), &[("ZX-01".into(), "全社の定例".into())], &[]);
+        let book = [Entry { term: "ZX-01".into(), meaning: "全社の定例".into(), scene: String::new() }, Entry { term: "ZX-01".into(), meaning: "A社との会議".into(), scene: "A社の案件".into() }];
+        let sent = build_input(&[&it], Date::new(2026, 12, 3).unwrap(), &book, &[Guess::new("HK", "略語", ""), Guess::new("HK", "検証環境", "基盤の話")], &[]);
         assert!(sent.starts_with("今日は 2026-12-03 です。"));
         let sent: Value = serde_json::from_str(sent.split_once('\n').unwrap().1).unwrap();
-        assert_eq!(sent["glossary"], json!([{"term": "ZX-01", "meaning": "全社の定例"}]));
+        assert_eq!(sent["glossary"], json!([{"term": "ZX-01", "meaning": "全社の定例"}, {"term": "ZX-01", "meaning": "A社との会議", "scene": "A社の案件"}]));
+        assert_eq!(sent["pending"], json!([{"term": "HK", "guess": "略語"}, {"term": "HK", "guess": "検証環境", "scene": "基盤の話"}]));
         let out = parse_result(
             &result(json!([{"id": "x", "is_task": true, "title": "t", "due": null, "reason": "r",
-                "terms": [{"term": " HK ", "guess": "略語"}, {"term": ""}, "bad"]}])),
+                "terms": [{"term": " HK ", "guess": "略語"}, {"term": ""}, "bad", {"term": "ZX-01", "guess": "B社の件", "scene": " B社の案件 "}]}])),
             &ids(&["x"]),
         )
         .unwrap();
-        assert_eq!(out["x"].terms, vec![("HK".to_string(), "略語".to_string())]);
+        assert_eq!(out["x"].terms, vec![Guess::new("HK", "略語", ""), Guess::new("ZX-01", "B社の件", "B社の案件")]);
         let out = parse_result("判定です [{\"id\": \"x\", \"is_task\": false}] 以上", &ids(&["x"])).unwrap();
         assert!(out["x"].terms.is_empty() && !out["x"].done && !out["x"].is_task);
     }
@@ -158,7 +192,7 @@ mod tests {
         let a = item(json!({"id": "x", "text": "確認をお願いします", "reactions": [
             {"name": "eyes", "count": 2, "mine": false}, {"name": "ok_hand", "count": 1, "mine": true}]}));
         let b = item(json!({"id": "y", "text": "共有です", "reactions": [{"name": "+1", "count": 3, "mine": false}]}));
-        let sent = build_input(&[&a, &b], Date::new(2026, 12, 3).unwrap(), &[], &[]);
+        let sent = build_input(&[&a, &b], Date::new(2026, 12, 3).unwrap(), &[], &[], &[]);
         let rows = serde_json::from_str::<Value>(sent.split_once('\n').unwrap().1).unwrap()["messages"].clone();
         assert_eq!(rows[0]["my_reactions"], json!(["ok_hand"]));
         assert!(rows[1].get("my_reactions").is_none());
@@ -169,7 +203,7 @@ mod tests {
         let a = item(json!({"id": "x", "text": "確認をお願いします", "user_display": "test_user_01",
             "latest_text": "確認しました", "latest_user_display": "test_user_02"}));
         let b = item(json!({"id": "y", "text": "同じ文", "latest_text": "同じ文"}));
-        let sent = build_input(&[&a, &b], Date::new(2026, 12, 3).unwrap(), &[], &[]);
+        let sent = build_input(&[&a, &b], Date::new(2026, 12, 3).unwrap(), &[], &[], &[]);
         let rows = serde_json::from_str::<Value>(sent.split_once('\n').unwrap().1).unwrap()["messages"].clone();
         assert_eq!(rows[0]["first"], json!({"from": "test_user_01", "text": "確認をお願いします"}));
         assert_eq!(rows[0]["latest"], json!({"from": "test_user_02", "text": "確認しました"}));
@@ -183,7 +217,7 @@ mod tests {
         let it = item(json!({"id": "x", "text": "確認をお願いします", "user_display": "test_user_02",
             "latest_text": "確認しました", "latest_user_display": "test_user_01"}));
         for me in [vec![], vec!["test_user_01".to_string(), "test_user_03".to_string()]] {
-            let sent = build_input(&[&it], Date::new(2026, 12, 3).unwrap(), &[], &me);
+            let sent = build_input(&[&it], Date::new(2026, 12, 3).unwrap(), &[], &[], &me);
             let input: Value = serde_json::from_str(sent.split_once('\n').unwrap().1).unwrap();
             if me.is_empty() {
                 assert!(input.get("me").is_none());

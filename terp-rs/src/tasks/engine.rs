@@ -1,5 +1,5 @@
 // 受け口の項目と手動のタスクをタスクの状態へ反映し、画面からの決定を受ける。
-use super::judge::Judgement;
+use super::judge::{Guess, Judgement};
 use super::rules::{self, ManualEntry, Verdict};
 use super::store::{QueueEntry, STATE_VERSION, Source, State, Task, TermEntry, TermExample};
 use super::{Date, Item, iso_to_ts, text, text_of, truthy};
@@ -478,15 +478,20 @@ fn excerpt(body: &str, term: &str) -> String {
     format!("{}{}{}", if start > 0 { "…" } else { "" }, chars[start..end].iter().collect::<String>(), if end < chars.len() { "…" } else { "" })
 }
 
-/// AI が意味を推した業務用語を、出てきた文の抜き書きと一緒に記録する。用語集にある用語は記録しない。
-fn record_terms(state: &mut State, item: &Item, terms: &[(String, String)], known: &HashSet<String>, now: &str) {
-    for (term, guess) in terms {
-        let key = glossary::normalize(term);
-        if key.is_empty() || known.contains(&key) {
+/// AI が意味を推した業務用語を、出てきた文の抜き書きと一緒に記録する。用語集にある用語と場面の組は記録しない。
+/// 同じ用語でも場面が違えば、別の行として記録する。
+fn record_terms(state: &mut State, item: &Item, terms: &[Guess], known: &HashSet<String>, now: &str) {
+    for Guess { term, guess, scene } in terms {
+        let norm = glossary::normalize(term);
+        // 場面は、既にある意味と見分けるためのもの。その用語が初めてなら、場面を付けずに記録する
+        let seen = known.iter().chain(state.terms.keys()).any(|k| glossary::is_term(k, &norm));
+        let scene = if seen { scene.as_str() } else { "" };
+        let key = glossary::key(term, scene);
+        if norm.is_empty() || known.contains(&key) {
             continue;
         }
         let entry = state.terms.entry(key).or_insert_with(|| TermEntry {
-            term: term.clone(), guess: guess.clone(), count: 0, examples: Vec::new(), first_seen: now.into(), last_seen: None,
+            term: term.clone(), scene: scene.into(), guess: guess.clone(), count: 0, examples: Vec::new(), first_seen: now.into(), last_seen: None,
         });
         entry.count += 1;
         entry.last_seen = Some(now.into());
@@ -508,6 +513,12 @@ pub fn prune_terms(state: &mut State, known: &HashSet<String>) -> usize {
     let before = state.terms.len();
     state.terms.retain(|k, _| !known.contains(k));
     before - state.terms.len()
+}
+
+/// 確かめる前の用語のうち、入力の文に出てくる分。AI が、推した意味と同じか別かを見分けるために渡す。
+pub fn pending_relevant(state: &State, texts: &[&str]) -> Vec<Guess> {
+    let joined = glossary::normalize(&texts.join(" "));
+    state.terms.values().filter(|t| joined.contains(&glossary::normalize(&t.term))).map(|t| Guess { term: t.term.clone(), guess: t.guess.clone(), scene: t.scene.clone() }).collect()
 }
 
 /// 確かめたい用語を、出てきた回数の多い順に返す。
@@ -894,17 +905,49 @@ mod tests {
         let (a, b) = (dm("例のZX-01の件どうなりました", 1), dm("ZX-01とHKの日程は？", 2));
         apply(&mut state, &[a.clone(), b.clone()]);
         let mut ja = judged(true, "状況を返す", "質問", false);
-        ja.terms = vec![("ZX-01".into(), "社内の案件名".into())];
+        ja.terms = vec![Guess::new("ZX-01", "社内の案件名", "初めての場面")];
         let mut jb = judged(true, "日程を返す", "質問", false);
-        jb.terms = vec![("zx-01".into(), "全体の会議".into()), ("HK".into(), "略語".into())];
+        jb.terms = vec![Guess::new("zx-01", "全体の会議", ""), Guess::new("HK", "略語", "")];
         let results: HashMap<String, Judgement> = [(text_of(&a, "id"), ja), (text_of(&b, "id"), jb)].into();
         apply_judgements(&mut state, &results, NOW, 3, &[glossary::normalize("HK")].into());
         let rows = pending_terms(&state);
-        assert_eq!(rows.iter().map(|r| (r.term.as_str(), r.count, r.guess.as_str())).collect::<Vec<_>>(), vec![("ZX-01", 2, "全体の会議")]);
+        // 初めて出た用語に付いた場面は捨てる
+        assert_eq!(rows.iter().map(|r| (r.term.as_str(), r.scene.as_str(), r.count, r.guess.as_str())).collect::<Vec<_>>(), vec![("ZX-01", "", 2, "全体の会議")]);
         assert!(rows[0].examples[0].excerpt.contains("ZX-01の件"));
         assert_eq!(rows[0].examples.len(), 2);
         assert_eq!(prune_terms(&mut state, &["zx-01".to_string()].into()), 1);
         assert!(pending_terms(&state).is_empty());
+    }
+
+    #[test]
+    fn same_term_in_another_scene_is_recorded_as_a_separate_row() {
+        let mut state = State::default();
+        // 会話ごとに1件ずつ判定されるよう、別々の DM にする
+        let other = |body: &str, n: u32| slack_id("dm", body, &format!("slack:example:D000000000{n}:1764720000.000100"));
+        let (a, b, c) = (other("例のZX-01の件どうなりました", 1), other("A社のZX-01はいつですか", 2), other("HKのZX-01は延期です", 3));
+        apply(&mut state, &[a.clone(), b.clone(), c.clone()]);
+        let with = |terms: Vec<Guess>| {
+            let mut j = judged(true, "返す", "質問", false);
+            j.terms = terms;
+            j
+        };
+        let results: HashMap<String, Judgement> = [
+            (text_of(&a, "id"), with(vec![Guess::new("ZX-01", "社内の案件名", "")])),
+            (text_of(&b, "id"), with(vec![Guess::new("ZX-01", "A社との会議", "A社の案件")])),
+            // 用語集にある用語と場面の組は記録せず、同じ用語の別の場面は記録する
+            (text_of(&c, "id"), with(vec![Guess::new("HK", "検証環境", ""), Guess::new("HK", "経費の区分", "経理の話")])),
+        ]
+        .into();
+        apply_judgements(&mut state, &results, NOW, 3, &[glossary::key("HK", "")].into());
+        let mut rows: Vec<(String, u32, &str)> = state.terms.values().map(|r| (glossary::display(&r.term, &r.scene), r.count, r.guess.as_str())).collect();
+        rows.sort();
+        assert_eq!(rows, vec![("HK〔経理の話〕".to_string(), 1, "経費の区分"), ("ZX-01".to_string(), 1, "社内の案件名"), ("ZX-01〔A社の案件〕".to_string(), 1, "A社との会議")]);
+        let pending = pending_relevant(&state, &["zx-01 の件"]);
+        assert_eq!(pending.len(), 2);
+        assert!(pending.contains(&Guess::new("ZX-01", "A社との会議", "A社の案件")));
+        // 場面付きの行に答えても、同じ用語の場面なしの行は残る
+        assert_eq!(prune_terms(&mut state, &[glossary::key("ZX-01", "A社の案件")].into()), 1);
+        assert!(state.terms.contains_key("zx-01") && state.terms.len() == 2);
     }
 
     #[test]

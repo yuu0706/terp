@@ -94,6 +94,10 @@ pub struct Config {
     pub link_folder: String,
     // 小さいターミナルのボタンで開くもの: terp / terminal / ghostty
     pub quick_terminal_app: String,
+    // 画面の寸法の上書き（名前 → px）。名前は crate::ui::size を呼ぶ所で決まる
+    pub ui: BTreeMap<String, f32>,
+    // 新しい版が入ったとき、操作の無い時間がこの分数を超えたら自動で入れ替える。0 で切る
+    pub quiet_restart_idle_minutes: u32,
 }
 
 impl Default for Config {
@@ -147,6 +151,8 @@ impl Default for Config {
             link_file: "tab".into(),
             link_folder: "finder".into(),
             quick_terminal_app: "terp".into(),
+            ui: BTreeMap::new(),
+            quiet_restart_idle_minutes: 5,
         }
     }
 }
@@ -238,6 +244,8 @@ impl Config {
             "linkFile" => self.link_file = parsed.link_file,
             "linkFolder" => self.link_folder = parsed.link_folder,
             "quickTerminalApp" => self.quick_terminal_app = parsed.quick_terminal_app,
+            "ui" => self.ui = parsed.ui,
+            "quietRestartIdleMinutes" => self.quiet_restart_idle_minutes = parsed.quiet_restart_idle_minutes,
             _ => {}
         }
     }

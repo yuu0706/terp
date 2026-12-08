@@ -11,8 +11,7 @@ use gpui::{
     WindowKind, WindowOptions, div, point, prelude::*, px, size,
 };
 use crate::input::{InputEvent, TextInput};
-use gpui::{ClipboardItem, Entity, FocusHandle, HighlightStyle, MouseDownEvent, MouseMoveEvent, MouseUpEvent, StyledText, Subscription};
-use std::collections::HashMap;
+use gpui::{ClipboardItem, Entity, FocusHandle, Focusable, HighlightStyle, MouseDownEvent, MouseMoveEvent, MouseUpEvent, StyledText, Subscription};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -51,6 +50,11 @@ pub struct Board {
 }
 
 impl Board {
+    /// 用語の意味を入力している途中か。開き直すと入力が消えるため、その間は入れ替えない。
+    pub fn editing(&self, cx: &gpui::App) -> bool {
+        self.window.as_ref().is_some_and(|w| w.read(cx).is_ok_and(|b| b.term_dialog.is_some()))
+    }
+
     pub fn restored(saved: Option<&crate::state::SavedQuick>) -> Self {
         let bounds = saved.map(|s| (Bounds::new(point(px(s.x), px(s.y)), size(px(s.width), px(s.height))), s.display.map(DisplayId::from)));
         let cfg = TasksConfig::default();
@@ -80,8 +84,8 @@ pub struct BoardWindow {
     service: Arc<Service>,
     snapshot: Snapshot,
     toast: Option<(String, Tone, Instant)>,
-    // 確かめたい用語ごとの、意味の入力欄。鍵は用語
-    term_inputs: HashMap<String, (Entity<TextInput>, Subscription)>,
+    // 用語の意味を入力するポップアップ。開いている間だけ持つ
+    term_dialog: Option<TermDialog>,
     focus: FocusHandle,
     // 窓に掛けてある背景の種類。設定で透過が変わったら掛け直す
     background: Option<gpui::WindowBackgroundAppearance>,
@@ -161,6 +165,29 @@ pub fn link_of(task: &Task) -> Option<String> {
     task.sources.iter().find_map(|s| s.app_url.clone()).or_else(|| task.sources.iter().find_map(|s| s.url.clone()))
 }
 
+/// 意味の入力欄に全角40字（text_sm の 14px）が1行で入る幅。560px に、欄の余白と枠 18px・「登録する」と間 92px・ポップアップの余白と枠 26px を足して切り上げた
+const TERM_POPUP_W: f32 = 720.0;
+/// 押した位置からポップアップの上端までの間。押したボタンに重ならないようにする
+const TERM_POPUP_GAP: f32 = 18.0;
+
+struct TermDialog {
+    term: TermEntry,
+    // ポップアップの右上の角を置く位置
+    at: gpui::Point<gpui::Pixels>,
+    input: Entity<TextInput>,
+    _sub: Subscription,
+}
+
+/// 用語の行の鍵。同じ用語でも場面が違えば別の行になる。
+fn term_key(term: &TermEntry) -> String {
+    crate::tasks::glossary::key(&term.term, &term.scene)
+}
+
+/// 用語の行に出す使用例と、それを押したときに開く先。いちばん新しい例を使う。
+pub fn term_source(term: &TermEntry) -> (String, Option<String>) {
+    term.examples.last().map(|e| (e.excerpt.clone(), e.url.clone().filter(|u| !u.is_empty()))).unwrap_or_default()
+}
+
 /// 期限の表示（月/日）と、期限切れ・今日までの札。
 pub fn due_label(due: Option<&str>, today: &str) -> (String, Option<(&'static str, bool)>) {
     let Some(date) = due.and_then(Date::parse_iso) else {
@@ -238,54 +265,58 @@ fn ordered_links(task: &Task) -> Vec<&Link> {
 
 impl BoardWindow {
     pub fn new(service: Arc<Service>, cx: &mut Context<Self>) -> Self {
-        let mut board = BoardWindow { snapshot: service.snapshot(), service, toast: None, term_inputs: HashMap::new(), focus: cx.focus_handle(), background: None, backdrop: Default::default(), selection: None };
-        board.sync_term_inputs(cx);
-        board
+        BoardWindow { snapshot: service.snapshot(), service, toast: None, term_dialog: None, focus: cx.focus_handle(), background: None, backdrop: Default::default(), selection: None }
     }
 
     pub fn refresh(&mut self, cx: &mut Context<Self>) {
         self.snapshot = self.service.snapshot();
-        self.sync_term_inputs(cx);
         cx.notify();
     }
 
-    /// 一覧にある用語の分だけ入力欄を持つ。入力の途中の欄は、取得で一覧が新しくなっても作り直さない。
-    fn sync_term_inputs(&mut self, cx: &mut Context<Self>) {
-        let terms: Vec<(String, String)> = self.snapshot.terms.iter().map(|t| (t.term.clone(), t.guess.clone())).collect();
-        self.term_inputs.retain(|term, _| terms.iter().any(|(t, _)| t == term));
-        for (term, guess) in terms {
-            if self.term_inputs.contains_key(&term) {
-                continue;
-            }
-            // AI の推測を初めの値にし、合っていれば Enter だけで登録できるようにする
-            let input = cx.new(|cx| {
-                let mut input = TextInput::new("意味を入力", cx);
-                input.set_text(&guess, cx);
-                input
-            });
-            let key = term.clone();
-            let sub = cx.subscribe(&input, move |board: &mut BoardWindow, _, event: &InputEvent, cx| {
-                if matches!(event, InputEvent::Submit { .. }) {
-                    board.answer_term(&key, cx);
-                }
-            });
-            self.term_inputs.insert(term, (input, sub));
+    /// 用語の意味を入力するポップアップを、押した位置のすぐ下に開く。AI の推測を初めの値にし、合っていれば Enter だけで登録できるようにする。
+    fn open_term_dialog(&mut self, key: &str, at: gpui::Point<gpui::Pixels>, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(term) = self.snapshot.terms.iter().find(|t| term_key(t) == key).cloned() else { return };
+        let input = cx.new(|cx| {
+            let mut input = TextInput::new("意味を入力", cx);
+            input.set_text(&term.guess, cx);
+            input.select_all_text(cx);
+            input
+        });
+        let sub = cx.subscribe_in(&input, window, |board, _, event: &InputEvent, window, cx| match event {
+            InputEvent::Submit { .. } => board.answer_term(window, cx),
+            InputEvent::Cancel => board.close_term_dialog(window, cx),
+            _ => {}
+        });
+        window.focus(&input.read(cx).focus_handle(cx), cx);
+        self.term_dialog = Some(TermDialog { term, at: gpui::point(at.x, at.y + px(TERM_POPUP_GAP)), input, _sub: sub });
+        cx.notify();
+    }
+
+    fn close_term_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.term_dialog.take().is_some() {
+            window.focus(&self.focus, cx);
+            cx.notify();
         }
     }
 
-    fn answer_term(&mut self, term: &str, cx: &mut Context<Self>) {
-        let Some(meaning) = self.term_inputs.get(term).map(|(input, _)| input.read(cx).text().trim().to_string()) else { return };
+    /// ポップアップの意味を用語集に登録する。登録できなかったときは、入力を残して開いたままにする。
+    fn answer_term(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(dialog) = self.term_dialog.as_ref() else { return };
+        let meaning = dialog.input.read(cx).text().trim().to_string();
+        let (term, scene) = (dialog.term.term.clone(), dialog.term.scene.clone());
         if meaning.is_empty() {
             return self.show_toast("意味を入力してください。".into(), Tone::Warning, cx);
         }
-        let (text, tone) = match self.service.answer_term(term, &meaning) {
-            Ok(()) => (format!("用語集に登録しました：{term}"), Tone::Success),
+        let (text, tone) = match self.service.answer_term(&term, &scene, &meaning) {
+            Ok(()) => (format!("用語集に登録しました：{}", crate::tasks::glossary::display(&term, &scene)), Tone::Success),
             Err(ServiceError::ReadOnly) => ("この画面は表示のみのため、登録できません。".into(), Tone::Warning),
             Err(ServiceError::Store(e)) => (format!("登録できませんでした。（{e}）"), Tone::Danger),
             Err(ServiceError::Decide(_)) => return,
         };
+        if tone == Tone::Success {
+            self.close_term_dialog(window, cx);
+        }
         self.snapshot = self.service.snapshot();
-        self.sync_term_inputs(cx);
         self.show_toast(text, tone, cx);
     }
 
@@ -465,6 +496,8 @@ impl BoardWindow {
                     .min_w_0()
                     .items_center()
                     .gap_2()
+                    // タスクの番号。消さず使い回さないため、会話や引き継ぎ資料からこの番号で指せる
+                    .when_some(crate::tasks::handoff_link::number(task), |d, n| d.child(div().flex_none().text_xs().text_color(p.muted).child(format!("#{n}"))))
                     .when(!task_kind(task).is_empty(), |d| {
                         d.child(div().flex_none().px_1().rounded_sm().border_1().border_color(p.success).text_xs().text_color(p.success).child(task_kind(task)))
                     })
@@ -511,8 +544,79 @@ impl BoardWindow {
                     .child(div().flex_1()),
             );
         }
+        let handoff = self.handoff_block(task, indent, p);
         // 行は1件ずつカードにして区切る
-        div().flex().flex_col().flex_none().mx(px(CARD_GAP)).my(px(CARD_GAP / 2.0)).rounded_md().border_1().border_color(p.border).bg(p.card).overflow_hidden().child(summary).when(!all.is_empty(), |d| d.child(links)).into_any_element()
+        div()
+            .flex()
+            .flex_col()
+            .flex_none()
+            .mx(px(CARD_GAP))
+            .my(px(CARD_GAP / 2.0))
+            .rounded_md()
+            .border_1()
+            .border_color(p.border)
+            .bg(p.card)
+            .overflow_hidden()
+            .child(summary)
+            .children(handoff)
+            .when(!all.is_empty(), |d| d.child(links))
+            .into_any_element()
+    }
+
+    /// つながる引き継ぎ資料の状態・残りの作業・止めている条件。資料が無ければ出さない。
+    fn handoff_block(&self, task: &Task, indent: f32, p: &Palette) -> Option<AnyElement> {
+        let found = crate::tasks::handoff_link::doc_for(task, &self.snapshot.handoffs)?;
+        let doc = found.doc.as_ref()?;
+        let open: Vec<&crate::handoff::Item> = doc.open_remaining().collect();
+        let status = if found.archived { "保管済み".to_string() } else { doc.status.clone() };
+        let head = match open.len() {
+            0 => format!("{status}・残りの作業なし"),
+            n => format!("{status}・残り {n} 件"),
+        };
+        let first_line = |t: &str| t.lines().next().unwrap_or_default().to_string();
+        let line = |label: &'static str, body: gpui::Div| {
+            div().flex().items_start().gap_2().min_h(px(22.0)).text_sm().child(div().flex_none().w(px(LINK_KIND_W)).pt(px(2.0)).text_xs().text_color(p.muted).child(label)).child(body)
+        };
+        let mut block = div().flex().flex_col().pl(px(indent)).pr_3().pb_2().child(line(
+            "引き継ぎ資料",
+            div()
+                .flex_1()
+                .min_w_0()
+                .flex()
+                .gap_2()
+                .child(div().truncate().child(doc.title.clone()))
+                .child(div().flex_none().text_color(if crate::tasks::handoff_link::finished(found) { p.success } else { p.muted }).child(head))
+                .child(div().flex_none().text_xs().pt(px(2.0)).text_color(p.muted).child(found.name.clone())),
+        ));
+        // 多いと行が縦に伸びるため、残りの作業は先頭の3件まで出す
+        for item in open.iter().take(3) {
+            block = block.child(line("", div().flex_1().min_w_0().truncate().child(format!("{}. {}", item.id, first_line(&item.text)))));
+        }
+        if open.len() > 3 {
+            block = block.child(line("", div().text_xs().text_color(p.muted).child(format!("ほか {} 件", open.len() - 3))));
+        }
+        for waiting in doc.waiting.iter().take(2) {
+            block = block.child(line("止めている条件", div().flex_1().min_w_0().truncate().text_color(p.warning).child(first_line(waiting))));
+        }
+        Some(block.into_any_element())
+    }
+
+    fn example_cell(&self, term: &str, example: String, source: Option<String>, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
+        let name = format!("term-{term}-example");
+        let cell = div().id(SharedString::from(name.clone())).text_xs().text_color(p.muted).child(self.selectable(name.clone(), example, p, cx));
+        match source {
+            Some(url) => cell
+                .hover(|s| s.text_color(p.accent))
+                .tooltip(|_, cx| crate::tooltip::text("元の投稿を開く（引くと文字を選ぶ）", cx))
+                // 引いて文字を選んだ後の離す動きでは開かない
+                .on_click(cx.listener(move |board, _: &ClickEvent, _, cx| {
+                    if !board.has_selection(&name) {
+                        cx.open_url(&url);
+                    }
+                }))
+                .into_any_element(),
+            None => cell.into_any_element(),
+        }
     }
 
     /// 自動で完了にしたものの行。件名・理由・戻す操作だけを出す。
@@ -525,9 +629,10 @@ impl BoardWindow {
     }
 
     fn term_row(&self, term: &TermEntry, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
-        let example = term.examples.last().map(|e| e.excerpt.clone()).unwrap_or_default();
+        let (example, source) = term_source(term);
         let enabled = self.can_act();
-        let name = term.term.clone();
+        let key = term_key(term);
+        let name = key.clone();
         div()
             .flex()
             .flex_col()
@@ -542,40 +647,98 @@ impl BoardWindow {
                     .items_center()
                     .gap_2()
                     .text_sm()
-                    .child(div().flex_none().font_weight(gpui::FontWeight::BOLD).child(self.selectable(format!("term-{}-name", term.term), term.term.clone(), p, cx)))
+                    .child(div().flex_none().font_weight(gpui::FontWeight::BOLD).child(self.selectable(format!("term-{key}-name"), crate::tasks::glossary::display(&term.term, &term.scene), p, cx)))
                     .child(div().flex_1())
                     .child(div().flex_none().text_xs().text_color(p.muted).child(format!("{}回", term.count))),
             )
-            .when(!example.is_empty(), |d| d.child(div().text_xs().text_color(p.muted).child(self.selectable(format!("term-{}-example", term.term), example, p, cx))))
-            .when_some(self.term_inputs.get(&term.term).map(|(input, _)| input.clone()), |d, input| {
-                d.child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap_2()
-                        .child(div().flex_1().min_w_0().px_2().py_1().rounded_md().border_1().border_color(p.border).bg(p.term_bg).text_sm().child(input))
-                        .child(
-                            div()
-                                .id(SharedString::from(format!("term-{}-save", term.term)))
-                                .flex()
-                                .flex_none()
-                                .items_center()
-                                .gap_1()
-                                .h(px(26.0))
-                                .px_2()
-                                .rounded_md()
-                                .border_1()
-                                .border_color(p.border)
-                                .text_xs()
-                                .text_color(if enabled { p.text } else { p.muted })
-                                .when(!enabled, |d| d.opacity(0.5))
-                                .when(enabled, |d| d.hover(|s| s.bg(p.hover)).on_click(cx.listener(move |board, _: &ClickEvent, _, cx| board.answer_term(&name, cx))))
-                                .child(crate::ui::icon("check", 12.0, if enabled { p.text } else { p.muted }))
-                                .child("登録する"),
-                        ),
-                )
-            })
+            .when(!example.is_empty(), |d| d.child(self.example_cell(&key, example, source, p, cx)))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .text_sm()
+                    .child(div().flex_1().min_w_0().child(self.selectable(format!("term-{key}-guess"), if term.guess.is_empty() { "推測なし".to_string() } else { format!("推測：{}", term.guess) }, p, cx)))
+                    .child(
+                        div()
+                            .id(SharedString::from(format!("term-{key}-open")))
+                            .flex()
+                            .flex_none()
+                            .items_center()
+                            .h(px(26.0))
+                            .px_2()
+                            .rounded_md()
+                            .border_1()
+                            .border_color(p.border)
+                            .text_xs()
+                            .text_color(if enabled { p.text } else { p.muted })
+                            .when(!enabled, |d| d.opacity(0.5))
+                            .when(enabled, |d| d.hover(|s| s.bg(p.hover)).on_click(cx.listener(move |board, event: &ClickEvent, window, cx| board.open_term_dialog(&name, event.position(), window, cx))))
+                            .child("意味を入力"),
+                    ),
+            )
             .into_any_element()
+    }
+
+    /// 用語の意味を入力するポップアップ。「意味を入力」を押した位置のすぐ下に、右端をそろえて出す。
+    /// 入力欄は、全角40字が1行に収まる幅にする。外側を押すと、登録せずに閉じる。
+    fn render_term_dialog(&self, p: &Palette, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let d = self.term_dialog.as_ref()?;
+        let (example, source) = term_source(&d.term);
+        let card = div()
+            .id("term-popup")
+            .occlude()
+            .w(crate::ui::size("termPopupWidth", TERM_POPUP_W, cx))
+            .flex()
+            .flex_col()
+            .gap_2()
+            .p_3()
+            .rounded_lg()
+            .border_1()
+            .border_color(p.border)
+            .bg(p.solid_bg)
+            .shadow_lg()
+            .text_sm()
+            .text_color(p.text)
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .child(div().font_weight(gpui::FontWeight::BOLD).child(crate::tasks::glossary::display(&d.term.term, &d.term.scene)))
+            .when(!example.is_empty(), |c| c.child(self.example_cell("popup", example, source, p, cx)))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(div().flex_1().min_w_0().px_2().py_1().rounded_md().border_1().border_color(p.accent).bg(p.term_bg).child(d.input.clone()))
+                    .child(
+                        div()
+                            .id("term-popup-save")
+                            .flex()
+                            .flex_none()
+                            .items_center()
+                            .h(px(28.0))
+                            .px_3()
+                            .rounded_md()
+                            .bg(p.accent)
+                            .text_color(p.on_accent)
+                            .hover(|s| s.opacity(0.9))
+                            .on_click(cx.listener(|board, _: &ClickEvent, window, cx| board.answer_term(window, cx)))
+                            .child("登録する"),
+                    ),
+            );
+        Some(
+            gpui::deferred(
+                div()
+                    .id("term-popup-backdrop")
+                    .absolute()
+                    .inset_0()
+                    .size_full()
+                    .on_mouse_down(MouseButton::Left, cx.listener(|board, _, window, cx| board.close_term_dialog(window, cx)))
+                    .on_mouse_down(MouseButton::Right, cx.listener(|board, _, window, cx| board.close_term_dialog(window, cx)))
+                    .child(gpui::anchored().position(d.at).anchor(gpui::Anchor::TopRight).snap_to_window_with_margin(px(8.0)).child(card)),
+            )
+            .with_priority(3)
+            .into_any_element(),
+        )
     }
 }
 
@@ -587,8 +750,8 @@ fn board_body() -> gpui::Div {
     div().flex_1().min_h_0().flex().flex_row().gap_3().p_3()
 }
 
-fn side_column() -> gpui::Div {
-    div().w(px(SIDE_W)).flex_none().min_h_0().flex().flex_col().gap_3()
+fn side_column(width: f32) -> gpui::Div {
+    div().w(px(width)).flex_none().min_h_0().flex().flex_col().gap_3()
 }
 
 fn row(p: &Palette) -> gpui::Div {
@@ -684,12 +847,15 @@ impl Render for BoardWindow {
         let status = &snap.status;
         let updated = status.last_poll_at.as_deref().and_then(|t| t.get(11..16)).map(|t| format!("{t}に更新"));
 
-        let active: Vec<AnyElement> = snap.active.iter().map(|t| self.wide_row(t, REASON_W, &today, &p, cx)).collect();
+        // 理由の列と右の欄の幅は設定の "ui" から読む。見出し・行・最小幅に同じ値を渡し、縦にそろえる
+        let reason_w = f32::from(crate::ui::size("taskReasonWidth", REASON_W, cx));
+        let side_w = f32::from(crate::ui::size("taskSideWidth", SIDE_W, cx));
+        let active: Vec<AnyElement> = snap.active.iter().map(|t| self.wide_row(t, reason_w, &today, &p, cx)).collect();
         let terms: Vec<AnyElement> = snap.terms.iter().map(|t| self.term_row(t, &p, cx)).collect();
         let auto_done: Vec<AnyElement> = snap.auto_done.iter().map(|t| self.auto_done_row(t, &p, cx)).collect();
         let active_header = header_row(&[
             ("件名", None), ("出どころ", Some(SOURCE_W)),
-            ("期限", Some(DUE_W)), ("理由", Some(REASON_W)), ("", Some(ACTIONS_W)),
+            ("期限", Some(DUE_W)), ("理由", Some(reason_w)), ("", Some(ACTIONS_W)),
         ], &p);
 
         // 全画面では窓の後ろに何も無いため、端末の窓と同じく壁紙を敷いてから色の面を重ねる
@@ -749,7 +915,7 @@ impl Render for BoardWindow {
                             "今動かすもの",
                             snap.active.len(),
                             None,
-                            Some((active_header, table_min_width(REASON_W))),
+                            Some((active_header, table_min_width(reason_w))),
                             active,
                             "今動かすものはありません",
                             &p,
@@ -757,7 +923,7 @@ impl Render for BoardWindow {
                         .flex_1(),
                     )
                     .child(
-                        side_column()
+                        side_column(side_w)
                             .when(!auto_done.is_empty(), |d| {
                                 d.child(paper("board-auto-done", "自動で完了にしたもの", snap.auto_done.len(), Some("直近7日。誤っていれば戻してください"), None, auto_done, "", &p).flex_none().max_h(px(AUTO_DONE_MAX_H)))
                             })
@@ -770,7 +936,9 @@ impl Render for BoardWindow {
                 )
             })
 ;
-        div().size_full().relative().children(wallpaper).child(content)
+        // ポップアップにも窓の書体と文字の色が当たるよう、中身の側に重ねる
+        let dialog = self.render_term_dialog(&p, cx);
+        div().size_full().relative().children(wallpaper).child(content.children(dialog))
     }
 }
 
@@ -801,6 +969,8 @@ impl TerpApp {
             // 透過とぼかしは、端末の窓と同じ設定に従う
             window_background: crate::app::background_appearance(cx),
             window_min_size: Some(size(px(960.0), px(560.0))),
+            // 席を外している間に開き直したときは、前に出さない
+            focus: !crate::relaunch::background(),
             ..Default::default()
         };
         let app = cx.entity().downgrade();
@@ -813,6 +983,9 @@ impl TerpApp {
                 true
             });
             w.on_next_frame(|_, cx| crate::app::apply_blur(cx));
+            if crate::relaunch::background() {
+                crate::relaunch::send_to_back(w);
+            }
             cx.new(|cx| {
                 let back = app.clone();
                 cx.observe_window_bounds(w, move |_: &mut BoardWindow, w, cx| remember(&back, w, cx, false)).detach();
@@ -880,6 +1053,16 @@ mod tests {
 
     fn task(key: &str, sources: Vec<Source>) -> Task {
         serde_json::from_value(serde_json::json!({"id": "t1", "key": key, "state": "proposed", "title": "設定", "sources": sources})).unwrap()
+    }
+
+    #[test]
+    fn term_example_and_its_link_come_from_the_latest_example() {
+        let term = |examples: serde_json::Value| -> TermEntry { serde_json::from_value(serde_json::json!({"term": "ZX-01", "examples": examples})).unwrap() };
+        let two = term(serde_json::json!([{"excerpt": "古い例", "url": "https://example.com/old"}, {"excerpt": "新しい例", "url": "https://example.com/new"}]));
+        assert_eq!(term_source(&two), ("新しい例".to_string(), Some("https://example.com/new".to_string())));
+        assert_eq!(term_source(&term(serde_json::json!([{"excerpt": "例", "url": ""}]))), ("例".to_string(), None));
+        assert_eq!(term_source(&term(serde_json::json!([{"excerpt": "例"}]))), ("例".to_string(), None));
+        assert_eq!(term_source(&term(serde_json::json!([]))), (String::new(), None));
     }
 
     #[test]
@@ -963,7 +1146,7 @@ mod tests {
         assert_eq!(body.style().flex_direction, Some(gpui::FlexDirection::Row));
         assert_eq!(body.style().flex_grow, Some(1.0));
         assert_eq!(body.style().min_size.height, Some(px(0.0).into()));
-        let mut side = side_column();
+        let mut side = side_column(SIDE_W);
         assert_eq!(side.style().size.width, Some(px(SIDE_W).into()));
         assert_eq!(side.style().flex_direction, Some(gpui::FlexDirection::Column));
         assert_eq!(side.style().flex_grow, Some(0.0));

@@ -2,10 +2,26 @@ mod agent;
 mod agents;
 mod agentsettings;
 mod app;
+mod selfedit;
+mod handoff;
+mod relaunch;
+mod selfedit_view;
+mod prompts;
+mod agent_launch;
+mod attention;
+mod chrome;
+mod drag;
+mod host_link;
+mod navigation;
+mod sessions;
+mod tab_names;
 mod assets;
 mod assist;
 mod appearance;
 mod config;
+mod conversation;
+mod slash;
+mod usage;
 mod dock;
 mod editor;
 mod filetabs;
@@ -69,6 +85,8 @@ fn shortcuts() -> Vec<(&'static str, &'static str, Box<dyn Action>)> {
         ("new", "Command+T", Box::new(NewTerminal)),
         ("quick-terminal", "Command+Alt+N", Box::new(ToggleQuick)),
         ("tasks", "Command+Shift+K", Box::new(ToggleTasks)),
+        ("conversation", "Command+Shift+C", Box::new(ToggleConversation)),
+        ("improve-jarvis", "Command+Shift+I", Box::new(ImproveJarvis)),
         ("split-right", "Command+\\", Box::new(SplitRight)),
         ("next-attention", "Command+Shift+J", Box::new(NextAttention)),
         ("pane-left", "Command+Alt+Left", Box::new(PaneLeft)),
@@ -185,6 +203,7 @@ fn set_menus(cx: &mut App) {
         Menu::new("Jarvis").items([
             MenuItem::action("設定…", OpenSettings),
             MenuItem::action("設定ファイルを開く", OpenConfig),
+            MenuItem::action("Jarvis に改修を頼む…", ImproveJarvis),
             MenuItem::separator(),
             MenuItem::action("Jarvis を隠す", Hide),
             MenuItem::action("ほかを隠す", HideOthers),
@@ -239,6 +258,7 @@ fn set_menus(cx: &mut App) {
             MenuItem::action("変更の一覧", ToggleChanges),
             MenuItem::action("履歴", ToggleHistory),
             MenuItem::action("タスクの画面", ToggleTasks),
+            MenuItem::action("会話の表示と端末の表示", ToggleConversation),
             MenuItem::separator(),
             MenuItem::action("ターミナルの表示を作り直す", RedrawTerminal),
             MenuItem::action("常駐のプロセスを入れ替える…", ReplaceHost),
@@ -254,9 +274,21 @@ fn set_menus(cx: &mut App) {
 }
 
 fn open_window(cx: &mut App) {
-    let bounds = Bounds::centered(None, size(px(1200.0), px(780.0)), cx);
+    // 前に置いた位置と大きさに戻す。その画面が外れていたら、真ん中に出す
+    // 解像度や並べ方が変わってはみ出すことがあるため、その画面の見える範囲の内側へ寄せる
+    let saved = state::UiState::load().window.and_then(|s| {
+        let display = cx.find_display(gpui::DisplayId::from(s.display?))?;
+        let (full, visible) = (display.bounds(), display.visible_bounds());
+        let area = Bounds::new(point(visible.origin.x - full.origin.x, visible.origin.y - full.origin.y), visible.size);
+        let bounds = Bounds::new(point(px(s.x), px(s.y)), size(px(s.width), px(s.height)));
+        Some((quick::clamp_into(bounds, area), Some(display.id())))
+    });
+    let (bounds, display_id) = saved.unwrap_or_else(|| (Bounds::centered(None, size(px(1200.0), px(780.0)), cx), None));
     let options = WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(bounds)),
+        display_id,
+        // 席を外している間に新しい版へ入れ替えたときは、前に出さない
+        focus: !relaunch::background(),
         titlebar: Some(TitlebarOptions {
             title: Some("Jarvis".into()),
             appears_transparent: true,
@@ -269,6 +301,9 @@ fn open_window(cx: &mut App) {
     let opened = cx.open_window(options, |window, cx| {
         // 窓ができた後でないと、ぼかしを掛ける窓の番号が無い
         window.on_next_frame(|_, cx| apply_blur(cx));
+        if relaunch::background() {
+            relaunch::send_to_back(window);
+        }
         cx.new(|cx| TerpApp::new(window, cx))
     });
     if let Err(err) = opened {
@@ -303,6 +338,10 @@ fn claim_single_instance() -> bool {
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
+    // 引き継ぎ資料の命令は、窓を開かずに済ませる。1つだけ動かす決まりにも、入れ替えの控えにも触れない
+    if args.get(1).map(String::as_str) == Some("handoff") {
+        std::process::exit(handoff::cli::run(&args[2..]));
+    }
     if args.get(1).map(String::as_str) == Some("--pty-host") {
         let socket = args.get(2).map(std::path::PathBuf::from).unwrap_or_else(ptyhost::socket_path);
         if let Err(err) = ptyhost::run_host(&socket, true) {
@@ -316,6 +355,7 @@ fn main() {
     if !claim_single_instance() {
         return;
     }
+    relaunch::begin_startup();
     let app = application().with_assets(assets::Assets);
     app.on_reopen(|cx| {
         if cx.windows().is_empty() {
@@ -323,6 +363,7 @@ fn main() {
         }
     });
     app.run(|cx: &mut App| {
+        prompts::write_builtins();
         load_appearance(0.0, cx);
         bind_keys(cx);
         set_menus(cx);
@@ -385,7 +426,10 @@ fn main() {
             }
         })
         .detach();
+        let background = relaunch::background();
         open_window(cx);
-        cx.activate(true);
+        if !background {
+            cx.activate(true);
+        }
     });
 }

@@ -124,7 +124,7 @@ impl Render for QuickWindow {
 }
 
 // 窓を範囲の内側に収める。大きすぎれば縮め、はみ出していれば寄せる
-fn clamp_into(b: Bounds<Pixels>, area: Bounds<Pixels>) -> Bounds<Pixels> {
+pub(crate) fn clamp_into(b: Bounds<Pixels>, area: Bounds<Pixels>) -> Bounds<Pixels> {
     let size = size(b.size.width.min(area.size.width), b.size.height.min(area.size.height));
     let x = b.origin.x.clamp(area.left(), area.right() - size.width);
     let y = b.origin.y.clamp(area.top(), area.bottom() - size.height);
@@ -209,7 +209,8 @@ impl TerpApp {
         });
         let (bounds, display_id) = saved.unwrap_or_else(|| {
             let main = window.bounds();
-            let size = size(px(QUICK_WIDTH).min(main.size.width * 0.9), px(QUICK_HEIGHT).min(main.size.height * 0.8));
+            let (w, h) = (crate::ui::size("quickWidth", QUICK_WIDTH, cx), crate::ui::size("quickHeight", QUICK_HEIGHT, cx));
+            let size = size(w.min(main.size.width * 0.9), h.min(main.size.height * 0.8));
             (Bounds::new(point(main.right() - size.width - px(22.0), main.bottom() - size.height - px(60.0)), size), window.display(cx).map(|d| d.id()))
         });
         let options = WindowOptions {
@@ -219,6 +220,7 @@ impl TerpApp {
             display_id,
             window_background: crate::app::background_appearance(cx),
             window_min_size: Some(size(px(240.0), px(140.0))),
+            focus: !crate::relaunch::background(),
             ..Default::default()
         };
         let app = cx.entity().downgrade();
@@ -342,18 +344,17 @@ impl TerpApp {
             .flex()
             .items_center()
             .justify_center()
-            .size(px(30.0))
+            .size(crate::ui::size("quickButtonSize", 40.0, cx))
             .rounded_full()
             .border_1()
             .border_color(if open { p.accent } else { p.border })
             .bg(p.solid_bg)
-            .when(!open, |d| d.opacity(0.7))
             .shadow_md()
-            .hover(|s| s.opacity(1.0).bg(p.hover))
+            .hover(|s| s.bg(p.hover))
             .tooltip(move |_, cx| crate::tooltip::text(if open { "小さいターミナルを隠す（⌥⌘N）" } else { "小さいターミナルを出す（⌥⌘N）" }, cx))
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_click(cx.listener(|app, _: &ClickEvent, window, cx| app.toggle_quick(window, cx)))
-            .child(crate::ui::icon("terminal", 15.0, if open { p.accent } else { p.text }))
+            .child(crate::ui::icon("terminal", f32::from(crate::ui::size("quickButtonIconSize", 20.0, cx)), if open { p.accent } else { p.text }))
             .into_any_element()
     }
 }
