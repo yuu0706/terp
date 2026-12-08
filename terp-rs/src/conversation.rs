@@ -48,6 +48,10 @@ pub struct ConversationView {
     commands: Vec<crate::slash::Command>,
     suggest_at: usize,
     suggest_closed: bool,
+    // 下の帯（ステータスライン）から読んだ 5 時間と 1 週間の利用の枠
+    screen_limits: (Option<crate::usage::Limit>, Option<crate::usage::Limit>),
+    // 設定のモデルが 1M の文脈か（記録の場所が変わったときに読む）
+    one_million: bool,
     // @ のファイルの候補に使う、作業場所のファイルの一覧（@ を打ち始めたときに読む）
     files: Vec<String>,
     // CLI の入力の履歴（history.jsonl）を ↑ の履歴に足したか
@@ -88,6 +92,11 @@ impl ConversationView {
                 let screen = if t.is_agent() { t.screen_text() } else { String::new() };
                 let (menu, mode) = (menu_of(&screen), mode_of(&screen));
                 let mode_color = mode.as_ref().and_then(|_| t.line_color("shift+tab", &theme));
+                let limits = crate::usage::limits_from_screen(&screen);
+                if limits != view.screen_limits && (limits.0.is_some() || limits.1.is_some()) {
+                    view.screen_limits = limits;
+                    cx.notify();
+                }
                 if view.shown_state.as_ref() != Some(&shown) || view.menu != menu || view.mode != mode || view.mode_color != mode_color {
                     view.shown_state = Some(shown);
                     view.menu = menu;
@@ -124,6 +133,8 @@ impl ConversationView {
             suggest_at: 0,
             suggest_closed: false,
             files: Vec::new(),
+            screen_limits: (None, None),
+            one_million: false,
             history_loaded: false,
             _subscriptions: subscriptions,
             _poll: poll,
@@ -156,6 +167,7 @@ impl ConversationView {
         let source = session.and_then(|s| s.file.map(|f| (f, s.kind)));
         if source != self.source {
             self.source = source.clone();
+            self.one_million = crate::usage::one_million(&self.config_dir(cx));
             self.seen = None;
             self.log = Log::default();
             if source.is_none() {
@@ -276,6 +288,24 @@ impl ConversationView {
             None if send => self.send(s.label.clone(), cx),
             None => self.input.update(cx, |i, cx| i.set_text(&format!("{} ", s.label), cx)),
         }
+    }
+
+    // この端末の claude の設定のフォルダ（無ければ ~/.claude）
+    fn config_dir(&self, cx: &gpui::App) -> PathBuf {
+        let t = self.terminal.read(cx);
+        t.agent_session.as_ref().and_then(|s| s.config_dir.clone()).unwrap_or_else(|| crate::config::home_dir().join(".claude"))
+    }
+
+    // 入力欄の下に出す使用量。claude の利用の枠は下の帯から読み、出ていなければ usage-gate の控えを使う
+    fn usage(&self, cx: &gpui::App) -> crate::usage::Usage {
+        let (mut five, mut week) = self.log.usage.limits();
+        if five.is_none() && week.is_none() {
+            (five, week) = self.screen_limits.clone();
+        }
+        if five.is_none() && week.is_none() && self.source.as_ref().is_some_and(|s| s.1 == Kind::Claude) {
+            (five, week) = crate::usage::limits_from_file(&self.config_dir(cx));
+        }
+        crate::usage::Usage { context: self.log.usage.context(self.one_million), five_hour: five, week }
     }
 
     // 候補を読む。スキルを足しても拾えるように、/ を打ち始めるたびに読み直す
@@ -470,6 +500,47 @@ impl Render for ConversationView {
             .bg(field)
             .child(div().flex_1().min_w_0().py_1().text_size(px(base)).text_color(text).child(self.input.clone()))
             .child(send);
+        // 使用量の帯。文脈・5 時間・1 週間を横に並べ、使った割合で緑・黄・赤に塗る（ステータスラインの色の分け方に合わせる）
+        let usage = self.usage(cx);
+        let palette = cx.global::<Appearance>().theme.palette;
+        let meter = |label: &'static str, percent: f32, note: Option<String>| {
+            let color = hsla(if percent >= 80.0 { palette[1] } else if percent >= 50.0 { palette[3] } else { palette[2] }, 1.0);
+            let w = base * 4.0;
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap_1()
+                .child(div().text_color(muted).child(label))
+                .child(
+                    div()
+                        .w(px(w))
+                        .h(px(base * 0.36))
+                        .rounded_full()
+                        .bg(hsla(chrome.border, 1.0))
+                        .child(div().h_full().rounded_full().bg(color).w(px(w * (percent / 100.0).clamp(0.0, 1.0)))),
+                )
+                .child(div().text_color(text).child(format!("{:.0}%", percent)))
+                .children(note.map(|n| div().text_color(muted).child(n)))
+        };
+        let usage_row = (usage.context.is_some() || usage.five_hour.is_some() || usage.week.is_some()).then(|| {
+            div()
+                .flex()
+                .flex_row()
+                .flex_wrap()
+                .items_center()
+                .gap_x_4()
+                .gap_y_1()
+                .w_full()
+                .px_1()
+                .text_size(px(base * 0.86))
+                .children(usage.context.map(|(used, window)| {
+                    let k = |n: u64| if n >= 1_000_000 { format!("{}M", n / 1_000_000) } else { format!("{}k", n / 1000) };
+                    meter("文脈", used as f32 * 100.0 / window as f32, Some(format!("{}/{}", k(used), k(window))))
+                }))
+                .children(usage.five_hour.map(|l| meter("5時間", l.percent, l.resets.map(|r| format!("→{r}")))))
+                .children(usage.week.map(|l| meter("1週間", l.percent, l.resets.map(|r| format!("→{r}")))))
+        });
         let footer = div()
             .flex()
             .flex_row()
@@ -659,7 +730,7 @@ impl Render for ConversationView {
             // 地の色は外側の面が塗る。ここでも塗ると半透明が二重になる
             .child(body)
             .child(div().flex_none().flex().flex_col().items_center().px_6().pt_2().pb_3().child(
-                div().w_full().max_w(width).flex().flex_col().gap_1().children(menu).children(suggest).children(thinking).children(images).child(field).child(footer),
+                div().w_full().max_w(width).flex().flex_col().gap_1().children(menu).children(suggest).children(thinking).children(images).child(field).children(usage_row).child(footer),
             ))
     }
 }
@@ -940,6 +1011,8 @@ impl crate::app::TerpApp {
 pub struct Log {
     pub rows: Vec<Value>,
     offset: u64,
+    // 使用量の手がかり（読み物に使わない行からも拾う）
+    pub usage: crate::usage::Tracker,
 }
 
 impl Log {
@@ -958,10 +1031,11 @@ impl Log {
         // 書きかけの最後の行は、次に読む
         let Some(end) = buf.iter().rposition(|b| *b == b'\n') else { return };
         for line in buf[..end].split(|b| *b == b'\n') {
-            if let Ok(row) = serde_json::from_slice::<Value>(line)
-                && wanted(&row, kind)
-            {
-                self.rows.push(row);
+            if let Ok(row) = serde_json::from_slice::<Value>(line) {
+                self.usage.observe(&row);
+                if wanted(&row, kind) {
+                    self.rows.push(row);
+                }
             }
         }
         self.offset += end as u64 + 1;

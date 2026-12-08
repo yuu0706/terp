@@ -21,6 +21,7 @@ mod appearance;
 mod config;
 mod conversation;
 mod slash;
+mod usage;
 mod dock;
 mod editor;
 mod filetabs;
