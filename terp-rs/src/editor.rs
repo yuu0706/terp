@@ -1823,12 +1823,16 @@ fn render_block(block: &Block, ctx: &PreviewCtx, counter: &mut usize, cx: &App) 
                         });
                     }
                 });
+            // 塊の地は、会話のカードの地（文字色を 7% 混ぜた色の 35%）と見分けられるよう、文字色を 14% 混ぜた色にし、
+            // 枠の線も引く。地の色の差だけで分ける案は、地と文字の明るさが近いテーマで境目が消えるため、線を必ず添える
             div()
                 .relative()
                 .p_3()
                 .pr(px(36.0))
                 .rounded_md()
-                .bg(code_bg)
+                .bg(hsla(a.chrome.bg_active, 1.0))
+                .border_1()
+                .border_color(border)
                 .font_family(mono)
                 .map(|d| match ctx.font_base {
                     Some(base) => d.text_size(px(base * 0.92)),
