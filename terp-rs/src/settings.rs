@@ -177,7 +177,7 @@ pub const SHORTCUT_LABELS: &[(&str, &str, &str)] = &[
     ("font-bigger", "文字を大きく", "表示"),
     ("font-smaller", "文字を小さく", "表示"),
     ("font-reset", "文字を元の大きさに", "表示"),
-    ("settings", "設定", "terp"),
+    ("settings", "設定", "Jarvis"),
 ];
 
 // "Command+Shift+T" を ⇧⌘T のように見せる
@@ -1209,7 +1209,7 @@ impl TerpApp {
             .child(self.field("許可待ちに右下のカードで答える", Some("表示していないターミナルが許可を求めたとき、移らずに選べる"), self.toggle("permissionCard", c.permission_card, false, false, p, cx), false, p))
             .child(self.field(
                 "試しに通知する",
-                Some("macOS の「システム設定 → 通知」で terp の通知を許可していないと出ない"),
+                Some("macOS の「システム設定 → 通知」で Jarvis の通知を許可していないと出ない"),
                 action("test-notify", "試しに通知する")
                     .on_click(cx.listener(|_, _: &ClickEvent, _, cx| {
                         cx.show_system_notification(gpui::SystemNotification { tag: "terp-test".into(), title: "terp".into(), body: "通知の試し".into(), actions: Vec::new() })
@@ -1339,11 +1339,11 @@ impl TerpApp {
             .flex_col()
             .child(self.field(
                 "ファイルのリンクの開き方",
-                Some("端末や編集の画面で ⌘クリックしたファイルを開く先。⇧⌘クリックでは、terp のタブと外部のエディタを入れ替えて開く"),
+                Some("端末や編集の画面で ⌘クリックしたファイルを開く先。⇧⌘クリックでは、Jarvis のタブと外部のエディタを入れ替えて開く"),
                 self.choice_control(
                     "linkFile",
                     json!(c_link_file),
-                    vec![(json!("tab"), "terp のタブ".into()), (json!("editor"), "外部のエディタ".into()), (json!("system"), "macOS の既定のアプリ".into())],
+                    vec![(json!("tab"), "Jarvis のタブ".into()), (json!("editor"), "外部のエディタ".into()), (json!("system"), "macOS の既定のアプリ".into())],
                     false,
                     p,
                     cx,
@@ -1367,11 +1367,11 @@ impl TerpApp {
             ))
             .child(self.field(
                 "小さいターミナルのボタンで開くもの",
-                Some("端末の枠の右下のボタンと ⌥⌘N で開くもの。terp では窓の中に出し入れし、隠してもシェルは残る。ほかのアプリでは、ホームで新しい窓を開く"),
+                Some("端末の枠の右下のボタンと ⌥⌘N で開くもの。Jarvis では窓の中に出し入れし、隠してもシェルは残る。ほかのアプリでは、ホームで新しい窓を開く"),
                 self.choice_control(
                     "quickTerminalApp",
                     json!(c_quick),
-                    vec![(json!("terp"), "terp の小さいターミナル".into()), (json!("terminal"), "ターミナル（macOS）".into()), (json!("ghostty"), "Ghostty".into())],
+                    vec![(json!("terp"), "Jarvis の小さいターミナル".into()), (json!("terminal"), "ターミナル（macOS）".into()), (json!("ghostty"), "Ghostty".into())],
                     false,
                     p,
                     cx,

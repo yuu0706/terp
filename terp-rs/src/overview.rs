@@ -445,7 +445,7 @@ impl TerpApp {
             .pb_4()
             .child(div().text_base().font_weight(FontWeight::SEMIBOLD).child("会話の履歴"));
         if o.history.is_empty() {
-            col = col.child(div().text_xs().text_color(p.muted).child("まだ履歴はない。terp で動かした claude・codex の会話がここに残る"));
+            col = col.child(div().text_xs().text_color(p.muted).child("まだ履歴はない。Jarvis で動かした claude・codex の会話がここに残る"));
         } else if entries.is_empty() {
             col = col.child(div().text_xs().text_color(p.muted).child("合う会話はない"));
         }

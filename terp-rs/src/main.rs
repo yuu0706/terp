@@ -34,6 +34,8 @@ mod sidebar;
 mod snapshot;
 mod state;
 mod syntax;
+mod taskboard;
+mod tasks;
 mod terminal;
 mod terminal_view;
 mod textbuf;
@@ -66,6 +68,7 @@ fn shortcuts() -> Vec<(&'static str, &'static str, Box<dyn Action>)> {
         ("settings", "Command+,", Box::new(OpenSettings)),
         ("new", "Command+T", Box::new(NewTerminal)),
         ("quick-terminal", "Command+Alt+N", Box::new(ToggleQuick)),
+        ("tasks", "Command+Shift+K", Box::new(ToggleTasks)),
         ("split-right", "Command+\\", Box::new(SplitRight)),
         ("next-attention", "Command+Shift+J", Box::new(NextAttention)),
         ("pane-left", "Command+Alt+Left", Box::new(PaneLeft)),
@@ -122,6 +125,7 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("alt-cmd-h", HideOthers, None),
         KeyBinding::new("ctrl-cmd-f", ToggleFullScreen, None),
         KeyBinding::new("cmd-c", Copy, Some("Terminal")),
+        KeyBinding::new("cmd-c", Copy, Some("TaskBoard")),
         KeyBinding::new("cmd-v", Paste, Some("Terminal")),
         // ＋ を直接打つ配列のための別名
         KeyBinding::new("cmd-+", FontBigger, None),
@@ -178,15 +182,15 @@ pub fn bind_keys(cx: &mut App) {
 
 fn set_menus(cx: &mut App) {
     cx.set_menus([
-        Menu::new("terp").items([
+        Menu::new("Jarvis").items([
             MenuItem::action("設定…", OpenSettings),
             MenuItem::action("設定ファイルを開く", OpenConfig),
             MenuItem::separator(),
-            MenuItem::action("terp を隠す", Hide),
+            MenuItem::action("Jarvis を隠す", Hide),
             MenuItem::action("ほかを隠す", HideOthers),
             MenuItem::action("すべて表示", ShowAll),
             MenuItem::separator(),
-            MenuItem::action("terp を終了", Quit),
+            MenuItem::action("Jarvis を終了", Quit),
         ]),
         Menu::new("ターミナル").items([
             MenuItem::action("新しいターミナル", NewTerminal),
@@ -234,6 +238,7 @@ fn set_menus(cx: &mut App) {
             MenuItem::action("ファイル", ToggleFiles),
             MenuItem::action("変更の一覧", ToggleChanges),
             MenuItem::action("履歴", ToggleHistory),
+            MenuItem::action("タスクの画面", ToggleTasks),
             MenuItem::separator(),
             MenuItem::action("ターミナルの表示を作り直す", RedrawTerminal),
             MenuItem::action("常駐のプロセスを入れ替える…", ReplaceHost),
@@ -253,7 +258,7 @@ fn open_window(cx: &mut App) {
     let options = WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(bounds)),
         titlebar: Some(TitlebarOptions {
-            title: Some("terp".into()),
+            title: Some("Jarvis".into()),
             appears_transparent: true,
             traffic_light_position: Some(point(px(12.0), px(13.0))),
         }),
@@ -342,6 +347,8 @@ fn main() {
             }
             let full = cx.windows().iter().any(|w| w.update(cx, |_, window, _| window.is_fullscreen()).unwrap_or(false));
             if !full {
+                // 片付け（受け口の常駐を止めるなど）に時間がかかっても、押した時点で窓を消す
+                cx.hide();
                 cx.quit();
                 return;
             }

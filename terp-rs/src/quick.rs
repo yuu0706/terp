@@ -76,7 +76,7 @@ impl Render for QuickWindow {
                     .border_b_1()
                     .border_color(p.border)
                     .map(crate::ui::titlebar)
-                    .child(div().flex_1().min_w_0().text_xs().child("terp"))
+                    .child(div().flex_1().min_w_0().text_xs().child("Jarvis"))
                     .child({
                         let app = app.clone();
                         div()
@@ -214,7 +214,7 @@ impl TerpApp {
         });
         let options = WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
-            titlebar: Some(TitlebarOptions { title: Some("terp".into()), appears_transparent: true, traffic_light_position: Some(point(px(8.0), px(7.0))) }),
+            titlebar: Some(TitlebarOptions { title: Some("Jarvis".into()), appears_transparent: true, traffic_light_position: Some(point(px(8.0), px(7.0))) }),
             kind: WindowKind::Floating,
             display_id,
             window_background: crate::app::background_appearance(cx),

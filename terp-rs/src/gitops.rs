@@ -112,7 +112,7 @@ fn limit(out: String) -> Diff {
 pub fn diff(top: &Path, file: &str, kind: &str) -> Diff {
     let out = if kind == "untracked" {
         // 追跡外は /dev/null との差。差があると git は 1 で終わる
-        let mut cmd = std::process::Command::new("git");
+        let mut cmd = std::process::Command::new(crate::git::git_program());
         cmd.args(["diff", "--no-color", "--no-index", "--", "/dev/null", file]).current_dir(top).env_clear().envs(crate::git::login_env());
         crate::git::run_with_timeout(&mut cmd, None, Duration::from_secs(20)).map(|o| String::from_utf8_lossy(&o.stdout).into_owned()).unwrap_or_default()
     } else {

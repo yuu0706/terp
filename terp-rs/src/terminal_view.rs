@@ -142,6 +142,8 @@ pub struct TerminalView {
     input_selection: Option<String>,
     blink_on: bool,
     _blink: Task<()>,
+    // 出力での描き直しを、次の刻みまで待ってから知らせる予約
+    output_pending: Option<Task<()>>,
     title_working: bool,
     marked_text: Option<String>,
     layout: Layout,
@@ -201,6 +203,7 @@ impl TerminalView {
                 ai_title_screen: None,
                 input_selection: None,
                 blink_on: true,
+                output_pending: None,
                 _blink: cx.spawn(async move |this, cx| {
                     loop {
                         cx.background_executor().timer(std::time::Duration::from_millis(530)).await;
@@ -267,7 +270,25 @@ impl TerminalView {
                 if self.search.as_ref().is_some_and(|s| s.refreshed.elapsed().as_millis() >= 300) {
                     self.refresh_matches(false, cx);
                 }
-                cx.notify();
+                // 出力での描き直しは、全部の端末で共通の刻みにそろえる。打った直後は、文字の表示を遅らせないためすぐ描く
+                let gap = if APP_ACTIVE.load(std::sync::atomic::Ordering::Relaxed) { OUTPUT_REDRAW_GAP } else { OUTPUT_REDRAW_GAP_INACTIVE };
+                let epoch = *OUTPUT_EPOCH.get_or_init(Instant::now);
+                match output_redraw(epoch.elapsed(), gap, self.typed_recently(), self.output_pending.is_some()) {
+                    OutputRedraw::Now => {
+                        self.output_pending = None;
+                        cx.notify();
+                    }
+                    OutputRedraw::After(wait) => {
+                        self.output_pending = Some(cx.spawn(async move |this, cx| {
+                            cx.background_executor().timer(wait).await;
+                            let _ = this.update(cx, |view, cx| {
+                                view.output_pending = None;
+                                cx.notify();
+                            });
+                        }));
+                    }
+                    OutputRedraw::Pending => {}
+                }
             }
             TermEvent::Title(title) => {
                 let parsed = agent::parse_title(&title);
@@ -1213,6 +1234,25 @@ struct TerminalElement {
 struct TextPiece {
     origin: Point<Pixels>,
     line: ShapedLine,
+    color: gpui::Hsla,
+    // 下線・取り消し線が付くものと、ほかの文字の上に重ねるものは、gpui の1行の描画に任せて別の層にする
+    separate: bool,
+}
+
+// gpui の1行の描画（ShapedLine::paint）は1回ごとに層を1つ作り、層の数だけ描く順の計算が走る。
+// 色分けの多い画面では層が数千になるため、飾りの無い文字は呼び出し側の1つの層へ字形をじかに置く
+fn paint_glyphs(piece: &TextPiece, line_height: Pixels, window: &mut Window) {
+    let baseline = (line_height - piece.line.ascent - piece.line.descent) / 2. + piece.line.ascent;
+    for run in &piece.line.runs {
+        for glyph in &run.glyphs {
+            let origin = point(piece.origin.x + glyph.position.x, piece.origin.y + baseline + glyph.position.y);
+            let _ = if glyph.is_emoji {
+                window.paint_emoji(origin, run.font_id, glyph.id, piece.line.font_size)
+            } else {
+                window.paint_glyph(origin, run.font_id, glyph.id, piece.line.font_size, piece.color)
+            };
+        }
+    }
 }
 
 // 描く順: 背景 → カーソルの四角 → 文字 → 変換中の文字
@@ -1364,7 +1404,7 @@ impl Element for TerminalElement {
                     strikethrough: style.strike.then(|| StrikethroughStyle { color: Some(color), thickness: px(1.0) }),
                 };
                 let line = text_system.shape_line(SharedString::from(text), font_size, &[text_run], force);
-                texts.push(TextPiece { origin: cell_origin(row, col), line });
+                texts.push(TextPiece { origin: cell_origin(row, col), line, color, separate: style.underline || style.strike });
             }
         };
         let flush_bg = |bg_run: &mut Option<(i32, usize, usize, Rgb)>, quads: &mut Vec<PaintQuad>| {
@@ -1511,7 +1551,8 @@ impl Element for TerminalElement {
                             strikethrough: None,
                         };
                         let line = text_system.shape_line(SharedString::from(cell.c.to_string()), font_size, &[text_run], None);
-                        texts.push(TextPiece { origin: o, line });
+                        // カーソルの下の文字は、元の文字の上に重ねる
+                        texts.push(TextPiece { origin: o, line, color: hsla(theme.cursor_text, 1.0), separate: true });
                     }
                 }
             }
@@ -1535,7 +1576,7 @@ impl Element for TerminalElement {
             };
             let line = text_system.shape_line(SharedString::from(marked), font_size, &[text_run], None);
             overlay_quads.push(fill(Bounds::new(o, size(line.width, line_height)), hsla(theme.background, 1.0)));
-            overlay_texts.push(TextPiece { origin: o, line });
+            overlay_texts.push(TextPiece { origin: o, line, color, separate: true });
         }
 
         Frame { layout, quads, cursor, texts, overlay_quads, overlay_texts }
@@ -1570,7 +1611,17 @@ impl Element for TerminalElement {
             for quad in frame.cursor.drain(..) {
                 window.paint_quad(quad);
             }
-            for piece in frame.texts.drain(..) {
+            let mut separate = Vec::new();
+            window.paint_layer(|window| {
+                for piece in frame.texts.drain(..) {
+                    if piece.separate {
+                        separate.push(piece);
+                    } else {
+                        paint_glyphs(&piece, line_height, window);
+                    }
+                }
+            });
+            for piece in separate {
                 let _ = piece.line.paint(piece.origin, line_height, TextAlign::Left, None, window, cx);
             }
             for quad in frame.overlay_quads.drain(..) {
@@ -1611,9 +1662,48 @@ pub fn terminal_paths(paths: &[PathBuf]) -> String {
     text
 }
 
+// 出力での描き直しの刻み。このアプリのどの窓も前面に無い間は粗くする
+const OUTPUT_REDRAW_GAP: Duration = Duration::from_millis(33);
+const OUTPUT_REDRAW_GAP_INACTIVE: Duration = Duration::from_millis(200);
+// 刻みの起点。全部の端末で共通にし、同じフレームで描き直す
+static OUTPUT_EPOCH: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+// このアプリのどれかの窓が前面にあるか。TerpApp が1秒ごとに書く
+pub(crate) static APP_ACTIVE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+#[derive(Debug, PartialEq)]
+enum OutputRedraw {
+    Now,
+    After(Duration),
+    Pending,
+}
+
+// since_epoch は刻みの起点からの時間。出力は次の刻みまで待って1回にまとめる
+fn output_redraw(since_epoch: Duration, gap: Duration, typed_recently: bool, pending: bool) -> OutputRedraw {
+    if typed_recently {
+        OutputRedraw::Now
+    } else if pending {
+        OutputRedraw::Pending
+    } else {
+        let into = Duration::from_nanos((since_epoch.as_nanos() % gap.as_nanos()) as u64);
+        OutputRedraw::After(gap - into)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn 出力での描き直しは次の刻みで1回にまとめる() {
+        let ms = Duration::from_millis;
+        assert_eq!(output_redraw(ms(10), ms(33), false, false), OutputRedraw::After(ms(23)));
+        assert_eq!(output_redraw(ms(76), ms(33), false, false), OutputRedraw::After(ms(23)));
+        assert_eq!(output_redraw(ms(10), ms(33), false, true), OutputRedraw::Pending);
+        // 前面に無い間の粗い刻み
+        assert_eq!(output_redraw(ms(250), ms(200), false, false), OutputRedraw::After(ms(150)));
+        // 打った直後は待たない
+        assert_eq!(output_redraw(ms(10), ms(33), true, true), OutputRedraw::Now);
+    }
 
     fn cells_of(line: i32, text: &str) -> Vec<(i32, usize, usize)> {
         text.chars().enumerate().map(|(i, _)| (line, i, i + 1)).collect()
