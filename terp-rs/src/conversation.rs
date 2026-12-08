@@ -38,6 +38,10 @@ pub struct ConversationView {
     shown_state: Option<(String, Option<String>, Option<String>, bool)>,
     // 考え中の印の濃淡（見回りごとに替える）
     pulse: bool,
+    // CLI が出している選択肢（許可の確認など）。会話の画面の中に出して選ばせる
+    menu: Option<Menu>,
+    // CLI の今のモード（「accept edits on」など。⇧Tab で切り替わる）。普段のモードは None
+    mode: Option<String>,
     _subscriptions: Vec<Subscription>,
     _poll: Task<()>,
 }
@@ -70,8 +74,12 @@ impl ConversationView {
             cx.observe(&terminal, |view: &mut Self, terminal, cx| {
                 let t = terminal.read(cx);
                 let shown = (t.agent.text(std::time::Instant::now()), t.activity.clone(), t.process.as_ref().map(|p| p.name.clone()), t.is_agent());
-                if view.shown_state.as_ref() != Some(&shown) {
+                let screen = if t.is_agent() { t.screen_text() } else { String::new() };
+                let (menu, mode) = (menu_of(&screen), mode_of(&screen));
+                if view.shown_state.as_ref() != Some(&shown) || view.menu != menu || view.mode != mode {
                     view.shown_state = Some(shown);
+                    view.menu = menu;
+                    view.mode = mode;
                     cx.notify();
                 }
             }),
@@ -96,6 +104,8 @@ impl ConversationView {
             sent_at: None,
             shown_state: None,
             pulse: true,
+            menu: None,
+            mode: None,
             _subscriptions: subscriptions,
             _poll: poll,
         }
@@ -189,7 +199,27 @@ impl ConversationView {
 
     fn on_input(&mut self, event: InputEvent, cx: &mut Context<Self>) {
         let text = self.input.read(cx).text().to_string();
+        if let Some(menu) = &self.menu {
+            let key: Option<Vec<u8>> = match event {
+                InputEvent::Submit { .. } if text.is_empty() => Some(b"\r".to_vec()),
+                InputEvent::Up if text.is_empty() => Some(b"\x1b[A".to_vec()),
+                InputEvent::Down if text.is_empty() => Some(b"\x1b[B".to_vec()),
+                InputEvent::Tab { back: false } if text.is_empty() => Some(b"\t".to_vec()),
+                // 数字を1つ打ったら、その番号の選択肢を選ぶ
+                InputEvent::Changed if menu.options.iter().any(|o| o.key == text.trim()) => {
+                    self.input.update(cx, |i, cx| i.set_text("", cx));
+                    Some(text.trim().as_bytes().to_vec())
+                }
+                _ => None,
+            };
+            if let Some(key) = key {
+                self.terminal.update(cx, |t, cx| t.press(&key, cx));
+                return;
+            }
+        }
         match event {
+            // ⇧Tab は CLI のモードの切り替え（通常・編集を自動で許可・計画など）。端末で押したのと同じにする
+            InputEvent::Tab { back: true } => self.terminal.update(cx, |t, cx| t.press(b"\x1b[Z", cx)),
             InputEvent::Submit { .. } => self.send(text, cx),
             // 空のまま Esc は、端末で Esc を押したのと同じ（考え中なら中断）
             InputEvent::Cancel if text.is_empty() => self.terminal.update(cx, |t, cx| t.press(b"\x1b", cx)),
@@ -295,6 +325,22 @@ impl Render for ConversationView {
                 // 考え中は入力欄の上の帯に出すため、ここには繰り返さない
                 [program, if working { String::new() } else { state.clone() }].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" · "),
             ))
+            .child(
+                div()
+                    .id("conv-mode")
+                    .flex_none()
+                    .px_2()
+                    .py(px(1.0))
+                    .rounded_md()
+                    .text_color(if self.mode.is_some() { accent } else { muted })
+                    .hover(move |s| s.bg(hover).text_color(text))
+                    .child(format!("{}（⇧Tab）", self.mode.clone().unwrap_or_else(|| "通常のモード".into())))
+                    .tooltip(|_, cx| crate::tooltip::text("モードを切り替える", cx))
+                    .on_click(cx.listener(|view, _: &ClickEvent, window, cx| {
+                        view.terminal.update(cx, |t, cx| t.press(b"\x1b[Z", cx));
+                        view.focus(window, cx);
+                    })),
+            )
             .child(small("conv-interrupt", "中断（Esc）").on_click(cx.listener(|view, _: &ClickEvent, _, cx| {
                 view.terminal.update(cx, |t, cx| t.press(b"\x1b", cx));
             })))
@@ -324,6 +370,49 @@ impl Render for ConversationView {
                 .child(div().flex_none().text_color(accent).font_weight(gpui::FontWeight::SEMIBOLD).child(state.clone()))
                 .child(div().flex_1().min_w_0().overflow_hidden().text_ellipsis().whitespace_nowrap().text_color(text).children(activity))
         });
+        let menu = self.menu.clone().map(|menu| {
+            let mut card = div()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .w_full()
+                .p_3()
+                .rounded_xl()
+                .border_1()
+                .border_color(accent)
+                .bg(hover)
+                .text_size(px(base))
+                .text_color(text);
+            for line in &menu.question {
+                card = card.child(div().child(line.clone()));
+            }
+            for (i, option) in menu.options.iter().enumerate() {
+                let key = option.key.clone();
+                card = card.child(
+                    div()
+                        .id(("conv-menu", i))
+                        .flex()
+                        .flex_row()
+                        .gap_2()
+                        .px_2()
+                        .py_1()
+                        .rounded_md()
+                        .border_1()
+                        .border_color(if option.selected { accent } else { border })
+                        .when(option.selected, |d| d.bg(hover))
+                        .hover(move |s| s.bg(hover))
+                        .child(div().flex_none().text_color(accent).child(format!("{}.", option.key)))
+                        .child(div().flex_1().min_w_0().child(option.label.clone()))
+                        .on_click(cx.listener(move |view, _: &ClickEvent, window, cx| {
+                            view.terminal.update(cx, |t, cx| t.press(key.as_bytes(), cx));
+                            view.focus(window, cx);
+                        })),
+                );
+            }
+            card.child(div().text_size(px(base * 0.86)).text_color(muted).child(
+                std::iter::once("数字・クリック・↑↓ と Enter で選ぶ · Esc で取り消す".to_string()).chain(menu.hint.iter().cloned()).collect::<Vec<_>>().join(" · "),
+            ))
+        });
         div()
             .id("conversation")
             .size_full()
@@ -341,7 +430,7 @@ impl Render for ConversationView {
             // 地の色は外側の面が塗る。ここでも塗ると半透明が二重になる
             .child(body)
             .child(div().flex_none().flex().flex_col().items_center().px_6().pt_2().pb_3().child(
-                div().w_full().max_w(width).flex().flex_col().gap_1().children(thinking).child(field).child(footer),
+                div().w_full().max_w(width).flex().flex_col().gap_1().children(menu).children(thinking).child(field).child(footer),
             ))
     }
 }
@@ -388,6 +477,68 @@ pub fn shows_menu(screen: &str) -> bool {
     crate::permission::parse(screen).is_some() || tail.iter().any(|l| OPTION.is_match(l) || HINT.is_match(l))
 }
 
+// CLI が出している選択肢の札。問い（例「Do you want to proceed?」と実行するコマンド）・番号付きの選択肢・操作の案内
+#[derive(Clone, Debug, PartialEq)]
+pub struct Menu {
+    pub question: Vec<String>,
+    pub options: Vec<MenuOption>,
+    pub hint: Vec<String>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct MenuOption {
+    // 押すキー（番号）
+    pub key: String,
+    pub label: String,
+    // CLI の印（❯）が付いている、Enter で選ばれる項目
+    pub selected: bool,
+}
+
+/// 画面の下に出ている選択肢を読み取る。番号付きの選択肢が読み取れないメニューは None（端末に戻して操作させる）
+pub fn menu_of(screen: &str) -> Option<Menu> {
+    use regex::Regex;
+    use std::sync::LazyLock;
+    static NUMBERED: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^[\s│┃]*([❯›>])?\s*(\d+)[.)]\s+(.*\S)").unwrap());
+    static RULE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^\s*[╭┌└╰]?[─━]{3,}").unwrap());
+    if !shows_menu(screen) {
+        return None;
+    }
+    let clean = |l: &str| l.trim_matches(|c: char| c == '│' || c == '┃' || c.is_whitespace()).to_string();
+    let lines: Vec<&str> = screen.lines().collect();
+    let end = lines.iter().rposition(|l| !clean(l).is_empty())?;
+    let from = end.saturating_sub(40);
+    // 最後に出てくる「1.」から、番号が1つずつ増える行を選択肢とする
+    let first = (from..=end).rev().find(|&i| NUMBERED.captures(lines[i]).is_some_and(|c| &c[2] == "1"))?;
+    let mut options = Vec::new();
+    let mut last = first;
+    for (i, line) in lines.iter().enumerate().take(end + 1).skip(first) {
+        let Some(c) = NUMBERED.captures(line) else { continue };
+        if c[2].parse::<usize>().ok() != Some(options.len() + 1) {
+            break;
+        }
+        options.push(MenuOption { key: c[2].to_string(), label: c[3].trim().to_string(), selected: c.get(1).is_some() });
+        last = i;
+    }
+    // 問いは、選択肢の上の横線の下から
+    let top = (first.saturating_sub(15)..first).rev().find(|&i| RULE.is_match(lines[i])).map(|i| i + 1).unwrap_or(first.saturating_sub(15));
+    let question = lines[top..first].iter().map(|l| clean(l)).filter(|l| !l.is_empty()).collect();
+    let hint = lines[last + 1..=end].iter().filter(|l| !RULE.is_match(l)).map(|l| clean(l)).filter(|l| !l.is_empty()).collect();
+    Some(Menu { question, options, hint })
+}
+
+/// CLI の下の帯から、今のモードを読む（claude の「⏵⏵ accept edits on (shift+tab to cycle)」など）。
+/// 普段のモードでは帯にモードが出ないため None
+pub fn mode_of(screen: &str) -> Option<String> {
+    let lines: Vec<&str> = screen.lines().filter(|l| !l.trim().is_empty()).collect();
+    lines[lines.len().saturating_sub(6)..].iter().rev().find_map(|line| {
+        let at = line.to_lowercase().find("shift+tab")?;
+        let head = &line[..at];
+        let head = head.rsplit('·').next().unwrap_or(head);
+        let label = head.trim_end_matches(|c: char| c == '(' || c.is_whitespace()).trim_start_matches(|c: char| !c.is_alphanumeric());
+        (!label.is_empty()).then(|| label.trim().to_string())
+    })
+}
+
 pub(crate) fn is_agent_program(view: &TerminalView) -> bool {
     view.is_agent() && view.process.as_ref().is_some_and(|p| p.name == "claude" || p.name == "codex")
 }
@@ -400,7 +551,7 @@ impl crate::app::TerpApp {
             return None;
         }
         let view = self.session(id)?.view.read(cx);
-        if !is_agent_program(view) || view.agent_state() == crate::agent::AgentState::Waiting {
+        if !is_agent_program(view) {
             return None;
         }
         // 記録が見つかる前から会話の画面を出し、「会話を開いています」と出す。起動したての確かめの画面はメニューとして端末に戻す
@@ -416,7 +567,7 @@ impl crate::app::TerpApp {
         }
         let Some(session) = self.session(id) else { return false };
         let view = session.view.read(cx);
-        view.is_opening() || (is_agent_program(view) && !self.conversations.contains_key(&id) && view.agent_state() != crate::agent::AgentState::Waiting)
+        view.is_opening() || (is_agent_program(view) && !self.conversations.contains_key(&id))
     }
 
     // 1秒ごとの見回り。エージェントの端末に会話の画面を用意し、メニューが出ているかを確かめ、出し分けが変わったら入力の向け先を直す
@@ -425,7 +576,11 @@ impl crate::app::TerpApp {
             .sessions
             .iter()
             .filter(|s| is_agent_program(s.view.read(cx)))
-            .map(|s| (s.id, s.view.clone(), shows_menu(&s.view.read(cx).screen_text())))
+            .map(|s| {
+                let screen = s.view.read(cx).screen_text();
+                // 選択肢を読み取れるメニューは会話の画面の中に出す。読み取れないものだけ端末に戻す
+                (s.id, s.view.clone(), shows_menu(&screen) && menu_of(&screen).is_none())
+            })
             .collect();
         // 待つのを終えた端末は印を消して描き直す（期限切れは端末から知らせが来ないため）
         let settled: Vec<Entity<TerminalView>> =
@@ -873,6 +1028,28 @@ fn codex_row(doc: &mut Doc, row: &Value) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn 下の帯からモードを読む() {
+        assert_eq!(super::mode_of("────\n❯ \n────\n  ⏵⏵ accept edits on (shift+tab to cycle)\n").as_deref(), Some("accept edits on"));
+        assert_eq!(super::mode_of("────\n❯ \n────\n  ⏸ plan mode on (shift+tab to cycle) · ctrl+t to hide\n").as_deref(), Some("plan mode on"));
+        assert_eq!(super::mode_of("────\n❯ \n────\n  ? for shortcuts\n"), None);
+    }
+
+    #[test]
+    fn 許可の確認の選択肢を読み取る() {
+        let screen = "● 一覧を見る\n\n────────────────────\n Bash command\n\n   tool --help\n   一覧を見る\n\n Do you want to proceed?\n ❯ 1. Yes\n   2. Yes, and don't ask again for: tool --help\n   3. No\n\n Esc to cancel · Tab to amend\n";
+        let menu = super::menu_of(screen).expect("選択肢");
+        assert_eq!(menu.question, vec!["Bash command", "tool --help", "一覧を見る", "Do you want to proceed?"]);
+        assert_eq!(menu.options.iter().map(|o| (o.key.as_str(), o.label.as_str(), o.selected)).collect::<Vec<_>>(), vec![
+            ("1", "Yes", true),
+            ("2", "Yes, and don't ask again for: tool --help", false),
+            ("3", "No", false),
+        ]);
+        assert_eq!(menu.hint, vec!["Esc to cancel · Tab to amend"]);
+        // 入力欄が見えている普段の画面は、選択肢ではない
+        assert!(super::menu_of("● 1. Yes と答えた\n────\n❯ \n────\n").is_none());
+    }
+
     use super::*;
     use serde_json::json;
 
