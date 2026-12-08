@@ -184,6 +184,8 @@ pub struct FileEditor {
     conv_anchor: Option<usize>,
     // 開いている作業の束（塊の番号）。作業の束は畳んで出し、押したら開く
     conv_open: std::collections::HashSet<usize>,
+    // 写すのボタンを押したばかりのコードの塊（描いた順の番号）。少しの間「写しました」と出す
+    code_copied: Option<usize>,
     states_cache: Option<(u64, Vec<bool>)>,
     scroll: Point<Pixels>,
     reveal: bool,
@@ -344,6 +346,7 @@ impl FileEditor {
             conv_limit: CONV_PAGE,
             conv_anchor: None,
             conv_open: Default::default(),
+            code_copied: None,
             states_cache: None,
             scroll: point(px(0.0), px(0.0)),
             reveal: true,
@@ -1213,6 +1216,7 @@ impl FileEditor {
             hits: self.preview_hits.clone(),
             tools: std::cell::Cell::new(false),
             tool_verb: std::cell::Cell::new(false),
+            code_copied: self.code_copied,
         };
         let mut conv_more = 0;
         let items: Vec<AnyElement> = if self.conversation {
@@ -1470,6 +1474,7 @@ struct PreviewCtx {
     tools: std::cell::Cell<bool>,
     // 次に描く文の頭の語（「読む」「実行」などの動詞）に色を付ける
     tool_verb: std::cell::Cell<bool>,
+    code_copied: Option<usize>,
 }
 
 // 重なりうる飾りの範囲を、重ならない区切りにして、重なる所は飾りを重ねる
@@ -1788,17 +1793,60 @@ fn render_block(block: &Block, ctx: &PreviewCtx, counter: &mut usize, cx: &App) 
                 .into_any_element()
         }
         Block::Para(inline) => div().line_height(relative(if ctx.font_base.is_some() { 1.45 } else { 1.6 })).child(inline_element(inline, id, ctx, cx)).into_any_element(),
-        Block::Code(code) => div()
-            .p_3()
-            .rounded_md()
-            .bg(code_bg)
-            .font_family(mono)
-            .map(|d| match ctx.font_base {
-                Some(base) => d.text_size(px(base * 0.92)),
-                None => d.text_sm(),
-            })
-            .child(inline_element(&Inline { text: code.clone(), spans: diff_spans(code, ctx.font_base.is_some()) }, id, ctx, cx))
-            .into_any_element(),
+        Block::Code(code) => {
+            // 右上の「写す」で、範囲を選ばずに塊の全文を写す
+            let copied = ctx.code_copied == Some(id);
+            let (editor, whole) = (ctx.editor.clone(), code.clone());
+            let copy = div()
+                .id(("code-copy", id))
+                .absolute()
+                .top_1()
+                .right_1()
+                .px_2()
+                .py(px(1.0))
+                .rounded_md()
+                .bg(hsla(a.chrome.bg, 0.85))
+                .border_1()
+                .border_color(border)
+                .text_xs()
+                .text_color(if copied { hsla(a.theme.palette[2], 1.0) } else { muted })
+                .cursor_pointer()
+                .hover(|s| s.text_color(hsla(a.chrome.text, 1.0)))
+                .child(if copied { "写しました" } else { "写す" })
+                .on_click(move |_, _, cx| {
+                    cx.write_to_clipboard(ClipboardItem::new_string(whole.clone()));
+                    if let Some(editor) = editor.upgrade() {
+                        editor.update(cx, |e, cx| {
+                            e.code_copied = Some(id);
+                            cx.notify();
+                            cx.spawn(async move |this, cx| {
+                                cx.background_executor().timer(std::time::Duration::from_millis(1500)).await;
+                                let _ = this.update(cx, |e, cx| {
+                                    if e.code_copied == Some(id) {
+                                        e.code_copied = None;
+                                        cx.notify();
+                                    }
+                                });
+                            })
+                            .detach();
+                        });
+                    }
+                });
+            div()
+                .relative()
+                .p_3()
+                .pr(px(56.0))
+                .rounded_md()
+                .bg(code_bg)
+                .font_family(mono)
+                .map(|d| match ctx.font_base {
+                    Some(base) => d.text_size(px(base * 0.92)),
+                    None => d.text_sm(),
+                })
+                .child(inline_element(&Inline { text: code.clone(), spans: diff_spans(code, ctx.font_base.is_some()) }, id, ctx, cx))
+                .child(copy)
+                .into_any_element()
+        }
         Block::Quote(blocks) => div()
             .flex()
             .flex_col()
