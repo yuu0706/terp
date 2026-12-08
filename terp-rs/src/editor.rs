@@ -1646,7 +1646,7 @@ fn conversation_parts(source: &str) -> Vec<(char, Vec<Block>)> {
 fn conversation_items(parts: &[(char, Vec<Block>)], ctx: &PreviewCtx, counter: &mut usize, cx: &App) -> Vec<AnyElement> {
     let a = cx.global::<Appearance>();
     let base = ctx.font_base.unwrap_or(14.0);
-    let width = crate::ui::size("conversationWidth", base * 46.0, cx);
+    let width = crate::conversation::column_width(cx);
     let (muted, bubble) = (hsla(a.chrome.text_muted, 1.0), hsla(a.chrome.bg_hover, 1.0));
     let mut out = Vec::new();
     for (kind, blocks) in parts {

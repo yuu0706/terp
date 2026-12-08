@@ -446,7 +446,7 @@ impl Render for ConversationView {
         let base = f32::from(a.font_size);
         let (text, muted, border, hover, field, accent) =
             (hsla(chrome.text, 1.0), hsla(chrome.text_muted, 1.0), hsla(chrome.border, 1.0), hsla(chrome.bg_hover, 1.0), hsla(chrome.bg_hover, 1.0), hsla(chrome.accent, 1.0));
-        let width = crate::ui::size("conversationWidth", base * 46.0, cx);
+        let width = column_width(cx);
         let small = |id: &'static str, label: &'static str| {
             div().id(id).flex_none().px_2().py(px(1.0)).rounded_md().text_color(muted).hover(move |s| s.bg(hover).text_color(text)).child(label)
         };
@@ -1096,6 +1096,12 @@ enum Speaker {
 }
 
 // 読み物の区切りの印。行の頭に置き、続く Markdown がどの塊かを示す。描くとき（editor.rs の会話の読み物）に読み、画面には出さない
+/// 読み物と入力欄の列の最大の幅。文字の大きさに比例させる案は、文字を小さくしても列が細くなるだけで
+/// 1行に入る量が増えず、左右の余白が広がるため採らない。画面の幅と設定（ui の conversationWidth）で決める
+pub fn column_width(cx: &gpui::App) -> gpui::Pixels {
+    crate::ui::size("conversationWidth", 760.0, cx)
+}
+
 pub const MARK: char = '\u{1}';
 
 #[derive(Clone, Copy, PartialEq)]

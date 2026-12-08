@@ -101,7 +101,7 @@ terp-rs/scripts/bundle.sh
 | `quickButtonSize` | 端末の枠の右下の、小さいターミナルのボタンの直径 | 40 |
 | `quickButtonIconSize` | 同じボタンの中のアイコンの大きさ | 20 |
 | `termPopupWidth` | タスクの画面で用語の意味を入力するポップアップの幅 | 720 |
-| `conversationWidth` | 会話の表示の、読み物と入力欄の列の最大の幅 | 端末の文字の大きさの46倍 |
+| `conversationWidth` | 会話の表示の、読み物と入力欄の列の最大の幅 | 760（文字の大きさを変えても変わらない） |
 | `taskReasonWidth` | タスクの画面の一覧の「理由」の列の幅 | 220 |
 | `taskSideWidth` | タスクの画面の右の欄の幅 | 380 |
 | `quickWidth` | 小さいターミナルの窓を初めて開くときの幅。一度動かした後は、最後の位置と大きさが優先される | 560 |
