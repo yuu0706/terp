@@ -47,11 +47,19 @@ impl TerpApp {
                 }
                 app.selfedit.queue.push_back(request);
                 app.close_selfedit_panel(window, cx);
+                // 送った依頼は書きかけではない。閉じるときに残した分を消す
+                if let Err(e) = selfedit::save_draft(&selfedit::draft_path(), "") {
+                    eprintln!("{e}");
+                }
                 app.start_next_selfedit(cx);
             }
             InputEvent::Cancel => app.close_selfedit_panel(window, cx),
             _ => {}
         });
+        let draft = selfedit::load_draft(&selfedit::draft_path());
+        if !draft.is_empty() {
+            input.update(cx, |input, cx| input.set_text(&draft, cx));
+        }
         window.focus(&input.read(cx).focus_handle(cx), cx);
         let history = selfedit::load_history(&selfedit::history_path());
         self.selfedit.panel = Some(Panel { input, history, _sub: sub });
@@ -59,7 +67,12 @@ impl TerpApp {
     }
 
     fn close_selfedit_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.selfedit.panel.take().is_some() {
+        // 閉じ方（Esc・外側の押下・もう一度のショートカット・差分や会話へ移る）を問わず、入力を書きかけとして残す。
+        // Esc のときだけ捨てる案は、うっかり閉じた長い依頼が消えるため採らない。送ったときは呼び出し側で消す。
+        if let Some(panel) = self.selfedit.panel.take() {
+            if let Err(e) = selfedit::save_draft(&selfedit::draft_path(), panel.input.read(cx).text()) {
+                eprintln!("{e}");
+            }
             self.refocus(window, cx);
             cx.notify();
         }

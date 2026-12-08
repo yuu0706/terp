@@ -68,9 +68,39 @@ impl Record {
     }
 }
 
+fn state_dir() -> PathBuf {
+    std::env::var_os("JARVIS_STATE_HOME").map(PathBuf::from).unwrap_or_else(|| crate::config::home_dir().join(".local/state"))
+}
+
 pub fn history_path() -> PathBuf {
-    let state = std::env::var_os("JARVIS_STATE_HOME").map(PathBuf::from).unwrap_or_else(|| crate::config::home_dir().join(".local/state"));
-    state.join("jarvis/selfedit-history.json")
+    state_dir().join("jarvis/selfedit-history.json")
+}
+
+/// 送らずに閉じた依頼の書きかけ。
+/// 窓の状態に持つだけだと、席を外している間の開き直しや異常終了で消えるため、ファイルに置く。
+pub fn draft_path() -> PathBuf {
+    state_dir().join("jarvis/selfedit-draft.txt")
+}
+
+/// 書きかけを読む。無い・読めないときは空にする。
+pub fn load_draft(path: &Path) -> String {
+    std::fs::read_to_string(path).unwrap_or_default()
+}
+
+/// 書きかけを残す。空白だけのときは、次に開いたとき空の欄から始まるようにファイルを消す。
+pub fn save_draft(path: &Path, text: &str) -> Result<(), String> {
+    if text.trim().is_empty() {
+        return match std::fs::remove_file(path) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(format!("依頼の書きかけを消せません: {}", e.kind())),
+            _ => Ok(()),
+        };
+    }
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir).map_err(|e| format!("依頼の書きかけを書けません: {}", e.kind()))?;
+    }
+    let tmp = path.with_extension("txt.tmp");
+    std::fs::write(&tmp, text).map_err(|e| format!("依頼の書きかけを書けません: {}", e.kind()))?;
+    std::fs::rename(&tmp, path).map_err(|e| format!("依頼の書きかけを書けません: {}", e.kind()))
 }
 
 /// 記録を読む。無い・壊れているときは空にする。表示だけに使うため、壊れていても改修は止めない。
@@ -293,6 +323,20 @@ mod tests {
         assert_eq!(list[0].summary, "0");
         std::fs::write(&path, "壊れた記録").unwrap();
         assert!(load_history(&path).is_empty());
+    }
+
+    #[test]
+    fn draft_is_kept_until_it_becomes_blank() {
+        let dir = crate::tasks::inbox::tests::temp_dir("selfedit-draft");
+        let path = dir.join("jarvis/selfedit-draft.txt");
+        assert_eq!(load_draft(&path), "");
+        save_draft(&path, "  ").unwrap();
+        assert!(!path.exists());
+        save_draft(&path, "タスクの画面の文字を大きく").unwrap();
+        assert_eq!(load_draft(&path), "タスクの画面の文字を大きく");
+        save_draft(&path, "").unwrap();
+        assert!(!path.exists());
+        assert_eq!(load_draft(&path), "");
     }
 
     #[test]
