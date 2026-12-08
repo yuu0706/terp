@@ -106,6 +106,9 @@ pub struct TermExample {
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct TermEntry {
     pub term: String,
+    /// 同じ用語を別の意味で読んだときの、見分けるための場面。空なら場面を問わない
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub scene: String,
     #[serde(default)]
     pub guess: String,
     #[serde(default)]

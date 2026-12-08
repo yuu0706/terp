@@ -125,6 +125,13 @@ pub struct TerminalView {
     pub activity: Option<String>,
     // 動いているエージェントの会話（記録の場所）
     pub agent_session: Option<crate::transcript::Session>,
+    // 起動時に開き直した端末の、端末を隠して待つ期限と、エージェントの再開を打ったか。
+    // 会話の画面を出すか端末を出すかが決まるまでは、端末を描かない
+    pub opening: Option<(Instant, bool)>,
+    // 動いているプログラムが替わった時刻（エージェントが動き出した直後だけ記録を急いで探すため）
+    pub process_since: Instant,
+    // 枠に置かれた回の番号（FRAME）。描画中に書くため、通知の要らない Cell にする
+    shown_frame: std::cell::Cell<u64>,
     // エージェントが編集したファイルと時刻（秒）
     pub edits: Vec<(PathBuf, i64)>,
     pub subagents: Vec<crate::transcript::Subagent>,
@@ -193,6 +200,9 @@ impl TerminalView {
                 quick: false,
                 activity: None,
                 agent_session: None,
+                opening: None,
+                process_since: Instant::now(),
+                shown_frame: std::cell::Cell::new(0),
                 edits: Vec::new(),
                 subagents: Vec::new(),
                 last_reply: None,
@@ -271,7 +281,13 @@ impl TerminalView {
                     self.refresh_matches(false, cx);
                 }
                 // 出力での描き直しは、全部の端末で共通の刻みにそろえる。打った直後は、文字の表示を遅らせないためすぐ描く
-                let gap = if APP_ACTIVE.load(std::sync::atomic::Ordering::Relaxed) { OUTPUT_REDRAW_GAP } else { OUTPUT_REDRAW_GAP_INACTIVE };
+                let gap = if !self.shown() {
+                    OUTPUT_REDRAW_GAP_HIDDEN
+                } else if APP_ACTIVE.load(std::sync::atomic::Ordering::Relaxed) {
+                    OUTPUT_REDRAW_GAP
+                } else {
+                    OUTPUT_REDRAW_GAP_INACTIVE
+                };
                 let epoch = *OUTPUT_EPOCH.get_or_init(Instant::now);
                 match output_redraw(epoch.elapsed(), gap, self.typed_recently(), self.output_pending.is_some()) {
                     OutputRedraw::Now => {
@@ -343,6 +359,9 @@ impl TerminalView {
                 self.agent_session = None;
                 self.subagents.clear();
             }
+            if before != after {
+                self.process_since = Instant::now();
+            }
             self.process = process;
             cx.emit(TerminalEvent::Changed);
         }
@@ -354,6 +373,29 @@ impl TerminalView {
 
     pub fn is_agent(&self) -> bool {
         agent::is_agent(self.process.as_ref().map(|p| p.name.as_str()))
+    }
+
+    /// 起動時に開き直していて、まだ端末を見せない間か。動いているプログラムが分かるまで待ち、
+    /// エージェントの再開を打った端末は、エージェントが動き出すまで待つ。期限を過ぎたら端末を見せる
+    pub fn is_opening(&self) -> bool {
+        let Some((until, resume)) = self.opening else { return false };
+        if Instant::now() >= until {
+            return false;
+        }
+        match &self.process {
+            None => true,
+            Some(p) => resume && !agent::is_agent(Some(&p.name)),
+        }
+    }
+
+    /// 主の窓の枠に置いたことを控える（窓を描くたびに、置いた端末について呼ぶ）
+    pub fn mark_shown(&self) {
+        self.shown_frame.set(FRAME.load(std::sync::atomic::Ordering::Relaxed));
+    }
+
+    // 今、画面に出ているか。小さいターミナルは別の窓に出すため、出ているものとして扱う
+    fn shown(&self) -> bool {
+        self.quick || self.shown_frame.get() == FRAME.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     pub fn agent_state(&self) -> AgentState {
@@ -413,6 +455,30 @@ impl TerminalView {
     pub fn send_keys(&mut self, text: &str) {
         self.agent.apply(AgentEvent::Input, Instant::now());
         self.terminal.write(text.as_bytes());
+    }
+
+    // 会話の入力欄の文を、打って Enter を押したのと同じように送る。
+    // 複数行は貼り付けとして送る（改行で確定させないため）。Enter は貼り付けを CLI が取り込んだ後に送る
+    pub fn submit_line(&mut self, text: &str, cx: &mut Context<Self>) {
+        let text = text.replace("\r\n", "\n");
+        if !text.is_empty() {
+            let bytes = if text.contains('\n') && self.mode().contains(TermMode::BRACKETED_PASTE) {
+                format!("\x1b[200~{}\x1b[201~", text.replace('\x1b', "")).into_bytes()
+            } else {
+                text.replace('\x1b', "").replace('\n', "\r").into_bytes()
+            };
+            self.write_input(&bytes, cx);
+        }
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(std::time::Duration::from_millis(80)).await;
+            let _ = this.update(cx, |view, cx| view.write_input(b"\r", cx));
+        })
+        .detach();
+    }
+
+    // 会話の入力欄から送るキー（Esc での中断・メニューの選択など）
+    pub fn press(&mut self, bytes: &[u8], cx: &mut Context<Self>) {
+        self.write_input(bytes, cx);
     }
 
     // AI に渡す画面の末尾（最大40行・2,000字）
@@ -592,6 +658,25 @@ impl TerminalView {
         let cursor = grid.cursor.point;
         let row = (cursor.line.0 + offset).max(0) as usize;
         (lines, cols, row)
+    }
+
+    /// 画面の下から探して、needle（小文字で比べる）を含む行の、最初の文字の色。
+    /// 会話の画面で、CLI が出している許可のモードを端末と同じ色で出すため
+    pub fn line_color(&self, needle: &str, theme: &Theme) -> Option<Rgb> {
+        let term = self.terminal.term.lock();
+        let grid = term.grid();
+        let (rows, cols) = (grid.screen_lines(), grid.columns());
+        let offset = grid.display_offset() as i32;
+        for r in (0..rows).rev() {
+            let line = &grid[Line(r as i32 - offset)];
+            let text: String = (0..cols).map(|c| line[Column(c)].c).collect();
+            if !text.to_lowercase().contains(needle) {
+                continue;
+            }
+            let cell = (0..cols).map(|c| &line[Column(c)]).find(|cell| cell.c.is_alphanumeric())?;
+            return Some(resolve_color(cell.fg, term.colors(), theme));
+        }
+        None
     }
 
     pub fn agent_input_box(&self) -> Option<(crate::inputbox::InputBox, Vec<Vec<usize>>)> {
@@ -1665,6 +1750,17 @@ pub fn terminal_paths(paths: &[PathBuf]) -> String {
 // 出力での描き直しの刻み。このアプリのどの窓も前面に無い間は粗くする
 const OUTPUT_REDRAW_GAP: Duration = Duration::from_millis(33);
 const OUTPUT_REDRAW_GAP_INACTIVE: Duration = Duration::from_millis(200);
+// 枠に出していない端末（別のタブ・会話の画面の裏）の刻み。左の一覧の状態が追えれば足りる。
+// 端末の出力は、左の一覧がその端末を読むため窓全体を描き直す。考え中の claude が多いと、出していない端末の出力だけで
+// 窓を毎秒 30 回描き直し、PC 全体の入力が遅れていた
+const OUTPUT_REDRAW_GAP_HIDDEN: Duration = Duration::from_millis(1000);
+// 主の窓を描いた回の番号。枠に置いた端末は、その回の番号を控える。控えが今の回なら、枠に出ている
+static FRAME: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+/// 主の窓を描き始めるときに呼ぶ
+pub(crate) fn next_frame() {
+    FRAME.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
 // 刻みの起点。全部の端末で共通にし、同じフレームで描き直す
 static OUTPUT_EPOCH: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
 // このアプリのどれかの窓が前面にあるか。TerpApp が1秒ごとに書く

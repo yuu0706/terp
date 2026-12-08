@@ -1,5 +1,5 @@
 // 受け口の項目と手動のタスクをタスクの状態へ反映し、画面からの決定を受ける。
-use super::judge::Judgement;
+use super::judge::{Guess, Judgement};
 use super::rules::{self, ManualEntry, Verdict};
 use super::store::{QueueEntry, STATE_VERSION, Source, State, Task, TermEntry, TermExample};
 use super::{Date, Item, iso_to_ts, text, text_of, truthy};
@@ -20,6 +20,14 @@ pub const FIXED_REASON: &str = "work-inboxでfixされた";
 pub const DONE_INFERRED_REASON: &str = "文脈から完了と推した";
 pub const NOT_TASK_REASON: &str = "依頼ではないと判定した";
 const UNFIXED_REASON: &str = "work-inboxでfixが戻された";
+pub const MERGED_REASON: &str = "プルリクエストがマージされた";
+pub const CLOSED_REASON: &str = "プルリクエストが閉じられた";
+const PR_REOPENED_REASON: &str = "プルリクエストが開き直された";
+const REOPENED_REASON: &str = "自動の完了を戻した";
+/// 自動で完了にした時刻。画面の「自動で完了にしたもの」に出し、戻せるようにする。
+pub const AUTO_DONE: &str = "auto_done";
+/// 自動の完了を利用者が戻した印。同じ PR では、開き直されるまで自動で完了にしない。
+const KEEP_OPEN: &str = "keep_open";
 const MANUAL_REASON: &str = "手動のタスク";
 const JUDGE_FAILED_REASON: &str = "AIの判定に失敗したため一覧に入れた";
 const EXCERPT_RADIUS: usize = 30;
@@ -36,11 +44,12 @@ pub fn transition(action: &str, state: &str) -> Option<&'static str> {
         ("dismiss", ACTIVE) => Some(DISMISSED),
         ("dismiss", DONE_SUGGESTED) => Some(ACTIVE),
         ("done", ACTIVE) => Some(DONE),
+        ("reopen", DONE) => Some(ACTIVE),
         _ => None,
     }
 }
 
-const ACTIONS: [&str; 3] = ["approve", "dismiss", "done"];
+const ACTIONS: [&str; 4] = ["approve", "dismiss", "done", "reopen"];
 
 #[derive(Debug, PartialEq)]
 pub enum DecideError {
@@ -171,7 +180,7 @@ pub fn apply_items(state: &mut State, items: &[Item], now: &str, oldest_chat_ts:
     let mut queued: HashSet<String> = state.judge_queue.iter().map(|q| q.item_id.clone()).collect();
     for key in &order {
         let its = &groups[key];
-        let open_items: Vec<&Item> = its.iter().copied().filter(|it| !truthy(it, "fixed_at")).collect();
+        let open_items: Vec<&Item> = its.iter().copied().filter(|it| !truthy(it, "fixed_at") && !closed_pr(it)).collect();
         let newest = latest_ts(its);
         let Some(index) = find(state, key) else {
             let fresh: Vec<&Item> = open_items
@@ -191,6 +200,11 @@ pub fn apply_items(state: &mut State, items: &[Item], now: &str, oldest_chat_ts:
                 None => task.sources.push(source),
             }
         }
+        if its.iter().all(|it| closed_pr(it)) {
+            changed += close_pr(task, its, now);
+            continue;
+        }
+        changed += reopen_pr(task, now);
         let moved = !open_items.is_empty() && ts_key(&newest) > ts_key(task.seen_ts.as_deref().unwrap_or(""));
         changed += follow(task, &open_items, &newest, now);
         let flagged = check_done && std::mem::take(&mut task.needs_check);
@@ -223,6 +237,38 @@ pub fn apply_items(state: &mut State, items: &[Item], now: &str, oldest_chat_ts:
     let fixed: HashSet<String> = items.iter().filter(|it| truthy(it, "fixed_at")).map(|it| text_of(it, "id")).collect();
     state.judge_queue.retain(|q| !fixed.contains(&q.item_id));
     changed
+}
+
+/// work-inbox が閉じた PR に付ける pr_state（merged か closed）。
+fn closed_pr(it: &Item) -> bool {
+    truthy(it, "pr_state")
+}
+
+/// PR が閉じたタスクを、承認を待たずに完了にする。利用者が戻したタスクは閉じない。
+fn close_pr(task: &mut Task, items: &[&Item], now: &str) -> usize {
+    if task.extra.contains_key(KEEP_OPEN) || !matches!(task.state.as_str(), ACTIVE | DONE_SUGGESTED | PROPOSED) {
+        return 0;
+    }
+    let merged = items.iter().any(|it| text(it, "pr_state") == "merged");
+    set_state(task, DONE, if merged { MERGED_REASON } else { CLOSED_REASON }, now);
+    task.decided_at = None;
+    task.extra.insert(AUTO_DONE.into(), now.into());
+    1
+}
+
+/// 閉じた PR が開き直されたら、自動の完了を取り消し、戻した印も外す。
+fn reopen_pr(task: &mut Task, now: &str) -> usize {
+    task.extra.remove(KEEP_OPEN);
+    if task.extra.remove(AUTO_DONE).is_none() || task.state != DONE {
+        return 0;
+    }
+    set_state(task, ACTIVE, PR_REOPENED_REASON, now);
+    1
+}
+
+/// 自動で完了にしたものの一覧に出すか。since より後に自動で完了にしたものに限る。
+pub fn auto_done_since(task: &Task, since: f64) -> bool {
+    task.state == DONE && task.extra.get(AUTO_DONE).and_then(|v| v.as_str()).and_then(iso_to_ts).is_some_and(|t| t >= since)
 }
 
 fn propose_new(state: &mut State, key: &str, open_items: &[&Item], newest: &str, queued: &mut HashSet<String>, now: &str, check_done: bool) -> usize {
@@ -432,15 +478,20 @@ fn excerpt(body: &str, term: &str) -> String {
     format!("{}{}{}", if start > 0 { "…" } else { "" }, chars[start..end].iter().collect::<String>(), if end < chars.len() { "…" } else { "" })
 }
 
-/// AI が意味を推した業務用語を、出てきた文の抜き書きと一緒に記録する。用語集にある用語は記録しない。
-fn record_terms(state: &mut State, item: &Item, terms: &[(String, String)], known: &HashSet<String>, now: &str) {
-    for (term, guess) in terms {
-        let key = glossary::normalize(term);
-        if key.is_empty() || known.contains(&key) {
+/// AI が意味を推した業務用語を、出てきた文の抜き書きと一緒に記録する。用語集にある用語と場面の組は記録しない。
+/// 同じ用語でも場面が違えば、別の行として記録する。
+fn record_terms(state: &mut State, item: &Item, terms: &[Guess], known: &HashSet<String>, now: &str) {
+    for Guess { term, guess, scene } in terms {
+        let norm = glossary::normalize(term);
+        // 場面は、既にある意味と見分けるためのもの。その用語が初めてなら、場面を付けずに記録する
+        let seen = known.iter().chain(state.terms.keys()).any(|k| glossary::is_term(k, &norm));
+        let scene = if seen { scene.as_str() } else { "" };
+        let key = glossary::key(term, scene);
+        if norm.is_empty() || known.contains(&key) {
             continue;
         }
         let entry = state.terms.entry(key).or_insert_with(|| TermEntry {
-            term: term.clone(), guess: guess.clone(), count: 0, examples: Vec::new(), first_seen: now.into(), last_seen: None,
+            term: term.clone(), scene: scene.into(), guess: guess.clone(), count: 0, examples: Vec::new(), first_seen: now.into(), last_seen: None,
         });
         entry.count += 1;
         entry.last_seen = Some(now.into());
@@ -462,6 +513,12 @@ pub fn prune_terms(state: &mut State, known: &HashSet<String>) -> usize {
     let before = state.terms.len();
     state.terms.retain(|k, _| !known.contains(k));
     before - state.terms.len()
+}
+
+/// 確かめる前の用語のうち、入力の文に出てくる分。AI が、推した意味と同じか別かを見分けるために渡す。
+pub fn pending_relevant(state: &State, texts: &[&str]) -> Vec<Guess> {
+    let joined = glossary::normalize(&texts.join(" "));
+    state.terms.values().filter(|t| joined.contains(&glossary::normalize(&t.term))).map(|t| Guess { term: t.term.clone(), guess: t.guess.clone(), scene: t.scene.clone() }).collect()
 }
 
 /// 確かめたい用語を、出てきた回数の多い順に返す。
@@ -577,6 +634,10 @@ pub fn decide(state: &mut State, task_id: &str, action: &str, expected_state: Op
     task.state = target.into();
     task.updated_at = now.into();
     task.decided_at = Some(now.into());
+    if action == "reopen" && task.extra.remove(AUTO_DONE).is_some() {
+        task.reason = REOPENED_REASON.into();
+        task.extra.insert(KEEP_OPEN.into(), true.into());
+    }
     Ok(task.clone())
 }
 
@@ -705,6 +766,64 @@ mod tests {
         assert_eq!(slack_app_url(&with(with(gh("own", 12, false, TS), "team_id", json!("T0123ABCD")), "channel_id", json!("C1"))), None);
     }
 
+    fn closed(it: Item, state: &str) -> Item {
+        with(it, "pr_state", json!(state))
+    }
+
+    #[test]
+    fn 閉じたプルリクエストは承認なしで完了にし理由を分ける() {
+        let mut state = State::default();
+        apply(&mut state, &[gh("own", 12, false, TS), gh("review_requested", 13, false, TS)]);
+        apply(&mut state, &[closed(gh("own", 12, false, TS), "merged"), closed(gh("review_requested", 13, false, TS), "closed")]);
+        let reasons: Vec<(&str, &str)> = state.tasks.iter().map(|t| (t.state.as_str(), t.reason.as_str())).collect();
+        assert_eq!(reasons, [(DONE, MERGED_REASON), (DONE, CLOSED_REASON)]);
+        assert!(state.tasks.iter().all(|t| t.extra.contains_key(AUTO_DONE) && t.decided_at.is_none()));
+        assert!(auto_done_since(&state.tasks[0], iso_to_ts(NOW).unwrap()));
+        assert!(!auto_done_since(&state.tasks[0], iso_to_ts(NOW).unwrap() + 1.0));
+    }
+
+    #[test]
+    fn 閉じたプルリクエストからは新しいタスクを作らない() {
+        let mut state = State::default();
+        apply(&mut state, &[closed(gh("own", 14, false, TS), "merged")]);
+        assert!(state.tasks.is_empty());
+    }
+
+    #[test]
+    fn 自動の完了を戻すと開き直されるまで閉じない() {
+        let mut state = State::default();
+        apply(&mut state, &[gh("own", 15, false, TS)]);
+        apply(&mut state, &[closed(gh("own", 15, false, TS), "closed")]);
+        let task = decide(&mut state, "t1", "reopen", Some(DONE), NOW).unwrap();
+        assert_eq!((task.state.as_str(), task.reason.as_str()), (ACTIVE, REOPENED_REASON));
+        assert!(!task.extra.contains_key(AUTO_DONE));
+        apply(&mut state, &[closed(gh("own", 15, false, TS), "closed")]);
+        assert_eq!(only(&state).state, ACTIVE);
+        apply(&mut state, &[gh("own", 15, false, TS)]);
+        apply(&mut state, &[closed(gh("own", 15, false, TS), "merged")]);
+        assert_eq!((only(&state).state.as_str(), only(&state).reason.as_str()), (DONE, MERGED_REASON));
+    }
+
+    #[test]
+    fn 開き直されたプルリクエストは今動かすものに戻す() {
+        let mut state = State::default();
+        apply(&mut state, &[gh("own", 16, false, TS)]);
+        apply(&mut state, &[closed(gh("own", 16, false, TS), "closed")]);
+        apply(&mut state, &[gh("own", 16, false, TS)]);
+        assert_eq!((only(&state).state.as_str(), only(&state).reason.as_str()), (ACTIVE, PR_REOPENED_REASON));
+        assert!(!only(&state).extra.contains_key(AUTO_DONE));
+    }
+
+    #[test]
+    fn 手で完了にしたタスクは自動の完了の一覧に出さず戻せない() {
+        let mut state = State::default();
+        apply(&mut state, &[gh("own", 17, false, TS)]);
+        decide(&mut state, "t1", "done", None, NOW).unwrap();
+        apply(&mut state, &[closed(gh("own", 17, false, TS), "merged")]);
+        assert_eq!(only(&state).state, DONE);
+        assert!(!auto_done_since(only(&state), 0.0));
+    }
+
     #[test]
     fn vanished_item_is_not_done() {
         let mut state = State::default();
@@ -786,17 +905,49 @@ mod tests {
         let (a, b) = (dm("例のZX-01の件どうなりました", 1), dm("ZX-01とHKの日程は？", 2));
         apply(&mut state, &[a.clone(), b.clone()]);
         let mut ja = judged(true, "状況を返す", "質問", false);
-        ja.terms = vec![("ZX-01".into(), "社内の案件名".into())];
+        ja.terms = vec![Guess::new("ZX-01", "社内の案件名", "初めての場面")];
         let mut jb = judged(true, "日程を返す", "質問", false);
-        jb.terms = vec![("zx-01".into(), "全体の会議".into()), ("HK".into(), "略語".into())];
+        jb.terms = vec![Guess::new("zx-01", "全体の会議", ""), Guess::new("HK", "略語", "")];
         let results: HashMap<String, Judgement> = [(text_of(&a, "id"), ja), (text_of(&b, "id"), jb)].into();
         apply_judgements(&mut state, &results, NOW, 3, &[glossary::normalize("HK")].into());
         let rows = pending_terms(&state);
-        assert_eq!(rows.iter().map(|r| (r.term.as_str(), r.count, r.guess.as_str())).collect::<Vec<_>>(), vec![("ZX-01", 2, "全体の会議")]);
+        // 初めて出た用語に付いた場面は捨てる
+        assert_eq!(rows.iter().map(|r| (r.term.as_str(), r.scene.as_str(), r.count, r.guess.as_str())).collect::<Vec<_>>(), vec![("ZX-01", "", 2, "全体の会議")]);
         assert!(rows[0].examples[0].excerpt.contains("ZX-01の件"));
         assert_eq!(rows[0].examples.len(), 2);
         assert_eq!(prune_terms(&mut state, &["zx-01".to_string()].into()), 1);
         assert!(pending_terms(&state).is_empty());
+    }
+
+    #[test]
+    fn same_term_in_another_scene_is_recorded_as_a_separate_row() {
+        let mut state = State::default();
+        // 会話ごとに1件ずつ判定されるよう、別々の DM にする
+        let other = |body: &str, n: u32| slack_id("dm", body, &format!("slack:example:D000000000{n}:1764720000.000100"));
+        let (a, b, c) = (other("例のZX-01の件どうなりました", 1), other("A社のZX-01はいつですか", 2), other("HKのZX-01は延期です", 3));
+        apply(&mut state, &[a.clone(), b.clone(), c.clone()]);
+        let with = |terms: Vec<Guess>| {
+            let mut j = judged(true, "返す", "質問", false);
+            j.terms = terms;
+            j
+        };
+        let results: HashMap<String, Judgement> = [
+            (text_of(&a, "id"), with(vec![Guess::new("ZX-01", "社内の案件名", "")])),
+            (text_of(&b, "id"), with(vec![Guess::new("ZX-01", "A社との会議", "A社の案件")])),
+            // 用語集にある用語と場面の組は記録せず、同じ用語の別の場面は記録する
+            (text_of(&c, "id"), with(vec![Guess::new("HK", "検証環境", ""), Guess::new("HK", "経費の区分", "経理の話")])),
+        ]
+        .into();
+        apply_judgements(&mut state, &results, NOW, 3, &[glossary::key("HK", "")].into());
+        let mut rows: Vec<(String, u32, &str)> = state.terms.values().map(|r| (glossary::display(&r.term, &r.scene), r.count, r.guess.as_str())).collect();
+        rows.sort();
+        assert_eq!(rows, vec![("HK〔経理の話〕".to_string(), 1, "経費の区分"), ("ZX-01".to_string(), 1, "社内の案件名"), ("ZX-01〔A社の案件〕".to_string(), 1, "A社との会議")]);
+        let pending = pending_relevant(&state, &["zx-01 の件"]);
+        assert_eq!(pending.len(), 2);
+        assert!(pending.contains(&Guess::new("ZX-01", "A社との会議", "A社の案件")));
+        // 場面付きの行に答えても、同じ用語の場面なしの行は残る
+        assert_eq!(prune_terms(&mut state, &[glossary::key("ZX-01", "A社の案件")].into()), 1);
+        assert!(state.terms.contains_key("zx-01") && state.terms.len() == 2);
     }
 
     #[test]

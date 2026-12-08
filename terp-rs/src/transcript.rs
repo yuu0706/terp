@@ -277,7 +277,7 @@ pub fn format_reply(text: &str) -> String {
 
 const EDIT_TOOLS: [&str; 4] = ["Edit", "Write", "MultiEdit", "NotebookEdit"];
 
-fn clip(text: &str, n: usize) -> String {
+pub(crate) fn clip(text: &str, n: usize) -> String {
     let one = text.split_whitespace().collect::<Vec<_>>().join(" ");
     let chars: Vec<char> = one.chars().collect();
     if chars.len() > n { format!("{}…", chars[..n].iter().collect::<String>()) } else { one }
@@ -334,7 +334,7 @@ fn timestamp(row: &Value) -> i64 {
 }
 
 // ISO 8601（2026-11-25T01:02:03.456Z）を秒にする。外部の時刻の部品を足さないため手で読む
-fn chrono_like_parse(t: &str) -> Option<i64> {
+pub(crate) fn chrono_like_parse(t: &str) -> Option<i64> {
     let (date, time) = t.split_once('T')?;
     let mut d = date.split('-').map(|x| x.parse::<i64>().ok());
     let (y, m, day) = (d.next()??, d.next()??, d.next()??);

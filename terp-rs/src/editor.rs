@@ -106,6 +106,9 @@ const MAX_BYTES: u64 = 5 * 1024 * 1024;
 const TAB_WIDTH: usize = TAB;
 const IMAGE_EXTENSIONS: [&str; 9] = ["png", "jpg", "jpeg", "gif", "webp", "bmp", "ico", "svg", "tiff"];
 // Markdown を最後にどちらで見たか。次に開く Markdown もそれで開く
+// 会話の読み物で、初めに描く塊の数と、上の端まで送ったときに足す数
+const CONV_PAGE: usize = 40;
+
 static PREVIEW_PREFERRED: AtomicBool = AtomicBool::new(false);
 // 長い行を折り返すか。最後に選んだほうを次に開くファイルにも使う
 static WRAP_PREFERRED: AtomicBool = AtomicBool::new(false);
@@ -170,6 +173,19 @@ pub struct FileEditor {
     preview_hits: std::rc::Rc<std::cell::RefCell<Vec<(usize, usize, gpui::TextLayout, Bounds<Pixels>)>>>,
     preview_drag: Option<(f32, Point<Pixels>)>,
     preview_drag_task: Option<Task<()>>,
+    // エージェントの会話の読み物。ファイルを持たず、プレビューだけを出し、編集と保存を受け付けない
+    conversation: bool,
+    // 次に描くときに末尾まで送る（会話の読み物が伸びたとき、末尾を見ていたなら追う）
+    stick_bottom: bool,
+    // 会話の読み物の塊（版ごとに分けて読んだもの）と、末尾から描く塊の数。上の端まで送ったら増やす
+    conv_parts: Option<(u64, std::rc::Rc<Vec<(char, Vec<Block>)>>)>,
+    conv_limit: usize,
+    // 前の塊を足した後、それまで先頭だった塊（塊の番号）を上の端に保つ
+    conv_anchor: Option<usize>,
+    // 開いている作業の束（塊の番号）。作業の束は畳んで出し、押したら開く
+    conv_open: std::collections::HashSet<usize>,
+    // 写すのボタンを押したばかりのコードの塊（描いた順の番号）。少しの間「写しました」と出す
+    code_copied: Option<usize>,
     states_cache: Option<(u64, Vec<bool>)>,
     scroll: Point<Pixels>,
     reveal: bool,
@@ -324,6 +340,13 @@ impl FileEditor {
             preview_hits: Default::default(),
             preview_drag: None,
             preview_drag_task: None,
+            conversation: false,
+            stick_bottom: false,
+            conv_parts: None,
+            conv_limit: CONV_PAGE,
+            conv_anchor: None,
+            conv_open: Default::default(),
+            code_copied: None,
             states_cache: None,
             scroll: point(px(0.0), px(0.0)),
             reveal: true,
@@ -342,6 +365,55 @@ impl FileEditor {
         }
     }
 
+    // 会話の読み物。base は相対のパスを開くときの基準（会話の作業場所）
+    pub fn conversation(base: &Path, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let mut editor = Self::open(base.join("会話.md"), None, window, cx);
+        editor.body = Body::Text(TextBuffer::new(""));
+        editor.saved_text = String::new();
+        editor.mtime = None;
+        editor.preview = true;
+        editor.conversation = true;
+        editor.stick_bottom = true;
+        editor._poll = Task::ready(());
+        editor
+    }
+
+    // 会話の読み物を差し替える。末尾を見ていたなら、描いた後も末尾を見せる
+    pub fn set_markdown(&mut self, text: &str, cx: &mut Context<Self>) {
+        let Body::Text(b) = &mut self.body else { return };
+        if b.text() == text {
+            return;
+        }
+        let max = self.preview_scroll.max_offset().y;
+        let at_bottom = max <= px(1.0) || self.preview_scroll.offset().y <= -max + px(24.0);
+        // 伸びただけなら、選んでいる範囲の位置は変わらない。それ以外は選択を外す
+        if !text.starts_with(b.text()) {
+            self.preview_sel = None;
+        }
+        b.reload(text);
+        self.stick_bottom = self.stick_bottom || at_bottom;
+        cx.notify();
+    }
+
+    // 会話の読み物で、前の塊を足す。それまで先頭だった塊の位置を保つ。選んでいる範囲は位置がずれるので外す
+    fn load_more_conversation(&mut self, cx: &mut Context<Self>) {
+        let total = self.conv_parts.as_ref().map(|(_, p)| p.len()).unwrap_or(0);
+        let start = total.saturating_sub(self.conv_limit);
+        if start == 0 || self.conv_anchor.is_some() {
+            return;
+        }
+        self.conv_anchor = Some(start);
+        self.conv_limit += CONV_PAGE;
+        self.preview_sel = None;
+        cx.notify();
+    }
+
+    // 次に描くときに末尾を見せる（会話へ送った直後）
+    pub fn set_markdown_follow(&mut self, cx: &mut Context<Self>) {
+        self.stick_bottom = true;
+        cx.notify();
+    }
+
     pub fn is_dirty(&self) -> bool {
         self.dirty
     }
@@ -351,6 +423,9 @@ impl FileEditor {
     }
 
     pub fn reveal_line(&mut self, line: usize, cx: &mut Context<Self>) {
+        if self.conversation {
+            return;
+        }
         if let Body::Text(b) = &mut self.body {
             let at = b.line_start(line.saturating_sub(1));
             b.move_to(at, false);
@@ -633,6 +708,9 @@ impl FileEditor {
     }
 
     pub fn save(&mut self, cx: &mut Context<Self>) {
+        if self.conversation {
+            return;
+        }
         let Body::Text(b) = &self.body else { return };
         let text = b.file_text();
         match std::fs::write(&self.path, &text) {
@@ -694,6 +772,9 @@ impl FileEditor {
     }
 
     fn set_preview(&mut self, on: bool, cx: &mut Context<Self>) {
+        if self.conversation {
+            return;
+        }
         self.preview = on;
         PREVIEW_PREFERRED.store(on, Ordering::Relaxed);
         cx.notify();
@@ -1131,9 +1212,53 @@ impl FileEditor {
             segments: std::cell::RefCell::new(Vec::new()),
             selection,
             selection_color,
+            font_base: self.conversation.then(|| f32::from(cx.global::<Appearance>().font_size)),
             hits: self.preview_hits.clone(),
+            tools: std::cell::Cell::new(false),
+            tool_verb: std::cell::Cell::new(false),
+            code_copied: self.code_copied,
         };
-        let items: Vec<AnyElement> = blocks.iter().map(|block| div().max_w(px(820.0)).child(render_block(block, &ctx, &mut counter, cx)).into_any_element()).collect();
+        let mut conv_more = 0;
+        let items: Vec<AnyElement> = if self.conversation {
+            if self.conv_parts.as_ref().is_none_or(|(v, _)| *v != version) {
+                self.conv_parts = Some((version, std::rc::Rc::new(conversation_parts(b.text()))));
+            }
+            let parts = self.conv_parts.as_ref().map(|(_, p)| p.clone()).unwrap_or_default();
+            let start = parts.len().saturating_sub(self.conv_limit);
+            conv_more = start;
+            let mut items = Vec::new();
+            if start > 0 {
+                let muted = hsla(cx.global::<Appearance>().chrome.text_muted, 1.0);
+                let hover = hsla(cx.global::<Appearance>().chrome.bg_hover, 1.0);
+                items.push(
+                    div()
+                        .id("conv-more")
+                        .w_full()
+                        .flex()
+                        .justify_center()
+                        .child(
+                            div()
+                                .id("conv-more-button")
+                                .px_3()
+                                .py_1()
+                                .rounded_md()
+                                .text_color(muted)
+                                .hover(move |s| s.bg(hover))
+                                .child(format!("前の発言を読み込む（残り {start} 件）"))
+                                .on_click(cx.listener(|e, _: &ClickEvent, _, cx| e.load_more_conversation(cx))),
+                        )
+                        .into_any_element(),
+                );
+            }
+            items.extend(conversation_items(&parts, start, &self.conv_open, &ctx, &mut counter, cx));
+            if let Some(anchor) = self.conv_anchor.take() {
+                // 足した後も、それまで先頭だった塊を上の端に置く（足した分だけ下へずれる）
+                self.preview_scroll.scroll_to_top_of_item(anchor.saturating_sub(start) + usize::from(start > 0));
+            }
+            items
+        } else {
+            blocks.iter().map(|block| div().max_w(px(820.0)).child(render_block(block, &ctx, &mut counter, cx)).into_any_element()).collect()
+        };
         // 選んだ範囲を写すための、文書の全体の文字（塊の間は改行1つ）
         let mut whole = String::new();
         for (start, text) in ctx.segments.borrow().iter() {
@@ -1143,6 +1268,11 @@ impl FileEditor {
             whole.push_str(text);
         }
         self.preview_text = whole;
+        let ctx_base = ctx.font_base;
+        if self.stick_bottom {
+            self.stick_bottom = false;
+            self.preview_scroll.scroll_to_bottom();
+        }
         div()
             .id("md-preview")
             .on_mouse_down(MouseButton::Left, cx.listener(|e, _: &MouseDownEvent, window, cx| {
@@ -1150,8 +1280,8 @@ impl FileEditor {
                 e.preview_sel = None;
                 cx.notify();
             }))
-            .on_mouse_up(MouseButton::Left, cx.listener(|e, _: &MouseUpEvent, _, _| e.end_preview_drag()))
-            .on_mouse_up_out(MouseButton::Left, cx.listener(|e, _: &MouseUpEvent, _, _| e.end_preview_drag()))
+            .on_mouse_up(MouseButton::Left, cx.listener(|e, _: &MouseUpEvent, _, cx| e.end_preview_drag(cx)))
+            .on_mouse_up_out(MouseButton::Left, cx.listener(|e, _: &MouseUpEvent, _, cx| e.end_preview_drag(cx)))
             // 選んでいる間は、枠の外の指の動きも受ける
             .when(self.preview_selecting, |d| {
                 let editor = cx.entity().downgrade();
@@ -1174,17 +1304,42 @@ impl FileEditor {
             .size_full()
             .overflow_y_scroll()
             .track_scroll(&self.preview_scroll)
-            .flex()
-            .flex_col()
-            .gap_3()
-            .px_6()
-            .py_4()
             .text_color(hsla(cx.global::<Appearance>().chrome.text, 1.0))
-            .children(items)
+            .map(|d| match ctx_base {
+                // 会話の読み物は、窓の幅いっぱいに置く（列の上限は conversation::column_width）
+                // 塊をそのまま送りの箱の子にする（前の塊を足した後に、塊の番号で位置を戻すため）
+                Some(base) => d
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .px_3()
+                    .py_4()
+                    .text_size(px(base))
+                    .line_height(relative(1.45))
+                    .children(items)
+                    // 上の端まで送ったら、前の塊を読み込む
+                    .when(conv_more > 0, |d| {
+                        d.on_scroll(cx.listener(|e, _: &ScrollEvent, _, cx| {
+                            if e.preview_scroll.offset().y >= px(-4.0) {
+                                e.load_more_conversation(cx);
+                            }
+                        }))
+                    }),
+                None => d.flex().flex_col().gap_3().px_6().py_4().children(items),
+            })
             .into_any_element()
     }
 
-    fn end_preview_drag(&mut self) {
+    fn end_preview_drag(&mut self, cx: &mut Context<Self>) {
+        // 会話の読み物は、端末の claude と同じく、選び終えたら写す
+        if self.conversation
+            && self.preview_selecting
+            && let Some((a, b)) = self.preview_sel
+            && let Some(text) = self.preview_text.get(a.min(b)..a.max(b))
+            && !text.trim().is_empty()
+        {
+            cx.write_to_clipboard(ClipboardItem::new_string(text.to_string()));
+        }
         self.preview_selecting = false;
         self.preview_drag = None;
         self.preview_drag_task = None;
@@ -1312,7 +1467,14 @@ struct PreviewCtx {
     segments: std::cell::RefCell<Vec<(usize, String)>>,
     selection: Option<Range<usize>>,
     selection_color: gpui::Hsla,
+    // 会話の読み物の文字の大きさ（端末の文字の大きさ）。見出しとコードをこれに合わせる。None ならファイルのプレビューの固定の寸法
+    font_base: Option<f32>,
     hits: std::rc::Rc<std::cell::RefCell<Vec<(usize, usize, gpui::TextLayout, Bounds<Pixels>)>>>,
+    // 会話の読み物の、道具の呼び出しの塊を描いている間。行の頭の印と動詞に色を付ける
+    tools: std::cell::Cell<bool>,
+    // 次に描く文の頭の語（「読む」「実行」などの動詞）に色を付ける
+    tool_verb: std::cell::Cell<bool>,
+    code_copied: Option<usize>,
 }
 
 // 重なりうる飾りの範囲を、重ならない区切りにして、重なる所は飾りを重ねる
@@ -1385,9 +1547,15 @@ fn inline_element(inline: &Inline, id: usize, ctx: &PreviewCtx, cx: &App) -> Any
     let mut links: Vec<(Range<usize>, String)> = Vec::new();
     for (range, mark) in &inline.spans {
         let style = match mark {
+            Mark::Bold if ctx.font_base.is_some() => HighlightStyle { font_weight: Some(FontWeight::BOLD), color: Some(hsla(a.theme.palette[3], 1.0)), ..Default::default() },
             Mark::Bold => HighlightStyle { font_weight: Some(FontWeight::BOLD), ..Default::default() },
             Mark::Italic => HighlightStyle { font_style: Some(FontStyle::Italic), ..Default::default() },
+            // 会話の読み物では、端末の claude と同じくコードとパスを色の付いた文字で出す
+            Mark::Code if ctx.font_base.is_some() => HighlightStyle { color: Some(hsla(a.theme.palette[12], 1.0)), background_color: Some(code_bg), ..Default::default() },
             Mark::Code => HighlightStyle { background_color: Some(code_bg), ..Default::default() },
+            // 端末の claude と同じく、消した行を赤、足した行を緑で出す
+            Mark::DiffDel => HighlightStyle { color: Some(hsla(a.theme.palette[1], 1.0)), background_color: Some(hsla(a.theme.palette[1], 0.14)), ..Default::default() },
+            Mark::DiffAdd => HighlightStyle { color: Some(hsla(a.theme.palette[2], 1.0)), background_color: Some(hsla(a.theme.palette[2], 0.14)), ..Default::default() },
             Mark::Strike => HighlightStyle { strikethrough: Some(StrikethroughStyle { thickness: px(1.0), color: None }), ..Default::default() },
             Mark::Link(url) => {
                 links.push((range.clone(), url.clone()));
@@ -1395,6 +1563,13 @@ fn inline_element(inline: &Inline, id: usize, ctx: &PreviewCtx, cx: &App) -> Any
             }
         };
         highlights.push((range.clone(), style));
+    }
+    // 道具の呼び出しの行は、頭の動詞（「読む」「実行」など）を太く色付きにする。後ろの対象（パス・コマンド）と見分けやすくするため
+    if ctx.tool_verb.replace(false) {
+        let end = inline.text.find(' ').unwrap_or(inline.text.len());
+        if end > 0 && !inline.spans.iter().any(|(r, _)| r.start < end) {
+            highlights.push((0..end, HighlightStyle { font_weight: Some(FontWeight::SEMIBOLD), color: Some(hsla(a.theme.palette[4], 1.0)), ..Default::default() }));
+        }
     }
     // この塊の文書の中の位置を控え、選んでいる範囲と重なる所を塗る
     let start = ctx.offset.get();
@@ -1472,6 +1647,123 @@ fn inline_element(inline: &Inline, id: usize, ctx: &PreviewCtx, cx: &App) -> Any
         .into_any_element()
 }
 
+// 会話の読み物（conversation.rs の to_markdown）を、区切りの印ごとの塊に分けて読む
+fn conversation_parts(source: &str) -> Vec<(char, Vec<Block>)> {
+    let mut parts: Vec<(char, String)> = Vec::new();
+    for line in source.split_inclusive('\n') {
+        if let Some(rest) = line.strip_prefix(crate::conversation::MARK) {
+            parts.push((rest.chars().next().unwrap_or('A'), String::new()));
+        } else if let Some((_, text)) = parts.last_mut() {
+            text.push_str(line);
+        } else {
+            parts.push(('A', line.to_string()));
+        }
+    }
+    parts.into_iter().map(|(k, t)| (k, crate::markdown::parse(&t))).filter(|(_, b)| !b.is_empty()).collect()
+}
+
+// 塊を描く。利用者の発言は右寄せの吹き出し、その後の返答（地の文・作業・知らせ）は1枚の紙に載せる。
+// 塊ごとに別のエディタにすると、吹き出しをまたいで範囲を選べなくなるため、1つのプレビューの中で描き分ける。
+// 紙は塊ごとの要素の上下の縁を合わせて1枚に見せる。返答ごとに1つの要素へまとめる案は、前の塊を読み足した後に
+// 塊の番号で送りの位置を戻す仕組み（conv_anchor）が使えなくなるため採らない
+fn conversation_items(parts: &[(char, Vec<Block>)], start: usize, open: &std::collections::HashSet<usize>, ctx: &PreviewCtx, counter: &mut usize, cx: &App) -> Vec<AnyElement> {
+    let a = cx.global::<Appearance>();
+    let base = ctx.font_base.unwrap_or(14.0);
+    let width = crate::conversation::column_width(cx);
+    let (muted, bubble, border) = (hsla(a.chrome.text_muted, 1.0), hsla(a.chrome.bg_hover, 1.0), hsla(a.chrome.border, 1.0));
+    let paper = hsla(a.chrome.bg_hover, 0.35);
+    let (green, blue) = (hsla(a.theme.palette[2], 1.0), hsla(a.theme.palette[4], 1.0));
+    let is_user = |i: usize| parts.get(i).is_none_or(|(k, _)| *k == 'U');
+    let mut out = Vec::new();
+    for (i, (kind, blocks)) in parts.iter().enumerate().skip(start) {
+        if *kind == 'U' {
+            let body = div().flex().flex_col().gap_2().children(blocks.iter().map(|b| render_block(b, ctx, counter, cx)).collect::<Vec<_>>());
+            out.push(div().w_full().max_w(width).flex().flex_row().justify_end().pt_4().pb_3().child(div().max_w(relative(0.85)).px_4().py_2().rounded_xl().bg(bubble).child(body)).into_any_element());
+            continue;
+        }
+        // 紙の上の端と下の端（前後が利用者の発言か、読み物の端）
+        let (first, last) = (i == start || is_user(i - 1), is_user(i + 1));
+        let body: AnyElement = match kind {
+            'T' => {
+                // 最後の塊（いま進んでいる作業）は開いて出す
+                let opened = open.contains(&i) || i + 1 == parts.len();
+                let (count, verbs) = tool_summary(blocks);
+                let summary = verbs.iter().map(|(v, n)| format!("{v} {n}")).collect::<Vec<_>>().join(" · ");
+                let editor = ctx.editor.clone();
+                *counter += 1;
+                let head = div()
+                    .id(("conv-tools", i))
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_2()
+                    .px_2()
+                    .py(px(2.0))
+                    .rounded_md()
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(bubble))
+                    .child(div().flex_none().text_color(green).child("●"))
+                    .child(div().flex_none().text_color(blue).font_weight(FontWeight::SEMIBOLD).child(format!("作業 {count} 件")))
+                    .child(div().flex_1().min_w_0().overflow_hidden().text_ellipsis().whitespace_nowrap().text_color(muted).child(summary))
+                    .child(div().flex_none().text_color(muted).child(if opened { "▾" } else { "▸" }))
+                    .on_click(move |_, _, cx| {
+                        if let Some(editor) = editor.upgrade() {
+                            editor.update(cx, |e, cx| {
+                                if !e.conv_open.remove(&i) {
+                                    e.conv_open.insert(i);
+                                }
+                                cx.notify();
+                            });
+                        }
+                    });
+                let mut d = div().flex().flex_col().gap_1().text_size(px(base * 0.86)).text_color(muted).child(head);
+                if opened {
+                    ctx.tools.set(true);
+                    d = d.child(div().pl_2().ml_2().border_l_2().border_color(border).flex().flex_col().gap_2().children(blocks.iter().map(|b| render_block(b, ctx, counter, cx)).collect::<Vec<_>>()));
+                    ctx.tools.set(false);
+                }
+                d.into_any_element()
+            }
+            'N' => div().text_size(px(base * 0.86)).text_color(muted).italic().flex().flex_col().gap_2().children(blocks.iter().map(|b| render_block(b, ctx, counter, cx)).collect::<Vec<_>>()).into_any_element(),
+            _ => div().flex().flex_col().gap_2().children(blocks.iter().map(|b| render_block(b, ctx, counter, cx)).collect::<Vec<_>>()).into_any_element(),
+        };
+        let item = div()
+            .w_full()
+            .max_w(width)
+            .px_4()
+            .bg(paper)
+            .border_color(border)
+            .border_l_1()
+            .border_r_1()
+            .when(first, |d| d.border_t_1().rounded_t_xl().pt_3())
+            .when(!first, |d| d.pt_1())
+            .when(last, |d| d.border_b_1().rounded_b_xl().pb_3())
+            .when(!last, |d| d.pb_1())
+            .child(body);
+        out.push(item.into_any_element());
+    }
+    out
+}
+
+// 作業の束の件数と、動詞（「実行」「読む」など）ごとの件数（出てきた順）
+fn tool_summary(blocks: &[Block]) -> (usize, Vec<(String, usize)>) {
+    let mut verbs: Vec<(String, usize)> = Vec::new();
+    let mut count = 0;
+    for block in blocks {
+        let Block::List { items, .. } = block else { continue };
+        for item in items {
+            count += 1;
+            let Some(Block::Para(inline)) = item.first() else { continue };
+            let verb = inline.text.split(' ').next().unwrap_or("").to_string();
+            match verbs.iter_mut().find(|(v, _)| *v == verb) {
+                Some((_, n)) => *n += 1,
+                None => verbs.push((verb, 1)),
+            }
+        }
+    }
+    (count, verbs)
+}
+
 fn render_block(block: &Block, ctx: &PreviewCtx, counter: &mut usize, cx: &App) -> AnyElement {
     *counter += 1;
     let id = *counter;
@@ -1480,53 +1772,104 @@ fn render_block(block: &Block, ctx: &PreviewCtx, counter: &mut usize, cx: &App) 
     let mono = a.font.family.clone();
     match block {
         Block::Heading(level, inline) => {
-            let size = match level {
-                1 => 26.0,
-                2 => 21.0,
-                3 => 18.0,
-                _ => 15.0,
+            let size = match (ctx.font_base, level) {
+                (Some(base), 1) => base * 1.5,
+                (Some(base), 2) => base * 1.3,
+                (Some(base), 3) => base * 1.15,
+                (Some(base), _) => base,
+                (None, 1) => 26.0,
+                (None, 2) => 21.0,
+                (None, 3) => 18.0,
+                (None, _) => 15.0,
             };
+            // 会話の読み物では、端末の claude の見出しのように色を付けて、地の文と見分けやすくする
+            let color = ctx.font_base.map(|_| hsla(a.theme.palette[if *level <= 2 { 5 } else { 4 }], 1.0));
             div()
                 .text_size(px(size))
                 .font_weight(FontWeight::BOLD)
-                .when(*level <= 2, |d| d.pb_1().border_b_1().border_color(border))
+                .when_some(color, |d, c| d.text_color(c).pl_2().border_l_4().border_color(c).mt_1())
+                .when(*level <= 2 && color.is_none(), |d| d.pb_1().border_b_1().border_color(border))
                 .child(inline_element(inline, id, ctx, cx))
                 .into_any_element()
         }
-        Block::Para(inline) => div().line_height(relative(1.6)).child(inline_element(inline, id, ctx, cx)).into_any_element(),
-        Block::Code(code) => div()
-            .p_3()
-            .rounded_md()
-            .bg(code_bg)
-            .font_family(mono)
-            .text_sm()
-            .child(inline_element(&Inline { text: code.clone(), spans: Vec::new() }, id, ctx, cx))
-            .into_any_element(),
+        Block::Para(inline) => div().line_height(relative(if ctx.font_base.is_some() { 1.45 } else { 1.6 })).child(inline_element(inline, id, ctx, cx)).into_any_element(),
+        Block::Code(code) => {
+            // 右上の写すのアイコンで、範囲を選ばずに塊の全文を写す
+            let copied = ctx.code_copied == Some(id);
+            let (editor, whole) = (ctx.editor.clone(), code.clone());
+            // 写したら少しの間、印を✓に替えて緑にする
+            let (name, color) = if copied { ("check", hsla(a.theme.palette[2], 1.0)) } else { ("copy", muted) };
+            let copy = crate::ui::icon_button(("code-copy", id), name, "コードを写す", color, hsla(a.chrome.bg_hover, 1.0), hsla(a.chrome.text, 1.0))
+                .absolute()
+                .top_1()
+                .right_1()
+                .cursor_pointer()
+                .on_click(move |_, _, cx| {
+                    cx.write_to_clipboard(ClipboardItem::new_string(whole.clone()));
+                    if let Some(editor) = editor.upgrade() {
+                        editor.update(cx, |e, cx| {
+                            e.code_copied = Some(id);
+                            cx.notify();
+                            cx.spawn(async move |this, cx| {
+                                cx.background_executor().timer(std::time::Duration::from_millis(1500)).await;
+                                let _ = this.update(cx, |e, cx| {
+                                    if e.code_copied == Some(id) {
+                                        e.code_copied = None;
+                                        cx.notify();
+                                    }
+                                });
+                            })
+                            .detach();
+                        });
+                    }
+                });
+            div()
+                .relative()
+                .p_3()
+                .pr(px(36.0))
+                .rounded_md()
+                .bg(code_bg)
+                .font_family(mono)
+                .map(|d| match ctx.font_base {
+                    Some(base) => d.text_size(px(base * 0.92)),
+                    None => d.text_sm(),
+                })
+                .child(inline_element(&Inline { text: code.clone(), spans: diff_spans(code, ctx.font_base.is_some()) }, id, ctx, cx))
+                .child(copy)
+                .into_any_element()
+        }
         Block::Quote(blocks) => div()
             .flex()
             .flex_col()
             .gap_2()
             .pl_3()
             .border_l_4()
-            .border_color(border)
+            .border_color(if ctx.font_base.is_some() { hsla(a.theme.palette[6], 0.6) } else { border })
             .text_color(muted)
             .children(blocks.iter().map(|b| render_block(b, ctx, counter, cx)))
             .into_any_element(),
         Block::List { start, items } => {
             let mut list = div().flex().flex_col().gap_1();
+            // 会話の読み物では印に色を付ける。道具の呼び出しは、端末の claude と同じく緑の丸を頭に置く
+            let conv = ctx.font_base.is_some();
+            let tools = conv && ctx.tools.get();
+            let marker_color = if tools { hsla(a.theme.palette[2], 1.0) } else if conv { hsla(a.theme.palette[6], 1.0) } else { muted };
             for (i, item) in items.iter().enumerate() {
                 let marker = match start {
                     Some(n) => format!("{}.", n + i as u64),
+                    None if tools => "●".into(),
                     None => "•".into(),
                 };
+                ctx.tool_verb.set(tools);
                 list = list.child(
                     div()
                         .flex()
                         .flex_row()
                         .gap_2()
-                        .child(div().flex_none().min_w(px(18.0)).text_color(muted).child(marker))
+                        .child(div().flex_none().min_w(px(18.0)).text_color(marker_color).child(marker))
                         .child(div().flex_1().min_w_0().flex().flex_col().gap_1().children(item.iter().map(|b| render_block(b, ctx, counter, cx)))),
                 );
+                ctx.tool_verb.set(false);
             }
             list.into_any_element()
         }
@@ -1635,7 +1978,7 @@ impl EntityInputHandler for FileEditor {
 impl Render for FileEditor {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let chrome = cx.global::<Appearance>().chrome.clone();
-        let header = self.render_header(cx);
+        let header = (!self.conversation).then(|| self.render_header(cx));
         let banner = self.render_banner(cx);
         let search = if self.preview { None } else { self.render_search(cx) };
         let completion = self.render_completion(cx);
@@ -1806,7 +2149,7 @@ impl Render for FileEditor {
                     e.set_preview(on, cx);
                 }
             }))
-            .child(header)
+            .children(header)
             .children(banner)
             .children(search)
             .child(body)
@@ -2100,8 +2443,39 @@ impl gpui::Element for EditorElement {
     }
 }
 
+
+// 会話の読み物のコードの塊が差分（どの行も - か + か「… ほか」で始まる）なら、行ごとの色の印を返す
+fn diff_spans(code: &str, conversation: bool) -> Vec<(Range<usize>, Mark)> {
+    let lines: Vec<&str> = code.split('\n').collect();
+    if !conversation || !lines.iter().all(|l| l.starts_with('-') || l.starts_with('+') || l.starts_with("… ほか")) {
+        return Vec::new();
+    }
+    let mut spans = Vec::new();
+    let mut at = 0;
+    for line in lines {
+        let mark = match line.chars().next() {
+            Some('-') => Some(Mark::DiffDel),
+            Some('+') => Some(Mark::DiffAdd),
+            _ => None,
+        };
+        if let Some(mark) = mark.filter(|_| !line.is_empty()) {
+            spans.push((at..at + line.len(), mark));
+        }
+        at += line.len() + 1;
+    }
+    spans
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn 会話の読み物を区切りの印ごとの塊に分ける() {
+        let parts = super::conversation_parts("\u{1}U\n直して\n\n\u{1}T\n- 実行 `ls`\n- 読む `a.rs`\n- 実行 `pwd`\n\n\u{1}A\n直しました\n");
+        assert_eq!(super::tool_summary(&parts[1].1), (3, vec![("実行".to_string(), 2), ("読む".to_string(), 1)]));
+        assert_eq!(parts.iter().map(|(k, _)| *k).collect::<String>(), "UTA");
+        assert_eq!(super::conversation_parts("\u{1}N\n\n").len(), 0);
+    }
+
     use super::*;
 
     #[test]

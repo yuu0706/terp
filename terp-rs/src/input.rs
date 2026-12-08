@@ -85,10 +85,31 @@ pub enum InputEvent {
     // 端で ←→ を押した（字の中を動けないとき）
     EdgeLeft,
     EdgeRight,
+    // 会話の入力欄で、文でなく画像を写してある状態で貼り付けた（受け手が CLI に画像を取り込ませる）
+    PasteImage,
 }
+
+// 会話の入力欄で、文の代わりに印を置いた添え物。送るときに印を中身へ戻す
+#[derive(Clone)]
+pub enum Attachment {
+    // 長い貼り付け。印は「[貼り付け #1 +12 行]」
+    Text(String),
+    // 画像のファイル（Finder で写した・落とした）。送るときはパスにする（CLI がパスの画像を取り込む）
+    ImagePath(std::path::PathBuf),
+    // 写した画像。貼り付けたときに CLI に取り込ませてあるので、送るときは何も足さない
+    ClipImage(std::sync::Arc<gpui::Image>),
+}
+
+// 長い貼り付けを印にする境目。CLI の「[Pasted text #1 +N lines]」に合わせる
+const PASTE_LINES: usize = 8;
+const PASTE_CHARS: usize = 800;
+
+const IMAGE_EXTENSIONS: [&str; 6] = ["png", "jpg", "jpeg", "gif", "webp", "heic"];
 
 pub struct TextInput {
     focus: FocusHandle,
+    // 印とその中身（会話の入力欄だけが使う）
+    attachments: Vec<(String, Attachment)>,
     content: String,
     placeholder: SharedString,
     selected: Range<usize>,
@@ -101,6 +122,8 @@ pub struct TextInput {
     // 複数行（コミットメッセージなど）。Enter で改行し、⌘Enter で確定する
     multiline: bool,
     min_rows: usize,
+    // 会話の入力欄。複数行だが、Enter で確定し、⇧Enter で改行する
+    chat: bool,
     selecting: bool,
     // 範囲を引いている間の最後のポインターの位置。欄の外で止めていても、そこへ向けて送り続ける
     drag_position: Option<Point<Pixels>>,
@@ -121,6 +144,7 @@ impl TextInput {
         let focus = cx.focus_handle();
         TextInput {
             focus,
+            attachments: Vec::new(),
             content: String::new(),
             placeholder: placeholder.into(),
             selected: 0..0,
@@ -131,6 +155,7 @@ impl TextInput {
             last_line_height: px(18.0),
             multiline: false,
             min_rows: 1,
+            chat: false,
             selecting: false,
             drag_position: None,
             scroll_x: px(0.0),
@@ -146,7 +171,59 @@ impl TextInput {
         self.min_rows = rows.max(1);
     }
 
+    pub fn set_chat(&mut self, rows: usize) {
+        self.set_multiline(rows);
+        self.chat = true;
+    }
+
+    /// 印を中身に戻した文（送る文）
+    pub fn expanded_text(&self) -> String {
+        let mut text = self.content.clone();
+        for (mark, a) in &self.attachments {
+            let value = match a {
+                Attachment::Text(t) => t.clone(),
+                Attachment::ImagePath(p) => crate::terminal_view::escape_path(&p.display().to_string()),
+                Attachment::ClipImage(_) => String::new(),
+            };
+            text = text.replace(mark.as_str(), &value);
+        }
+        text.trim().to_string()
+    }
+
+    /// 欄に印が残っている画像（印, 中身）。入力欄の上に見本を出すため
+    pub fn images(&self) -> Vec<(String, Attachment)> {
+        self.attachments.iter().filter(|(m, a)| !matches!(a, Attachment::Text(_)) && self.content.contains(m.as_str())).cloned().collect()
+    }
+
+    fn next_image_mark(&self) -> String {
+        format!("[画像 #{}]", self.attachments.iter().filter(|(_, a)| !matches!(a, Attachment::Text(_))).count() + 1)
+    }
+
+    /// パスを入れる。画像のファイルは印にする
+    pub fn add_paths(&mut self, paths: &[std::path::PathBuf], cx: &mut Context<Self>) {
+        let mut parts = Vec::new();
+        for p in paths {
+            let image = p.extension().and_then(|e| e.to_str()).is_some_and(|e| IMAGE_EXTENSIONS.contains(&e.to_lowercase().as_str()));
+            if image && self.chat {
+                let mark = self.next_image_mark();
+                self.attachments.push((mark.clone(), Attachment::ImagePath(p.clone())));
+                parts.push(mark);
+            } else {
+                parts.push(crate::terminal_view::escape_path(&p.display().to_string()));
+            }
+        }
+        if parts.is_empty() {
+            return;
+        }
+        let at = self.content.len();
+        let lead = if self.content.is_empty() || self.content.ends_with(char::is_whitespace) { "" } else { " " };
+        self.replace(at..at, &format!("{lead}{} ", parts.join(" ")), cx);
+    }
+
     pub fn set_text(&mut self, text: &str, cx: &mut Context<Self>) {
+        if text.is_empty() {
+            self.attachments.clear();
+        }
         self.content = if self.multiline { text.replace("\r\n", "\n") } else { text.replace(['\n', '\r'], " ") };
         self.selected = self.content.len()..self.content.len();
         self.marked = None;
@@ -431,8 +508,43 @@ impl Render for TextInput {
                 this.move_to(end, cx)
             }))
             .on_action(cx.listener(|this, _: &Paste, _, cx| {
-                if let Some(text) = cx.read_from_clipboard().and_then(|i| i.text()) {
-                    this.replace(this.selected.clone(), &text, cx);
+                let Some(item) = cx.read_from_clipboard() else { return };
+                if let Some(text) = item.text() {
+                    // 会話の入力欄では、長い貼り付けを印にして欄を短く保つ（CLI と同じ）
+                    let lines = text.lines().count();
+                    if this.chat && (lines > PASTE_LINES || text.chars().count() > PASTE_CHARS) {
+                        let n = this.attachments.iter().filter(|(_, a)| matches!(a, Attachment::Text(_))).count() + 1;
+                        let mark = format!("[貼り付け #{n} +{lines} 行]");
+                        this.attachments.push((mark.clone(), Attachment::Text(text)));
+                        this.replace(this.selected.clone(), &mark, cx);
+                    } else {
+                        this.replace(this.selected.clone(), &text, cx);
+                    }
+                    return;
+                }
+                if !this.chat {
+                    return;
+                }
+                // Finder で写したファイルは、端末に落としたときと同じくパスを入れる
+                let paths: Vec<std::path::PathBuf> = item
+                    .entries()
+                    .iter()
+                    .filter_map(|e| match e {
+                        gpui::ClipboardEntry::ExternalPaths(p) => Some(p.paths().to_vec()),
+                        _ => None,
+                    })
+                    .flatten()
+                    .collect();
+                if !paths.is_empty() {
+                    this.add_paths(&paths, cx);
+                } else if let Some(image) = item.entries().iter().find_map(|e| match e {
+                    gpui::ClipboardEntry::Image(i) => Some(i.clone()),
+                    _ => None,
+                }) {
+                    let mark = this.next_image_mark();
+                    this.attachments.push((mark.clone(), Attachment::ClipImage(std::sync::Arc::new(image))));
+                    this.replace(this.selected.clone(), &format!("{mark} "), cx);
+                    cx.emit(InputEvent::PasteImage);
                 }
             }))
             .on_action(cx.listener(|this, _: &Copy, _, cx| {
@@ -447,14 +559,20 @@ impl Render for TextInput {
                 }
             }))
             .on_action(cx.listener(|this, _: &Submit, _, cx| {
-                if this.multiline {
+                if this.multiline && !this.chat {
                     this.replace(this.selected.clone(), "\n", cx);
                 } else {
                     cx.emit(InputEvent::Submit { shift: false })
                 }
             }))
             .on_action(cx.listener(|_, _: &SubmitCommand, _, cx| cx.emit(InputEvent::Submit { shift: false })))
-            .on_action(cx.listener(|_, _: &SubmitShift, _, cx| cx.emit(InputEvent::Submit { shift: true })))
+            .on_action(cx.listener(|this, _: &SubmitShift, _, cx| {
+                if this.chat {
+                    this.replace(this.selected.clone(), "\n", cx);
+                } else {
+                    cx.emit(InputEvent::Submit { shift: true })
+                }
+            }))
             .on_action(cx.listener(|_, _: &Cancel, _, cx| cx.emit(InputEvent::Cancel)))
             .on_action(cx.listener(|_, _: &Up, _, cx| cx.emit(InputEvent::Up)))
             .on_action(cx.listener(|_, _: &Down, _, cx| cx.emit(InputEvent::Down)))
@@ -472,6 +590,97 @@ struct TextElement {
     input: Entity<TextInput>,
 }
 
+/// 高さを決めるときに組んだ行。同じ幅なら描くときにそのまま使う
+pub struct Laid {
+    width: Pixels,
+    lines: Vec<(usize, ShapedLine)>,
+}
+
+/// 欄の文を、見える行ごとの (文の中の始まりの位置, 字形) に組む。wrap があれば、その幅で折り返す
+fn shape_lines(input: &TextInput, wrap: Option<Pixels>, muted: gpui::Hsla, window: &Window) -> Vec<(usize, ShapedLine)> {
+    let style = window.text_style();
+    let empty = input.content.is_empty();
+    let color = if empty { muted } else { style.color };
+    let font_size = style.font_size.to_pixels(window.rem_size());
+    let source: String = if empty { input.placeholder.to_string() } else { input.content.clone() };
+    let mut lines = Vec::new();
+    let mut offset = 0;
+    for text in source.split('\n') {
+        let start = offset;
+        offset += text.len() + 1;
+        let mut runs = Vec::new();
+        let base = TextRun { len: 0, font: style.font(), color, background_color: None, underline: None, strikethrough: None };
+        // 変換中の文字は下線を引く
+        match input.marked.as_ref().filter(|_| !empty) {
+            Some(m) if m.start < start + text.len() && m.end > start => {
+                let a = m.start.max(start) - start;
+                let b = m.end.min(start + text.len()) - start;
+                runs.push(TextRun { len: a, ..base.clone() });
+                runs.push(TextRun { len: b - a, underline: Some(UnderlineStyle { color: Some(color), thickness: px(1.0), wavy: false }), ..base.clone() });
+                runs.push(TextRun { len: text.len() - b, ..base.clone() });
+            }
+            _ => runs.push(TextRun { len: text.len(), ..base.clone() }),
+        }
+        let runs: Vec<TextRun> = runs.into_iter().filter(|r| r.len > 0).collect();
+        let shaped = window.text_system().shape_line(SharedString::from(text.to_string()), font_size, &runs, None);
+        let Some(width) = wrap.filter(|w| shaped.width > *w) else {
+            lines.push((start, shaped));
+            continue;
+        };
+        // 字形の位置から折り返す所を決め、切った断片ごとに組み直す
+        // ShapedLine を切り分ける手段が gpui に無いため。WrappedLine（shape_text）は描けるが、行ごとの位置の引き方が
+        // 欄の他の処理（カーソル・範囲・変換の窓の位置）と合わないため採らない
+        let mut glyphs: Vec<(usize, f32)> = shaped.runs.iter().flat_map(|r| r.glyphs.iter().map(|g| (g.index, f32::from(g.position.x)))).collect();
+        glyphs.sort_by_key(|g| g.0);
+        let starts = wrap_starts(text, &glyphs, f32::from(shaped.width), f32::from(width) - 2.0);
+        for (k, &a) in starts.iter().enumerate() {
+            let b = starts.get(k + 1).copied().unwrap_or(text.len());
+            let piece = slice_runs(&runs, a, b);
+            let shaped = window.text_system().shape_line(SharedString::from(text[a..b].to_string()), font_size, &piece, None);
+            lines.push((start + a, shaped));
+        }
+    }
+    lines
+}
+
+/// 1つの行を幅 width で折り返したときの、各行の始まりの位置（先頭の 0 を含む）。
+/// glyphs は字形の (文の中の位置, 左端の x) を位置の順に並べたもの、total は行全体の幅。
+/// 空白があれば空白の後ろで切り、無ければ（日本語など）字の境目で切る
+fn wrap_starts(text: &str, glyphs: &[(usize, f32)], total: f32, width: f32) -> Vec<usize> {
+    let mut starts = vec![0];
+    let (mut row_start, mut x0) = (0usize, 0f32);
+    let mut space: Option<(usize, f32)> = None;
+    for (k, &(i, x)) in glyphs.iter().enumerate() {
+        let right = glyphs.get(k + 1).map(|g| g.1).unwrap_or(total);
+        if right - x0 > width && i > row_start {
+            let (at, ax) = space.filter(|s| s.0 > row_start && s.0 <= i).unwrap_or((i, x));
+            starts.push(at);
+            (row_start, x0) = (at, ax);
+            space = None;
+        }
+        if text[i..].starts_with(' ')
+            && let Some(&next) = glyphs.get(k + 1)
+        {
+            space = Some(next);
+        }
+    }
+    starts
+}
+
+/// 行全体の書式の並びから、a..b の断片の分を切り出す
+fn slice_runs(runs: &[TextRun], a: usize, b: usize) -> Vec<TextRun> {
+    let mut out = Vec::new();
+    let mut at = 0;
+    for run in runs {
+        let (s, e) = (at.max(a), (at + run.len).min(b));
+        if s < e {
+            out.push(TextRun { len: e - s, ..run.clone() });
+        }
+        at += run.len;
+    }
+    out
+}
+
 pub struct TextPrepaint {
     lines: Vec<(usize, ShapedLine)>,
     cursor: Option<PaintQuad>,
@@ -480,7 +689,7 @@ pub struct TextPrepaint {
 }
 
 impl gpui::Element for TextElement {
-    type RequestLayoutState = ();
+    type RequestLayoutState = Option<Laid>;
     type PrepaintState = TextPrepaint;
 
     fn id(&self) -> Option<ElementId> {
@@ -491,13 +700,25 @@ impl gpui::Element for TextElement {
         None
     }
 
-    fn request_layout(&mut self, _: Option<&GlobalElementId>, _: Option<&gpui::InspectorElementId>, window: &mut Window, cx: &mut App) -> (LayoutId, ()) {
+    fn request_layout(&mut self, _: Option<&GlobalElementId>, _: Option<&gpui::InspectorElementId>, window: &mut Window, cx: &mut App) -> (LayoutId, Option<Laid>) {
+        let muted = hsla(cx.global::<Appearance>().chrome.text_muted, 1.0);
         let input = self.input.read(cx);
-        let rows = if input.multiline { input.content.split('\n').count().max(input.min_rows) } else { 1 };
+        // 複数行の欄は、前に描いた幅で折り返して行の数を決める。幅が変わったときは prepaint で組み直す
+        // 幅の決まる前に高さを決める必要があるため。高さを測る関数（request_measured_layout）に字形の組み立てを渡す案は、
+        // 欄の中身を 'static の閉包へ写すことになり、打つたびに文全体を写すため採らない
+        let laid = match (input.multiline, input.last_bounds) {
+            (true, Some(b)) => Some(Laid { width: b.size.width, lines: shape_lines(input, Some(b.size.width), muted, window) }),
+            _ => None,
+        };
+        let rows = match (&laid, input.multiline) {
+            (Some(l), _) => l.lines.len().max(input.min_rows),
+            (None, true) => input.content.split('\n').count().max(input.min_rows),
+            (None, false) => 1,
+        };
         let mut style = Style::default();
         style.size.width = relative(1.).into();
         style.size.height = (window.line_height() * rows as f32).into();
-        (window.request_layout(style, [], cx), ())
+        (window.request_layout(style, [], cx), laid)
     }
 
     fn prepaint(
@@ -505,39 +726,29 @@ impl gpui::Element for TextElement {
         _: Option<&GlobalElementId>,
         _: Option<&gpui::InspectorElementId>,
         bounds: Bounds<Pixels>,
-        _: &mut (),
+        laid: &mut Option<Laid>,
         window: &mut Window,
         cx: &mut App,
     ) -> TextPrepaint {
         let chrome = cx.global::<Appearance>().chrome.clone();
         let input = self.input.read(cx);
-        let style = window.text_style();
         let empty = input.content.is_empty();
-        let color = if empty { hsla(chrome.text_muted, 1.0) } else { style.color };
-        let font_size = style.font_size.to_pixels(window.rem_size());
         let line_height = window.line_height();
-        let source: String = if empty { input.placeholder.to_string() } else { input.content.clone() };
-        let mut lines = Vec::new();
-        let mut offset = 0;
-        for text in source.split('\n') {
-            let start = offset;
-            offset += text.len() + 1;
-            let mut runs = Vec::new();
-            let base = TextRun { len: 0, font: style.font(), color, background_color: None, underline: None, strikethrough: None };
-            // 変換中の文字は下線を引く
-            match input.marked.as_ref().filter(|_| !empty) {
-                Some(m) if m.start < start + text.len() && m.end > start => {
-                    let a = m.start.max(start) - start;
-                    let b = m.end.min(start + text.len()) - start;
-                    runs.push(TextRun { len: a, ..base.clone() });
-                    runs.push(TextRun { len: b - a, underline: Some(UnderlineStyle { color: Some(color), thickness: px(1.0), wavy: false }), ..base.clone() });
-                    runs.push(TextRun { len: text.len() - b, ..base.clone() });
-                }
-                _ => runs.push(TextRun { len: text.len(), ..base.clone() }),
-            }
-            let runs: Vec<TextRun> = runs.into_iter().filter(|r| r.len > 0).collect();
-            let shaped = window.text_system().shape_line(SharedString::from(text.to_string()), font_size, &runs, None);
-            lines.push((start, shaped));
+        let wrap = input.multiline.then_some(bounds.size.width);
+        // 高さを決めたときの行の数。前に描いた幅が無かった最初の1回は、改行の数で決めている
+        let planned = match laid {
+            Some(l) => l.lines.len(),
+            None => input.content.split('\n').count(),
+        };
+        let lines = match laid.take() {
+            Some(l) if Some(l.width) == wrap => l.lines,
+            _ => shape_lines(input, wrap, hsla(chrome.text_muted, 1.0), window),
+        };
+        // 幅が変わって折り返しの行の数が変わったときだけ、高さを決め直すためにもう一度描く。
+        // 描いた高さと比べる案は、親が欄を縮めて高さが合わないと、毎フレーム描き直し続けて重くなったため採らない
+        if input.multiline && lines.len().max(input.min_rows) != planned.max(input.min_rows) {
+            let entity = self.input.entity_id();
+            window.on_next_frame(move |_, cx| cx.notify(entity));
         }
         let locate = |i: usize| -> (usize, Pixels) {
             if empty {
@@ -583,7 +794,7 @@ impl gpui::Element for TextElement {
         _: Option<&GlobalElementId>,
         _: Option<&gpui::InspectorElementId>,
         bounds: Bounds<Pixels>,
-        _: &mut (),
+        _: &mut Option<Laid>,
         prepaint: &mut TextPrepaint,
         window: &mut Window,
         cx: &mut App,
@@ -634,6 +845,20 @@ impl gpui::Element for TextElement {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn 欄の幅で折り返す() {
+        // 1字 10 の幅で、幅 25 の欄。2字ずつの行になる
+        let text = "あいうえおか";
+        let glyphs: Vec<(usize, f32)> = text.char_indices().enumerate().map(|(k, (i, _))| (i, k as f32 * 10.0)).collect();
+        assert_eq!(super::wrap_starts(text, &glyphs, 60.0, 25.0), vec![0, 6, 12]);
+        // 空白があれば、語の途中でなく空白の後ろで切る
+        let text = "ab cdef";
+        let glyphs: Vec<(usize, f32)> = (0..text.len()).map(|i| (i, i as f32 * 10.0)).collect();
+        assert_eq!(super::wrap_starts(text, &glyphs, 70.0, 45.0), vec![0, 3]);
+        // 収まる行は切らない
+        assert_eq!(super::wrap_starts(text, &glyphs, 70.0, 100.0), vec![0]);
+    }
+
     #[test]
     fn 単語の境目() {
         use unicode_segmentation::UnicodeSegmentation;

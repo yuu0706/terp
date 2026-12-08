@@ -4,7 +4,7 @@
 use super::engine::{self, DecideError};
 use super::glossary::{self, Glossary};
 use super::store::{State, Store, Task, TermEntry};
-use super::{Date, Item, inbox, judge, links, now_iso, now_ts, rules};
+use super::{Date, Item, handoff_link, inbox, judge, linked, links, now_iso, now_ts, rules};
 use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::Mutex;
@@ -19,7 +19,11 @@ pub struct TasksConfig {
     pub inbox_state_dir: PathBuf,
     pub manual_file: PathBuf,
     pub glossary_file: PathBuf,
+    // AI への指示文の差し替えを置く場所（crate::prompts）
+    pub prompts_dir: PathBuf,
     pub links_file: PathBuf,
+    /// 引き継ぎ資料の置き場所（crate::handoff）。読むだけで書き換えない
+    pub handoff_dir: PathBuf,
     pub judge_enabled: bool,
     pub judge_batch_size: usize,
     pub judge_max_wait_sec: f64,
@@ -41,7 +45,9 @@ impl Default for TasksConfig {
             inbox_state_dir: state.join("work-inbox"),
             manual_file: state.join("tasks/manual.md"),
             glossary_file: state.join("jarvis/glossary.md"),
+            prompts_dir: crate::prompts::dir(),
             links_file: state.join("jarvis/links.md"),
+            handoff_dir: crate::handoff::root(),
             judge_enabled: true,
             judge_batch_size: 5,
             judge_max_wait_sec: 600.0,
@@ -81,8 +87,12 @@ pub enum ReadOnly {
 pub struct Snapshot {
     /// 今動かすものと完了の候補
     pub active: Vec<Task>,
+    /// 直近に自動で完了にしたもの（新しい順）。誤りを1操作で戻せるように出す。
+    pub auto_done: Vec<Task>,
     pub terms: Vec<TermEntry>,
     pub status: Status,
+    /// 引き継ぎ資料（保管済みを含む）。行ごとに、つながる資料を出すのに使う
+    pub handoffs: Vec<crate::handoff::Found>,
 }
 
 #[derive(Debug, PartialEq)]
@@ -93,6 +103,8 @@ pub enum ServiceError {
 }
 
 const WRITER_FILE: &str = "writer.pid";
+/// 自動で完了にしたものを画面に残す日数
+const AUTO_DONE_DAYS: f64 = 7.0;
 
 struct Inner {
     state: Option<State>,
@@ -226,6 +238,8 @@ impl Service {
                 }
                 Err(e) => inner.status.manual_error = Some(e.clone()),
             }
+            linked::follow(state, &now);
+            handoff_link::follow(state, &self.handoffs(), &now);
             inner.status.last_poll_at = Some(now.clone());
             let due = engine::judge_due(state, self.cfg.judge_enabled, self.cfg.judge_batch_size, self.cfg.judge_max_wait_sec, now_ts());
             let batch = if due { state.judge_queue.iter().take(self.cfg.judge_batch_size).map(|q| q.item.clone()).collect() } else { Vec::new() };
@@ -241,10 +255,14 @@ impl Service {
         let refs: Vec<&Item> = batch.iter().collect();
         let ids: HashSet<String> = batch.iter().map(|it| super::text_of(it, "id")).collect();
         let texts: Vec<&str> = batch.iter().map(|it| rules::item_text(it)).collect();
-        let relevant = glossary::relevant(&self.inner.lock().unwrap().glossary, &texts);
+        let (relevant, pending) = {
+            let inner = self.inner.lock().unwrap();
+            (glossary::relevant(&inner.glossary, &texts), inner.state.as_ref().map(|s| engine::pending_relevant(s, &texts)).unwrap_or_default())
+        };
         // claude の応答は数十秒かかるため、状態の鍵を持たずに呼ぶ
         let me = load_self_names(&self.cfg.inbox_state_dir.join("self_names.json"));
-        let answered = ask(judge::SYSTEM_PROMPT, &judge::build_input(&refs, Date::today(), &relevant, &me)).and_then(|body| judge::parse_result(&body, &ids));
+        let system = crate::prompts::system_in(&self.cfg.prompts_dir, "task-judge", judge::SYSTEM_PROMPT);
+        let answered = ask(&system, &judge::build_input(&refs, Date::today(), &relevant, &pending, &me)).and_then(|body| judge::parse_result(&body, &ids));
         let mut guard = self.inner.lock().unwrap();
         let inner = &mut *guard;
         let Some(state) = inner.state.as_mut() else {
@@ -257,7 +275,9 @@ impl Service {
         // 今回の分だけに結果を当てる。当てていない残りは、試行の回数を増やさずに列へ戻す
         let (head, rest): (Vec<_>, Vec<_>) = std::mem::take(&mut state.judge_queue).into_iter().partition(|q| ids.contains(&q.item_id));
         state.judge_queue = head;
-        engine::apply_judgements(state, &results, &now_iso(), self.cfg.judge_max_attempts, &inner.glossary.keys().cloned().collect());
+        let now = now_iso();
+        engine::apply_judgements(state, &results, &now, self.cfg.judge_max_attempts, &inner.glossary.keys().cloned().collect());
+        linked::follow(state, &now);
         state.judge_queue.extend(rest);
         inner.status.judge_error = error;
         self.save(inner);
@@ -273,7 +293,10 @@ impl Service {
         let Some(state) = inner.state.as_mut() else {
             return Err(ServiceError::Store(inner.status.store_error.clone().unwrap_or_default()));
         };
-        let task = engine::decide(state, task_id, action, expected, &now_iso()).map_err(ServiceError::Decide)?;
+        let now = now_iso();
+        let task = engine::decide(state, task_id, action, expected, &now).map_err(ServiceError::Decide)?;
+        // 課題の承認に合わせて、その課題を指す会話もすぐに閉じる
+        linked::follow(state, &now);
         self.save(inner);
         match &inner.status.store_error {
             Some(e) => Err(ServiceError::Store(e.clone())),
@@ -282,7 +305,7 @@ impl Service {
     }
 
     /// 画面で入力された用語の意味を用語集に足し、確かめたい用語の一覧から外す。
-    pub fn answer_term(&self, term: &str, meaning: &str) -> Result<(), ServiceError> {
+    pub fn answer_term(&self, term: &str, scene: &str, meaning: &str) -> Result<(), ServiceError> {
         let mut guard = self.inner.lock().unwrap();
         let inner = &mut *guard;
         if inner.status.read_only.is_some() {
@@ -291,9 +314,9 @@ impl Service {
         let Some(state) = inner.state.as_mut() else {
             return Err(ServiceError::Store(inner.status.store_error.clone().unwrap_or_default()));
         };
-        glossary::append(&self.cfg.glossary_file, term, meaning).map_err(ServiceError::Store)?;
-        let key = glossary::normalize(term);
-        inner.glossary.insert(key.clone(), (term.trim().to_string(), meaning.trim().to_string()));
+        glossary::append(&self.cfg.glossary_file, term, meaning, scene).map_err(ServiceError::Store)?;
+        let key = glossary::key(term, scene);
+        inner.glossary.insert(key.clone(), glossary::Entry { term: term.trim().to_string(), meaning: meaning.trim().to_string(), scene: scene.trim().to_string() });
         state.terms.remove(&key);
         self.save(inner);
         match &inner.status.store_error {
@@ -308,6 +331,13 @@ impl Service {
             super::host::HostState::Failed(e) => Some(e.clone()),
             _ => None,
         };
+    }
+
+    /// 引き継ぎ資料を、保管済みも含めて読む。
+    fn handoffs(&self) -> Vec<crate::handoff::Found> {
+        let mut docs = crate::handoff::scan(&self.cfg.handoff_dir, false);
+        docs.extend(crate::handoff::scan(&self.cfg.handoff_dir, true));
+        docs
     }
 
     pub fn snapshot(&self) -> Snapshot {
@@ -331,10 +361,15 @@ impl Service {
                     }
                     task
                 })
-                .collect()
+                .collect::<Vec<Task>>()
         };
+        let since = super::now_ts() - AUTO_DONE_DAYS * 86400.0;
+        let mut auto_done: Vec<Task> = pick(&[engine::DONE]).into_iter().filter(|t| engine::auto_done_since(t, since)).collect();
+        auto_done.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
         Snapshot {
+            handoffs: self.handoffs(),
             active: pick(&[engine::ACTIVE, engine::DONE_SUGGESTED]),
+            auto_done,
             terms: engine::pending_terms(state).into_iter().cloned().collect(),
             status,
         }
@@ -391,7 +426,9 @@ mod tests {
         fake_inbox(&inbox_dir, body.clone());
         let cfg = TasksConfig {
             glossary_file: state_dir.join("glossary.md"),
+            prompts_dir: root.join("prompts"),
             links_file: state_dir.join("links.md"),
+            handoff_dir: root.join("handoff"),
             manual_file: root.join("manual.md"),
             state_dir,
             inbox_state_dir: inbox_dir,
@@ -507,14 +544,19 @@ mod tests {
     #[test]
     fn answered_term_goes_to_the_glossary_and_leaves_the_list() {
         let state = json!({"version": 3, "tasks": [], "judge_queue": [], "next_id": 1,
-            "terms": {"zx-01": {"term": "ZX-01", "guess": "社内の案件名", "count": 2}}}).to_string();
+            "terms": {"zx-01": {"term": "ZX-01", "guess": "社内の案件名", "count": 2},
+                "zx-01\ta社の案件": {"term": "ZX-01", "scene": "A社の案件", "guess": "A社との会議", "count": 1}}}).to_string();
         let b = bench("term", Some(&state));
-        assert_eq!(b.service.snapshot().terms.len(), 1);
-        assert!(matches!(b.service.answer_term("ZX-01", " "), Err(ServiceError::Store(_))));
-        b.service.answer_term("ZX-01", "全社の定例").unwrap();
+        assert_eq!(b.service.snapshot().terms.len(), 2);
+        assert!(matches!(b.service.answer_term("ZX-01", "", " "), Err(ServiceError::Store(_))));
+        b.service.answer_term("ZX-01", "", "全社の定例").unwrap();
+        // 場面なしの行に答えても、同じ用語の場面付きの行は残る
+        assert_eq!(b.service.snapshot().terms.iter().map(|t| t.scene.as_str()).collect::<Vec<_>>(), vec!["A社の案件"]);
+        b.service.answer_term("ZX-01", "A社の案件", "A社との週次の会議").unwrap();
         assert!(b.service.snapshot().terms.is_empty());
         let book = glossary::load(&b.root.join("jarvis/glossary.md")).unwrap();
-        assert_eq!(book["zx-01"].1, "全社の定例");
+        assert_eq!(book["zx-01"].meaning, "全社の定例");
+        assert_eq!(book[&glossary::key("ZX-01", "A社の案件")].meaning, "A社との週次の会議");
         // 次の取得でも、答えた用語は一覧に戻らない
         b.service.poll_once(&no_ai);
         assert!(b.service.snapshot().terms.is_empty());
@@ -662,7 +704,7 @@ mod tests {
     #[ignore]
     fn real_inbox_dry_run() {
         let root = temp_dir("service-real");
-        let cfg = TasksConfig { state_dir: root.join("jarvis"), judge_enabled: false, ..Default::default() };
+        let cfg = TasksConfig { state_dir: root.join("jarvis"), handoff_dir: root.join("handoff"), judge_enabled: false, ..Default::default() };
         let service = Service::new(cfg);
         service.poll_once(&no_ai);
         let snap = service.snapshot();
