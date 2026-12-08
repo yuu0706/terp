@@ -1794,25 +1794,16 @@ fn render_block(block: &Block, ctx: &PreviewCtx, counter: &mut usize, cx: &App) 
         }
         Block::Para(inline) => div().line_height(relative(if ctx.font_base.is_some() { 1.45 } else { 1.6 })).child(inline_element(inline, id, ctx, cx)).into_any_element(),
         Block::Code(code) => {
-            // 右上の「写す」で、範囲を選ばずに塊の全文を写す
+            // 右上の写すのアイコンで、範囲を選ばずに塊の全文を写す
             let copied = ctx.code_copied == Some(id);
             let (editor, whole) = (ctx.editor.clone(), code.clone());
-            let copy = div()
-                .id(("code-copy", id))
+            // 写したら少しの間、印を✓に替えて緑にする
+            let (name, color) = if copied { ("check", hsla(a.theme.palette[2], 1.0)) } else { ("copy", muted) };
+            let copy = crate::ui::icon_button(("code-copy", id), name, "コードを写す", color, hsla(a.chrome.bg_hover, 1.0), hsla(a.chrome.text, 1.0))
                 .absolute()
                 .top_1()
                 .right_1()
-                .px_2()
-                .py(px(1.0))
-                .rounded_md()
-                .bg(hsla(a.chrome.bg, 0.85))
-                .border_1()
-                .border_color(border)
-                .text_xs()
-                .text_color(if copied { hsla(a.theme.palette[2], 1.0) } else { muted })
                 .cursor_pointer()
-                .hover(|s| s.text_color(hsla(a.chrome.text, 1.0)))
-                .child(if copied { "写しました" } else { "写す" })
                 .on_click(move |_, _, cx| {
                     cx.write_to_clipboard(ClipboardItem::new_string(whole.clone()));
                     if let Some(editor) = editor.upgrade() {
@@ -1835,7 +1826,7 @@ fn render_block(block: &Block, ctx: &PreviewCtx, counter: &mut usize, cx: &App) 
             div()
                 .relative()
                 .p_3()
-                .pr(px(56.0))
+                .pr(px(36.0))
                 .rounded_md()
                 .bg(code_bg)
                 .font_family(mono)
