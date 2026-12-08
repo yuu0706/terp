@@ -39,6 +39,7 @@ const CLAUDE: &[(&str, &str)] = &[
     ("copy", "最後の返答を写す"),
     ("rename", "会話の名前を変える"),
     ("branch", "会話を分けて別の方向を試す"),
+    ("fork", "会話を写した別の会話を裏で始める"),
     ("btw", "履歴に残さずに横から聞く"),
     ("fast", "速いモードを切り替える"),
     ("output-style", "出力の型を切り替える"),
@@ -94,10 +95,19 @@ pub fn load(program: &str, config_dir: Option<&Path>, cwd: &Path, home: &Path) -
             }
         }
     }
-    // 同じ名前は先に集めたもの（組み込み・プロジェクト）を残す
-    let mut seen = std::collections::HashSet::new();
-    out.retain(|c| seen.insert(c.name.clone()));
-    out
+    // 同じ名前は1つにまとめ、並びは先に集めたもの（組み込み・プロジェクト）の位置に置く。
+    // 説明は、組み込みと同じ名前のスキル・自作のコマンドがあればそちらにする。CLI は同じ名前なら組み込みより
+    // スキルを動かすため（/tasks で自作の tasks のスキルが動く）。組み込みの説明のまま出す案は、押すと別のものが動くため採らない
+    let builtin_count = builtins.len();
+    let mut merged: Vec<Command> = Vec::new();
+    for (i, c) in out.into_iter().enumerate() {
+        match merged.iter_mut().position(|m| m.name == c.name) {
+            Some(at) if at < builtin_count && i >= builtin_count && !c.description.is_empty() => merged[at].description = c.description,
+            Some(_) => {}
+            None => merged.push(c),
+        }
+    }
+    merged
 }
 
 /// 打った文（先頭の / を除く）に合う候補。名前の頭が合うものを先に、名前の途中に含むものを後に並べる
@@ -235,6 +245,13 @@ mod tests {
         assert_eq!(find("deploy").as_deref(), Some("本番へ出す"));
         assert_eq!(find("frontend:component").as_deref(), Some("部品を作る"));
         assert!(find("clear").is_some());
+        // 組み込みと同じ名前のスキルは、CLI がスキルを動かすため、1つにまとめてスキルの説明を出す
+        std::fs::create_dir_all(config.join("skills/tasks")).unwrap();
+        std::fs::write(config.join("skills/tasks/SKILL.md"), "---\nname: tasks\ndescription: 残りの作業をまとめる\n---\n").unwrap();
+        let all = load("claude", None, &home.join("project"), &home);
+        let tasks: Vec<&Command> = all.iter().filter(|c| c.name == "tasks").collect();
+        assert_eq!(tasks.len(), 1);
+        assert_eq!(tasks[0].description, "残りの作業をまとめる");
         let names: Vec<&str> = matches(&all, "co").iter().map(|c| c.name.as_str()).collect();
         // 頭が合うものが先、途中に含むものが後
         assert_eq!(names.first(), Some(&"compact"));
