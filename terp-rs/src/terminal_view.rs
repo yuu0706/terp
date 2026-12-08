@@ -660,6 +660,25 @@ impl TerminalView {
         (lines, cols, row)
     }
 
+    /// 画面の下から探して、needle（小文字で比べる）を含む行の、最初の文字の色。
+    /// 会話の画面で、CLI が出している許可のモードを端末と同じ色で出すため
+    pub fn line_color(&self, needle: &str, theme: &Theme) -> Option<Rgb> {
+        let term = self.terminal.term.lock();
+        let grid = term.grid();
+        let (rows, cols) = (grid.screen_lines(), grid.columns());
+        let offset = grid.display_offset() as i32;
+        for r in (0..rows).rev() {
+            let line = &grid[Line(r as i32 - offset)];
+            let text: String = (0..cols).map(|c| line[Column(c)].c).collect();
+            if !text.to_lowercase().contains(needle) {
+                continue;
+            }
+            let cell = (0..cols).map(|c| &line[Column(c)]).find(|cell| cell.c.is_alphanumeric())?;
+            return Some(resolve_color(cell.fg, term.colors(), theme));
+        }
+        None
+    }
+
     pub fn agent_input_box(&self) -> Option<(crate::inputbox::InputBox, Vec<Vec<usize>>)> {
         let (lines, cols, row) = self.screen_lines();
         let found = crate::inputbox::find(&lines, cols, row)?;

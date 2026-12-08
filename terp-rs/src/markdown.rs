@@ -16,6 +16,9 @@ pub enum Mark {
     Code,
     Strike,
     Link(String),
+    // 差分の消した行・足した行（会話の読み物の編集の差分）
+    DiffDel,
+    DiffAdd,
 }
 
 #[derive(Clone, Debug, PartialEq)]

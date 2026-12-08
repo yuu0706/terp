@@ -1539,6 +1539,9 @@ fn inline_element(inline: &Inline, id: usize, ctx: &PreviewCtx, cx: &App) -> Any
             // 会話の読み物では、端末の claude と同じくコードとパスを色の付いた文字で出す
             Mark::Code if ctx.font_base.is_some() => HighlightStyle { color: Some(hsla(a.theme.palette[12], 1.0)), background_color: Some(code_bg), ..Default::default() },
             Mark::Code => HighlightStyle { background_color: Some(code_bg), ..Default::default() },
+            // 端末の claude と同じく、消した行を赤、足した行を緑で出す
+            Mark::DiffDel => HighlightStyle { color: Some(hsla(a.theme.palette[1], 1.0)), background_color: Some(hsla(a.theme.palette[1], 0.14)), ..Default::default() },
+            Mark::DiffAdd => HighlightStyle { color: Some(hsla(a.theme.palette[2], 1.0)), background_color: Some(hsla(a.theme.palette[2], 0.14)), ..Default::default() },
             Mark::Strike => HighlightStyle { strikethrough: Some(StrikethroughStyle { thickness: px(1.0), color: None }), ..Default::default() },
             Mark::Link(url) => {
                 links.push((range.clone(), url.clone()));
@@ -1694,7 +1697,7 @@ fn render_block(block: &Block, ctx: &PreviewCtx, counter: &mut usize, cx: &App) 
                 Some(base) => d.text_size(px(base * 0.92)),
                 None => d.text_sm(),
             })
-            .child(inline_element(&Inline { text: code.clone(), spans: Vec::new() }, id, ctx, cx))
+            .child(inline_element(&Inline { text: code.clone(), spans: diff_spans(code, ctx.font_base.is_some()) }, id, ctx, cx))
             .into_any_element(),
         Block::Quote(blocks) => div()
             .flex()
@@ -2292,6 +2295,29 @@ impl gpui::Element for EditorElement {
             }
         });
     }
+}
+
+
+// 会話の読み物のコードの塊が差分（どの行も - か + か「… ほか」で始まる）なら、行ごとの色の印を返す
+fn diff_spans(code: &str, conversation: bool) -> Vec<(Range<usize>, Mark)> {
+    let lines: Vec<&str> = code.split('\n').collect();
+    if !conversation || !lines.iter().all(|l| l.starts_with('-') || l.starts_with('+') || l.starts_with("… ほか")) {
+        return Vec::new();
+    }
+    let mut spans = Vec::new();
+    let mut at = 0;
+    for line in lines {
+        let mark = match line.chars().next() {
+            Some('-') => Some(Mark::DiffDel),
+            Some('+') => Some(Mark::DiffAdd),
+            _ => None,
+        };
+        if let Some(mark) = mark.filter(|_| !line.is_empty()) {
+            spans.push((at..at + line.len(), mark));
+        }
+        at += line.len() + 1;
+    }
+    spans
 }
 
 #[cfg(test)]

@@ -115,6 +115,8 @@ impl TerpApp {
             InputEvent::EdgeRight => app.move_overview(1, 0, cx),
             InputEvent::Changed => app.keep_overview_selection(cx),
             InputEvent::Tab { back } => app.cycle_overview_tab(if *back { -1 } else { 1 }, cx),
+            // 画像の貼り付けは会話の入力欄だけが出す
+            InputEvent::PasteImage => {}
         });
         let refresh = cx.spawn_in(window, async move |this, cx| {
             loop {

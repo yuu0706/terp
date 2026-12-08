@@ -85,6 +85,8 @@ pub enum InputEvent {
     // 端で ←→ を押した（字の中を動けないとき）
     EdgeLeft,
     EdgeRight,
+    // 会話の入力欄で、文でなく画像を写してある状態で貼り付けた（受け手が CLI に画像を取り込ませる）
+    PasteImage,
 }
 
 pub struct TextInput {
@@ -439,8 +441,28 @@ impl Render for TextInput {
                 this.move_to(end, cx)
             }))
             .on_action(cx.listener(|this, _: &Paste, _, cx| {
-                if let Some(text) = cx.read_from_clipboard().and_then(|i| i.text()) {
+                let Some(item) = cx.read_from_clipboard() else { return };
+                if let Some(text) = item.text() {
                     this.replace(this.selected.clone(), &text, cx);
+                    return;
+                }
+                if !this.chat {
+                    return;
+                }
+                // Finder で写したファイルは、端末に落としたときと同じくパスを入れる
+                let paths: Vec<std::path::PathBuf> = item
+                    .entries()
+                    .iter()
+                    .filter_map(|e| match e {
+                        gpui::ClipboardEntry::ExternalPaths(p) => Some(p.paths().to_vec()),
+                        _ => None,
+                    })
+                    .flatten()
+                    .collect();
+                if !paths.is_empty() {
+                    this.replace(this.selected.clone(), &crate::terminal_view::terminal_paths(&paths), cx);
+                } else if item.entries().iter().any(|e| matches!(e, gpui::ClipboardEntry::Image(_))) {
+                    cx.emit(InputEvent::PasteImage);
                 }
             }))
             .on_action(cx.listener(|this, _: &Copy, _, cx| {

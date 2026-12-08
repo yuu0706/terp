@@ -42,10 +42,16 @@ pub struct ConversationView {
     menu: Option<Menu>,
     // CLI の今のモード（「accept edits on」など。⇧Tab で切り替わる）。普段のモードは None
     mode: Option<String>,
+    // モードの文字の色（端末で CLI が塗っている色）
+    mode_color: Option<crate::config::Rgb>,
     // / で始めたときのコマンドの候補（打ち始めに読む）・選んでいる候補・Esc で閉じたか
     commands: Vec<crate::slash::Command>,
     suggest_at: usize,
     suggest_closed: bool,
+    // CLI に取り込ませた画像の数（送ると一緒に届く）
+    images: usize,
+    // CLI の入力の履歴（history.jsonl）を ↑ の履歴に足したか
+    history_loaded: bool,
     _subscriptions: Vec<Subscription>,
     _poll: Task<()>,
 }
@@ -76,14 +82,17 @@ impl ConversationView {
             }),
             // 端末は出力のたびに知らせるため、この画面に出すもの（状態・活動・プログラム）が変わったときだけ描き直す
             cx.observe(&terminal, |view: &mut Self, terminal, cx| {
+                let theme = cx.global::<Appearance>().theme.clone();
                 let t = terminal.read(cx);
                 let shown = (t.agent.text(std::time::Instant::now()), t.activity.clone(), t.process.as_ref().map(|p| p.name.clone()), t.is_agent());
                 let screen = if t.is_agent() { t.screen_text() } else { String::new() };
                 let (menu, mode) = (menu_of(&screen), mode_of(&screen));
-                if view.shown_state.as_ref() != Some(&shown) || view.menu != menu || view.mode != mode {
+                let mode_color = mode.as_ref().and_then(|_| t.line_color("shift+tab", &theme));
+                if view.shown_state.as_ref() != Some(&shown) || view.menu != menu || view.mode != mode || view.mode_color != mode_color {
                     view.shown_state = Some(shown);
                     view.menu = menu;
                     view.mode = mode;
+                    view.mode_color = mode_color;
                     cx.notify();
                 }
             }),
@@ -110,9 +119,12 @@ impl ConversationView {
             pulse: true,
             menu: None,
             mode: None,
+            mode_color: None,
             commands: Vec::new(),
             suggest_at: 0,
             suggest_closed: false,
+            images: 0,
+            history_loaded: false,
             _subscriptions: subscriptions,
             _poll: poll,
         }
@@ -194,7 +206,22 @@ impl ConversationView {
 
     // 文を端末へ送る。メニューを出すコマンドなら、入力欄が消えるので見回りが端末の表示に戻す
     pub fn send(&mut self, text: String, cx: &mut Context<Self>) {
-        self.terminal.update(cx, |t, cx| t.submit_line(&text, cx));
+        // ! で始まる文は、CLI のシェルのモードで打つ。! は打ち込みとして送らないとモードが切り替わらないため、
+        // ! だけを先に打ち、CLI がモードを替えてから残りを送る
+        match text.strip_prefix('!').filter(|rest| !rest.trim().is_empty()) {
+            Some(rest) => {
+                let rest = rest.to_string();
+                self.terminal.update(cx, |t, cx| t.press(b"!", cx));
+                let terminal = self.terminal.clone();
+                cx.spawn(async move |_, cx| {
+                    cx.background_executor().timer(Duration::from_millis(120)).await;
+                    let _ = terminal.update(cx, |t, cx| t.submit_line(&rest, cx));
+                })
+                .detach();
+            }
+            None => self.terminal.update(cx, |t, cx| t.submit_line(&text, cx)),
+        }
+        self.images = 0;
         if !text.trim().is_empty() {
             self.sent.retain(|s| s != &text);
             self.sent.push(text.clone());
@@ -223,6 +250,26 @@ impl ConversationView {
 
     fn on_input(&mut self, event: InputEvent, cx: &mut Context<Self>) {
         let text = self.input.read(cx).text().to_string();
+        // 画像の貼り付けは、端末で Ctrl+V を押したのと同じにする（CLI が写しの画像を取り込む）
+        if let InputEvent::PasteImage = event {
+            self.terminal.update(cx, |t, cx| t.press(b"\x16", cx));
+            self.images += 1;
+            cx.notify();
+            return;
+        }
+        // 履歴を初めてたどるときに、CLI の入力の履歴（この作業場所の分）を前に足す。端末の ↑ と同じものをたどれるように
+        if matches!(event, InputEvent::Up) && !self.history_loaded && (text.is_empty() || self.sent_at.is_some()) {
+            self.history_loaded = true;
+            let t = self.terminal.read(cx);
+            let config = t.agent_session.as_ref().and_then(|s| s.config_dir.clone()).unwrap_or_else(|| crate::config::home_dir().join(".claude"));
+            let mut past = cli_history(&config.join("history.jsonl"), &t.cwd());
+            past.retain(|p| !self.sent.contains(p));
+            if let Some(at) = self.sent_at.as_mut() {
+                *at += past.len();
+            }
+            past.append(&mut self.sent);
+            self.sent = past;
+        }
         if let InputEvent::Changed = event {
             if text == "/" {
                 self.load_commands(cx);
@@ -268,6 +315,9 @@ impl ConversationView {
                 InputEvent::Up if text.is_empty() => Some(b"\x1b[A".to_vec()),
                 InputEvent::Down if text.is_empty() => Some(b"\x1b[B".to_vec()),
                 InputEvent::Tab { back: false } if text.is_empty() => Some(b"\t".to_vec()),
+                // 問いが複数ある質問は、←→ で問いを替える
+                InputEvent::EdgeLeft if text.is_empty() => Some(b"\x1b[D".to_vec()),
+                InputEvent::EdgeRight if text.is_empty() => Some(b"\x1b[C".to_vec()),
                 // 数字を1つ打ったら、その番号の選択肢を選ぶ
                 InputEvent::Changed if menu.options.iter().any(|o| o.key == text.trim()) => {
                     self.input.update(cx, |i, cx| i.set_text("", cx));
@@ -395,7 +445,12 @@ impl Render for ConversationView {
                     .px_2()
                     .py(px(1.0))
                     .rounded_md()
-                    .text_color(if self.mode.is_some() { accent } else { muted })
+                    // 端末で CLI が塗っている色にそろえる（編集を自動で許可は紫、計画は青緑など）
+                    .text_color(match (&self.mode, self.mode_color) {
+                        (Some(_), Some(c)) => hsla(c, 1.0),
+                        (Some(_), None) => accent,
+                        _ => muted,
+                    })
                     .hover(move |s| s.bg(hover).text_color(text))
                     .child(format!("{}（⇧Tab）", self.mode.clone().unwrap_or_else(|| "通常のモード".into())))
                     .tooltip(|_, cx| crate::tooltip::text("モードを切り替える", cx))
@@ -465,7 +520,15 @@ impl Render for ConversationView {
                         .when(option.selected, |d| d.bg(hover))
                         .hover(move |s| s.bg(hover))
                         .child(div().flex_none().text_color(accent).child(format!("{}.", option.key)))
-                        .child(div().flex_1().min_w_0().child(option.label.clone()))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .flex()
+                                .flex_col()
+                                .child(option.label.clone())
+                                .children(option.detail.iter().map(|d| div().text_size(px(base * 0.86)).text_color(muted).child(d.clone()))),
+                        )
                         .on_click(cx.listener(move |view, _: &ClickEvent, window, cx| {
                             view.terminal.update(cx, |t, cx| t.press(key.as_bytes(), cx));
                             view.focus(window, cx);
@@ -475,6 +538,17 @@ impl Render for ConversationView {
             card.child(div().text_size(px(base * 0.86)).text_color(muted).child(
                 std::iter::once("数字・クリック・↑↓ と Enter で選ぶ · Esc で取り消す".to_string()).chain(menu.hint.iter().cloned()).collect::<Vec<_>>().join(" · "),
             ))
+        });
+        let images = (self.images > 0).then(|| {
+            div()
+                .flex()
+                .flex_row()
+                .gap_2()
+                .px_3()
+                .text_size(px(base * 0.86))
+                .text_color(muted)
+                .child(crate::ui::icon("file", base * 0.9, muted))
+                .child(format!("画像 {} 枚を添えています（送ると一緒に届きます）", self.images))
         });
         let suggestions = self.suggestions(cx);
         let suggest_at = self.suggest_at.min(suggestions.len().saturating_sub(1));
@@ -519,7 +593,7 @@ impl Render for ConversationView {
             // 地の色は外側の面が塗る。ここでも塗ると半透明が二重になる
             .child(body)
             .child(div().flex_none().flex().flex_col().items_center().px_6().pt_2().pb_3().child(
-                div().w_full().max_w(width).flex().flex_col().gap_1().children(menu).children(suggest).children(thinking).child(field).child(footer),
+                div().w_full().max_w(width).flex().flex_col().gap_1().children(menu).children(suggest).children(thinking).children(images).child(field).child(footer),
             ))
     }
 }
@@ -581,6 +655,8 @@ pub struct MenuOption {
     pub label: String,
     // CLI の印（❯）が付いている、Enter で選ばれる項目
     pub selected: bool,
+    // 選択肢の下の説明の行（質問の選択肢の説明など）
+    pub detail: Vec<String>,
 }
 
 /// 画面の下に出ている選択肢を読み取る。番号付きの選択肢が読み取れないメニューは None（端末に戻して操作させる）
@@ -598,14 +674,26 @@ pub fn menu_of(screen: &str) -> Option<Menu> {
     let from = end.saturating_sub(40);
     // 最後に出てくる「1.」から、番号が1つずつ増える行を選択肢とする
     let first = (from..=end).rev().find(|&i| NUMBERED.captures(lines[i]).is_some_and(|c| &c[2] == "1"))?;
-    let mut options = Vec::new();
+    let mut options: Vec<MenuOption> = Vec::new();
     let mut last = first;
+    let mut details: Vec<String> = Vec::new();
     for (i, line) in lines.iter().enumerate().take(end + 1).skip(first) {
-        let Some(c) = NUMBERED.captures(line) else { continue };
+        let Some(c) = NUMBERED.captures(line) else {
+            // 選択肢の下に字下げして続く説明は、その選択肢に添える
+            let text = clean(line);
+            if !text.is_empty() && !RULE.is_match(line) && line.starts_with("    ") {
+                details.push(text);
+            }
+            continue;
+        };
         if c[2].parse::<usize>().ok() != Some(options.len() + 1) {
             break;
         }
-        options.push(MenuOption { key: c[2].to_string(), label: c[3].trim().to_string(), selected: c.get(1).is_some() });
+        if let Some(prev) = options.last_mut() {
+            prev.detail = std::mem::take(&mut details);
+        }
+        details.clear();
+        options.push(MenuOption { key: c[2].to_string(), label: c[3].trim().to_string(), selected: c.get(1).is_some(), detail: Vec::new() });
         last = i;
     }
     // 問いは、選択肢の上の横線の下から
@@ -613,6 +701,25 @@ pub fn menu_of(screen: &str) -> Option<Menu> {
     let question = lines[top..first].iter().map(|l| clean(l)).filter(|l| !l.is_empty()).collect();
     let hint = lines[last + 1..=end].iter().filter(|l| !RULE.is_match(l)).map(|l| clean(l)).filter(|l| !l.is_empty()).collect();
     Some(Menu { question, options, hint })
+}
+
+/// CLI の入力の履歴（history.jsonl）のうち、作業場所が cwd のもの。古い順
+fn cli_history(file: &std::path::Path, cwd: &std::path::Path) -> Vec<String> {
+    let Ok(text) = std::fs::read_to_string(file) else { return Vec::new() };
+    let cwd = cwd.to_string_lossy();
+    let mut out: Vec<String> = Vec::new();
+    for line in text.lines() {
+        let Ok(row) = serde_json::from_str::<Value>(line) else { continue };
+        if row.get("project").and_then(Value::as_str) != Some(cwd.as_ref()) {
+            continue;
+        }
+        if let Some(d) = row.get("display").and_then(Value::as_str).filter(|d| !d.trim().is_empty()) {
+            out.retain(|x| x != d);
+            out.push(d.to_string());
+        }
+    }
+    let keep = out.len().saturating_sub(200);
+    out.split_off(keep)
 }
 
 /// CLI の下の帯から、今のモードを読む（claude の「⏵⏵ accept edits on (shift+tab to cycle)」など）。
@@ -794,15 +901,17 @@ fn wanted(row: &Value, kind: Kind) -> bool {
         Kind::Claude => match ty {
             Some("assistant") => true,
             Some("attachment") => queued_prompt(row).is_some(),
+            Some("system") => matches!(row.get("subtype").and_then(Value::as_str), Some("local_command" | "informational" | "away_summary")),
+            // 道具の結果は読まない。ただし、利用者の答え（質問・計画・許可の拒否）は端末に出るため読む
             Some("user") => match row.pointer("/message/content") {
-                Some(Value::Array(blocks)) => blocks.iter().any(|b| b.get("type").and_then(Value::as_str) != Some("tool_result")),
+                Some(Value::Array(blocks)) => blocks.iter().any(|b| b.get("type").and_then(Value::as_str) != Some("tool_result") || user_answer(b).is_some()),
                 _ => true,
             },
             _ => false,
         },
         Kind::Codex => {
             ty == Some("response_item") && !matches!(row.pointer("/payload/type").and_then(Value::as_str), Some("function_call_output" | "custom_tool_call_output" | "reasoning"))
-                || ty == Some("event_msg") && row.pointer("/payload/type").and_then(Value::as_str) == Some("patch_apply_begin")
+                || ty == Some("event_msg") && matches!(row.pointer("/payload/type").and_then(Value::as_str), Some("patch_apply_begin" | "turn_aborted"))
         }
     }
 }
@@ -917,6 +1026,17 @@ impl Doc {
         self.tools.push(item);
     }
 
+    // 道具の呼び出しに添える塊（差分など）。直前の呼び出しの下に置く
+    fn block(&mut self, text: &str) {
+        if text.trim().is_empty() {
+            return;
+        }
+        self.flush_tools();
+        self.open(Part::Tools);
+        self.out.push_str(text.trim());
+        self.out.push_str("\n\n");
+    }
+
     fn flush_tools(&mut self) {
         if self.tools.is_empty() {
             return;
@@ -985,9 +1105,44 @@ pub fn to_markdown(rows: &[Value], kind: Kind, cut: bool) -> String {
 
 fn claude_user_text(doc: &mut Doc, text: &str, time: &str) {
     let text = text.trim();
-    if text.is_empty() || text.starts_with("<system-reminder>") || text.starts_with("<local-command-caveat>") {
+    // 利用者が打っていない差し込み（指示・ブラウザの手引き）は出さない
+    if text.is_empty() || ["<system-reminder>", "<local-command-caveat>", "<browser_instruction>"].iter().any(|t| text.starts_with(t)) {
         return;
     }
+    // 裏の作業の知らせ。端末では1行の知らせとして出る
+    if text.starts_with("<task-notification>") {
+        let what = tag(text, "summary").or_else(|| tag(text, "status")).unwrap_or("").trim();
+        doc.note(&format!("裏の作業の知らせ：{}", transcript::clip(what, 120)));
+        return;
+    }
+    // ! で打ったシェルのコマンドと、その出力
+    if let Some(command) = tag(text, "bash-input") {
+        doc.speak(Speaker::User, "あなた", time);
+        doc.text(&format!("`! {}`", command.trim().replace('`', "'")));
+        return;
+    }
+    if text.starts_with("<bash-stdout>") || text.starts_with("<bash-stderr>") {
+        let out = [tag(text, "bash-stdout"), tag(text, "bash-stderr")].into_iter().flatten().map(strip_ansi).collect::<Vec<_>>().join("\n");
+        if !out.trim().is_empty() {
+            doc.text(&format!("```\n{}\n```", out.trim().replace("```", "'''")));
+        }
+        return;
+    }
+    // IDE で選んだ範囲・開いたファイル。端末では「⧉ Selected …」の1行で出る
+    if text.starts_with("<ide_") {
+        let first = text.lines().next().unwrap_or("").trim_start_matches(|c| c != '>').trim_start_matches('>');
+        doc.note(&format!("IDE：{}", transcript::clip(first, 120)));
+        return;
+    }
+    // 貼り付けた文の囲みを外す
+    let unwrapped;
+    let text = if text.contains("<pasted_content") {
+        static PASTED: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| regex::Regex::new(r"</?pasted_content[^>]*>").unwrap());
+        unwrapped = PASTED.replace_all(text, "").trim().to_string();
+        unwrapped.as_str()
+    } else {
+        text
+    };
     if let Some(command) = tag(text, "command-name") {
         let args = tag(text, "command-args").unwrap_or("").trim();
         doc.speak(Speaker::User, "あなた", time);
@@ -1009,6 +1164,35 @@ fn claude_user_text(doc: &mut Doc, text: &str, time: &str) {
     doc.text(text);
 }
 
+// 道具の結果のうち、利用者の答え（質問への答え・計画の承認・許可の拒否）。端末に出る形の文にする
+fn user_answer(block: &Value) -> Option<Answer> {
+    if block.get("type").and_then(Value::as_str) != Some("tool_result") {
+        return None;
+    }
+    let text = match block.get("content") {
+        Some(Value::String(s)) => s.clone(),
+        Some(Value::Array(items)) => items.iter().filter_map(|i| i.get("text").and_then(Value::as_str)).collect::<Vec<_>>().join("\n"),
+        _ => return None,
+    };
+    if text.starts_with("User has answered your question") {
+        static PAIR: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| regex::Regex::new(r#""([^"]*)"="([^"]*)""#).unwrap());
+        let pairs: Vec<String> = PAIR.captures_iter(&text).map(|c| format!("{} → **{}**", c[1].trim(), c[2].trim())).collect();
+        return Some(Answer::Said(if pairs.is_empty() { text } else { pairs.join("\n\n") }));
+    }
+    if text.starts_with("User has approved your plan") || text.starts_with("User approved Claude's plan") {
+        return Some(Answer::Note("計画を承認しました".into()));
+    }
+    if text.starts_with("The user doesn't want to proceed") || text.starts_with("The user doesn't want to take this action") {
+        return Some(Answer::Note("許可しませんでした".into()));
+    }
+    None
+}
+
+enum Answer {
+    Said(String),
+    Note(String),
+}
+
 // 考え中に送った文。claude は user の行でなく、添え物（attachment の queued_command）として記録する
 fn queued_prompt(row: &Value) -> Option<&str> {
     let a = row.get("attachment")?;
@@ -1016,6 +1200,56 @@ fn queued_prompt(row: &Value) -> Option<&str> {
         return None;
     }
     a.get("typed").and_then(Value::as_str).or_else(|| a.get("prompt").and_then(Value::as_str))
+}
+
+// 端末で道具の呼び出しの下に出る中身。編集は差分、質問は問いと選択肢、計画は計画の全文
+fn tool_detail(doc: &mut Doc, name: &str, input: &Value) {
+    let s = |k: &str| input.get(k).and_then(Value::as_str).unwrap_or("");
+    match name {
+        "Edit" => doc.block(&diff_block(s("old_string"), s("new_string"))),
+        "MultiEdit" => {
+            for e in input.get("edits").and_then(Value::as_array).into_iter().flatten() {
+                let g = |k: &str| e.get(k).and_then(Value::as_str).unwrap_or("");
+                doc.block(&diff_block(g("old_string"), g("new_string")));
+            }
+        }
+        "Write" => doc.block(&diff_block("", s("content"))),
+        "ExitPlanMode" if !s("plan").trim().is_empty() => {
+            doc.speak(Speaker::Agent, agent_label(Kind::Claude), "");
+            doc.text(&format!("**計画**\n\n{}", s("plan")));
+        }
+        "AskUserQuestion" => {
+            let mut out = String::new();
+            for q in input.get("questions").and_then(Value::as_array).into_iter().flatten() {
+                let _ = writeln!(out, "**{}**\n", q.get("question").and_then(Value::as_str).unwrap_or(""));
+                for (i, o) in q.get("options").and_then(Value::as_array).into_iter().flatten().enumerate() {
+                    let label = o.get("label").and_then(Value::as_str).unwrap_or("");
+                    let desc = o.get("description").and_then(Value::as_str).unwrap_or("");
+                    let _ = writeln!(out, "{}. {label}{}", i + 1, if desc.is_empty() { String::new() } else { format!(" — {desc}") });
+                }
+                out.push('\n');
+            }
+            if !out.trim().is_empty() {
+                doc.speak(Speaker::Agent, agent_label(Kind::Claude), "");
+                doc.text(&out);
+            }
+        }
+        _ => {}
+    }
+}
+
+// 端末と同じく、消した行を -、足した行を + で並べる。長い差分は頭だけ出す
+fn diff_block(old: &str, new: &str) -> String {
+    const MAX: usize = 24;
+    let lines: Vec<String> = old.lines().map(|l| format!("-{l}")).chain(new.lines().map(|l| format!("+{l}"))).collect();
+    if lines.is_empty() {
+        return String::new();
+    }
+    let mut body = lines.iter().take(MAX).cloned().collect::<Vec<_>>().join("\n").replace("```", "'''");
+    if lines.len() > MAX {
+        let _ = write!(body, "\n… ほか {} 行", lines.len() - MAX);
+    }
+    format!("```diff\n{body}\n```")
 }
 
 fn claude_row(doc: &mut Doc, row: &Value) {
@@ -1026,6 +1260,14 @@ fn claude_row(doc: &mut Doc, row: &Value) {
     let time = local_time(row);
     let content = row.get("message").and_then(|m| m.get("content"));
     match row.get("type").and_then(Value::as_str) {
+        Some("system") => {
+            let text = row.get("content").and_then(Value::as_str).unwrap_or("");
+            match row.get("subtype").and_then(Value::as_str) {
+                Some("local_command") => claude_user_text(doc, text, &time),
+                Some("away_summary") => doc.note(&format!("まとめ：{}", text.trim_end_matches("(disable recaps in /config)").trim())),
+                _ => doc.note(text),
+            }
+        }
         Some("attachment") => {
             if let Some(text) = queued_prompt(row) {
                 claude_user_text(doc, text, &time);
@@ -1040,6 +1282,16 @@ fn claude_row(doc: &mut Doc, row: &Value) {
                 Some(Value::String(t)) => claude_user_text(doc, t, &time),
                 Some(Value::Array(blocks)) => {
                     for b in blocks {
+                        if let Some(answer) = user_answer(b) {
+                            match answer {
+                                Answer::Said(text) => {
+                                    doc.speak(Speaker::User, "あなた", &time);
+                                    doc.text(&text);
+                                }
+                                Answer::Note(text) => doc.note(&text),
+                            }
+                            continue;
+                        }
                         match b.get("type").and_then(Value::as_str) {
                             Some("text") => claude_user_text(doc, b.get("text").and_then(Value::as_str).unwrap_or(""), &time),
                             Some("image") => {
@@ -1051,6 +1303,14 @@ fn claude_row(doc: &mut Doc, row: &Value) {
                     }
                 }
                 _ => {}
+            }
+        }
+        // 使用の上限などの誤り。端末では返答でなく知らせとして出る
+        Some("assistant") if flag("isApiErrorMessage") => {
+            for b in content.and_then(Value::as_array).into_iter().flatten() {
+                if let Some(t) = b.get("text").and_then(Value::as_str) {
+                    doc.note(&format!("エラー：{t}"));
+                }
             }
         }
         Some("assistant") => {
@@ -1066,7 +1326,9 @@ fn claude_row(doc: &mut Doc, row: &Value) {
                     Some("tool_use") => {
                         doc.speak(Speaker::Agent, agent_label(Kind::Claude), &time);
                         let name = b.get("name").and_then(Value::as_str).unwrap_or("");
-                        doc.tool(&transcript::describe_tool(name, b.get("input").unwrap_or(&Value::Null)));
+                        let input = b.get("input").unwrap_or(&Value::Null);
+                        doc.tool(&transcript::describe_tool(name, input));
+                        tool_detail(doc, name, input);
                     }
                     _ => {}
                 }
@@ -1081,6 +1343,11 @@ const CODEX_INJECTED: [&str; 6] = ["<environment_context", "<user_instructions",
 
 fn codex_row(doc: &mut Doc, row: &Value) {
     if row.get("type").and_then(Value::as_str) != Some("response_item") {
+        // 中断。端末では「Conversation interrupted」の知らせとして出る
+        if row.get("type").and_then(Value::as_str) == Some("event_msg") && row.pointer("/payload/type").and_then(Value::as_str) == Some("turn_aborted") {
+            doc.note("中断しました");
+            return;
+        }
         if row.get("type").and_then(Value::as_str) == Some("event_msg") && row.pointer("/payload/type").and_then(Value::as_str) == Some("patch_apply_begin") {
             doc.speak(Speaker::Agent, agent_label(Kind::Codex), &local_time(row));
             doc.tool(&transcript::activity_of(std::slice::from_ref(row), Kind::Codex).text);
@@ -1146,6 +1413,16 @@ mod tests {
         let text = super::to_markdown(&rows, crate::transcript::Kind::Claude, false);
         assert!(text.contains("途中で足した依頼"), "{text}");
         assert!(!text.contains("task-notification"), "{text}");
+    }
+
+    #[test]
+    fn 質問の選択肢の説明を添える() {
+        let screen = "────\n ☐ 置き場所\n\nどこに作りますか？\n\n❯ 1. 中に足す\n     既存の部品を使う\n  2. 別に作る\n     新しく作る\n  3. Type something.\n\nEnter to select · ↑/↓ to navigate · Esc to cancel\n";
+        let menu = super::menu_of(screen).expect("選択肢");
+        assert_eq!(menu.options[0].detail, vec!["既存の部品を使う"]);
+        assert_eq!(menu.options[1].detail, vec!["新しく作る"]);
+        assert_eq!(menu.options.len(), 3);
+        assert_eq!(menu.question, vec!["☐ 置き場所", "どこに作りますか？"]);
     }
 
     #[test]
