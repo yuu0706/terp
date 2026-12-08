@@ -166,7 +166,8 @@ pub const SELF_EDIT_PROMPT: &str = "あなたは、このリポジトリのア�
      最初にリポジトリ直下の CLAUDE.md を読み、その決まりに従う。\n\
      守ること: この作業場所の外のファイルを書き換えない。git の commit・push はしない（Jarvis が行う）。アプリを起動しない。\n\
      直したら terp-rs で cargo test を通し、警告を残さない。\n\
-     終えたら、最後の行に「件名: 」に続けて、変更を表すコミットの件名を日本語30字以内で書く。";
+     終えたら、最後の行に「件名: 」に続けて、変更を表すコミットの件名を日本語30字以内で書く。\n\
+     件名には、依頼に出てくる案件・顧客・社内の作業の名前を書かず、Jarvis の機能の言葉で書く（このリポジトリは公開している）。";
 
 /// claude に渡す依頼の文。依頼の本文は差し替えの文の中に埋め込まず、末尾に足す。
 /// 埋め込みの印（{request} など）を差し替えの文に求めると、書き忘れたときに依頼が渡らなくなるため。
@@ -178,10 +179,12 @@ fn prompt_with(instructions: &str, request: &str) -> String {
     format!("{instructions}\n\n依頼:\n{request}")
 }
 
-/// claude の返答の最後の「件名:」の行を読む。無ければ依頼の先頭を使う。
-pub fn subject_of(reply: &str, request: &str) -> String {
+/// claude の返答の最後の「件名:」の行を読む。無ければ依頼の番号だけの件名にする。
+/// 依頼の文を件名や本文に使う案は、依頼に業務の話がそのまま入りやすく、公開のリポジトリの履歴に載るため採らない。
+/// どの依頼のコミットかは、手元の改修の記録（history_path）に依頼の文と一緒に残る
+pub fn subject_of(reply: &str, id: &str) -> String {
     let found = reply.lines().rev().map(str::trim).find_map(|l| l.strip_prefix("件名:").or_else(|| l.strip_prefix("件名：")).map(str::trim)).filter(|s| !s.is_empty());
-    let text = found.map(str::to_string).unwrap_or_else(|| request.lines().next().unwrap_or("").trim().to_string());
+    let text = found.map(str::to_string).unwrap_or_else(|| format!("Jarvis の改修（依頼 {id}）"));
     let text = text.trim_matches(|c| "`「」\"".contains(c)).trim();
     text.chars().take(50).collect()
 }
@@ -254,9 +257,9 @@ pub fn execute(job: &Job, progress: &dyn Fn(Step)) -> Result<(String, String), S
     progress(Step::Testing);
     run(&job.worktree.join("terp-rs"), "cargo", &["test", "--quiet"], BUILD_TIMEOUT)?;
 
-    let subject = subject_of(text, &job.request);
+    let subject = subject_of(text, &job.id);
     git(&job.worktree, &["add", "-A"])?;
-    git(&job.worktree, &["commit", "-q", "-m", &subject, "-m", &format!("依頼: {}", job.request)])?;
+    git(&job.worktree, &["commit", "-q", "-m", &subject])?;
     // 1件ずつ行うため、jarvis/live はこの依頼の起点のまま。早送りで進める
     git(&repo, &["merge-base", "--is-ancestor", LIVE, &branch]).map_err(|_| format!("{LIVE} が改修の間に動いたため、取り込みませんでした"))?;
     git(&repo, &["branch", "-f", LIVE, &branch])?;
@@ -284,10 +287,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn subject_comes_from_the_last_subject_line_or_the_request() {
-        assert_eq!(subject_of("直しました。\n件名: タスクの文字を大きくする\n", "依頼"), "タスクの文字を大きくする");
-        assert_eq!(subject_of("件名：「ボタンを足す」", "依頼"), "ボタンを足す");
-        assert_eq!(subject_of("報告だけ", "用語の欄を広げて\n詳しく"), "用語の欄を広げて");
+    fn subject_comes_from_the_last_subject_line_or_the_request_number() {
+        assert_eq!(subject_of("直しました。\n件名: タスクの文字を大きくする\n", "1796612068"), "タスクの文字を大きくする");
+        assert_eq!(subject_of("件名：「ボタンを足す」", "1796612068"), "ボタンを足す");
+        // 件名が無くても、依頼の文は件名に使わない
+        assert_eq!(subject_of("報告だけ", "1796612068"), "Jarvis の改修（依頼 1796612068）");
         let text = prompt_with(SELF_EDIT_PROMPT, "文字を大きく");
         assert!(text.contains("CLAUDE.md") && text.ends_with("依頼:\n文字を大きく"));
         assert!(prompt_with("差し替えた指示", "文字を大きく").starts_with("差し替えた指示\n\n依頼:"));
