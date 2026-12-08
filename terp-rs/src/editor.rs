@@ -106,6 +106,9 @@ const MAX_BYTES: u64 = 5 * 1024 * 1024;
 const TAB_WIDTH: usize = TAB;
 const IMAGE_EXTENSIONS: [&str; 9] = ["png", "jpg", "jpeg", "gif", "webp", "bmp", "ico", "svg", "tiff"];
 // Markdown を最後にどちらで見たか。次に開く Markdown もそれで開く
+// 会話の読み物で、初めに描く塊の数と、上の端まで送ったときに足す数
+const CONV_PAGE: usize = 40;
+
 static PREVIEW_PREFERRED: AtomicBool = AtomicBool::new(false);
 // 長い行を折り返すか。最後に選んだほうを次に開くファイルにも使う
 static WRAP_PREFERRED: AtomicBool = AtomicBool::new(false);
@@ -174,6 +177,11 @@ pub struct FileEditor {
     conversation: bool,
     // 次に描くときに末尾まで送る（会話の読み物が伸びたとき、末尾を見ていたなら追う）
     stick_bottom: bool,
+    // 会話の読み物の塊（版ごとに分けて読んだもの）と、末尾から描く塊の数。上の端まで送ったら増やす
+    conv_parts: Option<(u64, std::rc::Rc<Vec<(char, Vec<Block>)>>)>,
+    conv_limit: usize,
+    // 前の塊を足した後、それまで先頭だった塊（塊の番号）を上の端に保つ
+    conv_anchor: Option<usize>,
     states_cache: Option<(u64, Vec<bool>)>,
     scroll: Point<Pixels>,
     reveal: bool,
@@ -330,6 +338,9 @@ impl FileEditor {
             preview_drag_task: None,
             conversation: false,
             stick_bottom: false,
+            conv_parts: None,
+            conv_limit: CONV_PAGE,
+            conv_anchor: None,
             states_cache: None,
             scroll: point(px(0.0), px(0.0)),
             reveal: true,
@@ -375,6 +386,19 @@ impl FileEditor {
         }
         b.reload(text);
         self.stick_bottom = self.stick_bottom || at_bottom;
+        cx.notify();
+    }
+
+    // 会話の読み物で、前の塊を足す。それまで先頭だった塊の位置を保つ。選んでいる範囲は位置がずれるので外す
+    fn load_more_conversation(&mut self, cx: &mut Context<Self>) {
+        let total = self.conv_parts.as_ref().map(|(_, p)| p.len()).unwrap_or(0);
+        let start = total.saturating_sub(self.conv_limit);
+        if start == 0 || self.conv_anchor.is_some() {
+            return;
+        }
+        self.conv_anchor = Some(start);
+        self.conv_limit += CONV_PAGE;
+        self.preview_sel = None;
         cx.notify();
     }
 
@@ -1185,9 +1209,44 @@ impl FileEditor {
             font_base: self.conversation.then(|| f32::from(cx.global::<Appearance>().font_size)),
             hits: self.preview_hits.clone(),
         };
+        let mut conv_more = 0;
         let items: Vec<AnyElement> = if self.conversation {
-            let source = b.text().to_string();
-            conversation_items(&source, &ctx, &mut counter, cx)
+            if self.conv_parts.as_ref().is_none_or(|(v, _)| *v != version) {
+                self.conv_parts = Some((version, std::rc::Rc::new(conversation_parts(b.text()))));
+            }
+            let parts = self.conv_parts.as_ref().map(|(_, p)| p.clone()).unwrap_or_default();
+            let start = parts.len().saturating_sub(self.conv_limit);
+            conv_more = start;
+            let mut items = Vec::new();
+            if start > 0 {
+                let muted = hsla(cx.global::<Appearance>().chrome.text_muted, 1.0);
+                let hover = hsla(cx.global::<Appearance>().chrome.bg_hover, 1.0);
+                items.push(
+                    div()
+                        .id("conv-more")
+                        .w_full()
+                        .flex()
+                        .justify_center()
+                        .child(
+                            div()
+                                .id("conv-more-button")
+                                .px_3()
+                                .py_1()
+                                .rounded_md()
+                                .text_color(muted)
+                                .hover(move |s| s.bg(hover))
+                                .child(format!("前の発言を読み込む（残り {start} 件）"))
+                                .on_click(cx.listener(|e, _: &ClickEvent, _, cx| e.load_more_conversation(cx))),
+                        )
+                        .into_any_element(),
+                );
+            }
+            items.extend(conversation_items(&parts[start..], &ctx, &mut counter, cx));
+            if let Some(anchor) = self.conv_anchor.take() {
+                // 足した後も、それまで先頭だった塊を上の端に置く（足した分だけ下へずれる）
+                self.preview_scroll.scroll_to_top_of_item(anchor.saturating_sub(start) + usize::from(start > 0));
+            }
+            items
         } else {
             blocks.iter().map(|block| div().max_w(px(820.0)).child(render_block(block, &ctx, &mut counter, cx)).into_any_element()).collect()
         };
@@ -1239,9 +1298,25 @@ impl FileEditor {
             .text_color(hsla(cx.global::<Appearance>().chrome.text, 1.0))
             .map(|d| match ctx_base {
                 // 会話の読み物は、読みやすい幅の列を中央に置く（1行の幅は日本語で約45字）
-                Some(base) => d.flex().flex_col().items_center().px_6().py_4().text_size(px(base)).line_height(relative(1.7)).child(
-                    div().w_full().max_w(crate::ui::size("conversationWidth", base * 46.0, cx)).flex().flex_col().gap_4().children(items),
-                ),
+                // 塊をそのまま送りの箱の子にする（前の塊を足した後に、塊の番号で位置を戻すため）
+                Some(base) => d
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .gap_4()
+                    .px_6()
+                    .py_4()
+                    .text_size(px(base))
+                    .line_height(relative(1.7))
+                    .children(items)
+                    // 上の端まで送ったら、前の塊を読み込む
+                    .when(conv_more > 0, |d| {
+                        d.on_scroll(cx.listener(|e, _: &ScrollEvent, _, cx| {
+                            if e.preview_scroll.offset().y >= px(-4.0) {
+                                e.load_more_conversation(cx);
+                            }
+                        }))
+                    }),
                 None => d.flex().flex_col().gap_3().px_6().py_4().children(items),
             })
             .into_any_element()
@@ -1548,13 +1623,8 @@ fn inline_element(inline: &Inline, id: usize, ctx: &PreviewCtx, cx: &App) -> Any
         .into_any_element()
 }
 
-// 会話の読み物（conversation.rs の to_markdown）を、区切りの印ごとに描く。
-// 利用者の発言は右寄せの吹き出し、返答は地の文、道具の呼び出しと知らせは小さく薄くする。
-// 塊ごとに別のエディタにすると、吹き出しをまたいで範囲を選べなくなるため、1つのプレビューの中で描き分ける
-fn conversation_items(source: &str, ctx: &PreviewCtx, counter: &mut usize, cx: &App) -> Vec<AnyElement> {
-    let a = cx.global::<Appearance>();
-    let base = ctx.font_base.unwrap_or(14.0);
-    let (muted, bubble) = (hsla(a.chrome.text_muted, 1.0), hsla(a.chrome.bg_hover, 1.0));
+// 会話の読み物（conversation.rs の to_markdown）を、区切りの印ごとの塊に分けて読む
+fn conversation_parts(source: &str) -> Vec<(char, Vec<Block>)> {
     let mut parts: Vec<(char, String)> = Vec::new();
     for line in source.split_inclusive('\n') {
         if let Some(rest) = line.strip_prefix(crate::conversation::MARK) {
@@ -1565,20 +1635,26 @@ fn conversation_items(source: &str, ctx: &PreviewCtx, counter: &mut usize, cx: &
             parts.push(('A', line.to_string()));
         }
     }
+    parts.into_iter().map(|(k, t)| (k, crate::markdown::parse(&t))).filter(|(_, b)| !b.is_empty()).collect()
+}
+
+// 塊を描く。利用者の発言は右寄せの吹き出し、返答は地の文、道具の呼び出しと知らせは小さく薄くする。
+// 塊ごとに別のエディタにすると、吹き出しをまたいで範囲を選べなくなるため、1つのプレビューの中で描き分ける
+fn conversation_items(parts: &[(char, Vec<Block>)], ctx: &PreviewCtx, counter: &mut usize, cx: &App) -> Vec<AnyElement> {
+    let a = cx.global::<Appearance>();
+    let base = ctx.font_base.unwrap_or(14.0);
+    let width = crate::ui::size("conversationWidth", base * 46.0, cx);
+    let (muted, bubble) = (hsla(a.chrome.text_muted, 1.0), hsla(a.chrome.bg_hover, 1.0));
     let mut out = Vec::new();
-    for (kind, text) in parts {
-        let blocks = crate::markdown::parse(&text);
-        if blocks.is_empty() {
-            continue;
-        }
+    for (kind, blocks) in parts {
         let body = div().flex().flex_col().gap_3().children(blocks.iter().map(|b| render_block(b, ctx, counter, cx)).collect::<Vec<_>>());
         let item = match kind {
-            'U' => div().w_full().flex().flex_row().justify_end().pt_2().child(div().max_w(relative(0.85)).px_4().py_2().rounded_xl().bg(bubble).child(body)),
-            'T' => div().w_full().text_size(px(base * 0.86)).text_color(muted).child(body),
-            'N' => div().w_full().text_size(px(base * 0.86)).text_color(muted).italic().child(body),
-            _ => div().w_full().child(body),
+            'U' => div().flex().flex_row().justify_end().pt_2().child(div().max_w(relative(0.85)).px_4().py_2().rounded_xl().bg(bubble).child(body)),
+            'T' => div().text_size(px(base * 0.86)).text_color(muted).child(body),
+            'N' => div().text_size(px(base * 0.86)).text_color(muted).italic().child(body),
+            _ => div().child(body),
         };
-        out.push(item.into_any_element());
+        out.push(item.w_full().max_w(width).into_any_element());
     }
     out
 }
@@ -2220,6 +2296,13 @@ impl gpui::Element for EditorElement {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn 会話の読み物を区切りの印ごとの塊に分ける() {
+        let parts = super::conversation_parts("\u{1}U\n直して\n\n\u{1}T\n- 実行 `ls`\n\n\u{1}A\n直しました\n");
+        assert_eq!(parts.iter().map(|(k, _)| *k).collect::<String>(), "UTA");
+        assert_eq!(super::conversation_parts("\u{1}N\n\n").len(), 0);
+    }
+
     use super::*;
 
     #[test]
