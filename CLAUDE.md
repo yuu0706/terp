@@ -23,6 +23,7 @@ scripts/bundle.sh                         # 作って /Applications/Jarvis.app �
 - 利用者の使っている Jarvis を終了・再起動しない。新しい版への入れ替えは、Jarvis が利用者の不在を見て自分で行う。
 - 試験で利用者の設定（`~/.config/terp/`）と状態（`~/.local/state/jarvis/`）を書き換えない。試験は一時フォルダを使う。
 - push しない。
+- push の前の点検は `.githooks/pre-push` が行う（`git config core.hooksPath .githooks` で有効にする）。送るコミットの差分の追加行と説明文を、gitleaks と手元の語の一覧（`git config guard.denyWords`、既定は `~/.config/git-guard/deny-words.txt`）で照らす。語の一覧はリポジトリに入れない。
 
 ## ファイルの役割
 

@@ -1,0 +1,67 @@
+#!/usr/bin/env bash
+# push の前に、送るコミットの差分の追加行と説明文を点検し、秘密か、手元の一覧にある語が含まれていれば止める。
+# このリポジトリは公開しているため、コミットした経路（手作業・Claude・Jarvis の改修）に関係なく、公開の直前で止める。
+# 語の一覧は公開できないため、リポジトリの外のファイル（git config guard.denyWords、既定は ~/.config/git-guard/deny-words.txt）から読む。
+# 有効にする: git config core.hooksPath .githooks
+set -u
+
+words_file=$(git config guard.denyWords || true)
+words_file=${words_file:-$HOME/.config/git-guard/deny-words.txt}
+words_file=${words_file/#\~/$HOME}
+
+# 点検ができないときは通さない（点検をしないまま公開しないため）
+if [ ! -r "$words_file" ]; then
+  echo "pre-push: 語の一覧 $words_file を読めないため、push を止めました。" >&2
+  echo "一覧を置くか、git config guard.denyWords で場所を指定してください。" >&2
+  exit 1
+fi
+if ! command -v gitleaks >/dev/null 2>&1; then
+  echo "pre-push: gitleaks が無いため、秘密の点検ができず push を止めました。brew install gitleaks で入れてください。" >&2
+  exit 1
+fi
+
+zero=0000000000000000000000000000000000000000
+found=0
+while read -r local_ref local_sha remote_ref remote_sha; do
+  [ "$local_sha" = "$zero" ] && continue # ブランチの削除は点検しない
+  if [ "$remote_sha" = "$zero" ]; then
+    range=$(git rev-list "$local_sha" --not --remotes | tail -n 1)
+    [ -z "$range" ] && continue
+    range="$range^..$local_sha"
+    git rev-parse -q --verify "${range%%..*}" >/dev/null || range=$local_sha
+  else
+    range="$remote_sha..$local_sha"
+  fi
+  [ -z "$(git rev-list "$range")" ] && continue
+
+  # 説明文と、差分の追加行（消した行は公開しても新たには漏れない）
+  text=$(git log --format='%H%n%B' "$range"; git log -p --format='%H' "$range" | grep '^+' | grep -v '^+++')
+  while IFS= read -r word || [ -n "$word" ]; do
+    word=${word%%#*}
+    word=$(printf '%s' "$word" | sed 's/[[:space:]]*$//; s/^[[:space:]]*//')
+    [ -z "$word" ] && continue
+    if printf '%s' "$text" | grep -qiF -- "$word"; then
+      commits=$(git log --format='%h %s' "$range" -i -F --grep="$word"; git log --format='%h %s' "$range" -i -F -G"$word")
+      echo "pre-push: 一覧の語（先頭: ${word:0:2}…）が、$remote_ref へ送るコミットに含まれます。" >&2
+      printf '%s\n' "$commits" | sort -u | sed 's/^/  /' >&2
+      found=1
+    fi
+  done <"$words_file"
+
+  report=$(gitleaks git --log-opts="$range" --no-banner --redact . 2>&1)
+  if printf '%s' "$report" | grep -Eq 'leaks found: [1-9]'; then
+    echo "pre-push: gitleaks が、$remote_ref へ送るコミットに秘密を見つけました。" >&2
+    printf '%s\n' "$report" >&2
+    found=1
+  elif ! printf '%s' "$report" | grep -q 'no leaks found'; then
+    echo "pre-push: gitleaks の点検が正常に終わらなかったため止めました。" >&2
+    printf '%s\n' "$report" >&2
+    found=1
+  fi
+done
+
+if [ "$found" -ne 0 ]; then
+  echo "pre-push: push を止めました。該当のコミットを直してから push し直してください。" >&2
+  exit 1
+fi
+exit 0
