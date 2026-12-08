@@ -273,6 +273,46 @@ impl ConversationView {
         self.editor.update(cx, |e, cx| e.set_markdown_follow(cx));
     }
 
+    // 順番待ちの文を入力欄に戻せるか。claude が考え中で、送った文がまだ記録に載っていないとき。
+    // codex は順番待ちを呼び戻すキーを確かめていないため、claude だけにする
+    fn can_take_back(&self, cx: &gpui::App) -> bool {
+        !self.pending.is_empty()
+            && self.source.as_ref().is_some_and(|s| s.1 == Kind::Claude)
+            && self.terminal.read(cx).agent_state() == crate::agent::AgentState::Working
+    }
+
+    // 順番待ちの文を入力欄に戻す。claude は CLI の入力欄が空のときに ↑ で順番待ちの文を入力欄へ呼び戻す
+    // （「Press up to edit queued messages」）。呼び戻した文を CLI の入力欄から読んで消し、こちらの入力欄に移す。
+    // こちらで控えた文だけを入力欄に戻す案は、CLI の順番待ちに文が残って二重に送られるため採らない
+    fn take_back(&mut self, cx: &mut Context<Self>) {
+        if !self.can_take_back(cx) {
+            return;
+        }
+        let ours: Vec<String> = self.pending.drain(..).map(|(t, _)| t).collect();
+        let typed = self.input.read(cx).text().to_string();
+        self.terminal.update(cx, |t, cx| t.press(b"\x1b[A", cx));
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(Duration::from_millis(300)).await;
+            let _ = this.update(cx, |view, cx| {
+                let drafted = view.terminal.read(cx).agent_input_box().map(|(b, _)| b.text).unwrap_or_default();
+                if !drafted.trim().is_empty() {
+                    let mut keys = b"\x05".to_vec();
+                    keys.extend(std::iter::repeat_n(0x7f, drafted.chars().count() + 1));
+                    view.terminal.update(cx, |t, cx| t.press(&keys, cx));
+                }
+                // CLI が呼び戻した文がこちらの控えと合えば、CLI の文（複数なら CLI がつないだ形）を使う。
+                // 合わなければ（順番待ちがすでに渡っていて、↑ が履歴を出した）、控えの文を戻す
+                let first = ours.first().map(String::as_str).unwrap_or("");
+                let back = if said_already(&[squash(&drafted)], first) { drafted.trim().to_string() } else { ours.join("\n") };
+                let text = if typed.trim().is_empty() { back } else { format!("{back}\n{typed}") };
+                view.input.update(cx, |i, cx| i.set_text(&text, cx));
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     // 入力欄の文に合う候補（多くて8件）。/ で始めたときはコマンド、最後の語が @ で始まるときはファイル
     fn suggestions(&self, cx: &gpui::App) -> Vec<Suggestion> {
         let text = self.input.read(cx).text();
@@ -343,6 +383,11 @@ impl ConversationView {
         if let InputEvent::PasteImage = event {
             self.terminal.update(cx, |t, cx| t.press(b"\x16", cx));
             cx.notify();
+            return;
+        }
+        // 考え中に送って順番待ちの文があれば、空の入力欄での ↑ はその文を呼び戻す（端末の claude と同じ）
+        if matches!(event, InputEvent::Up) && text.is_empty() && self.sent_at.is_none() && self.menu.is_none() && self.can_take_back(cx) {
+            self.take_back(cx);
             return;
         }
         // 履歴を初めてたどるときに、CLI の入力の履歴（この作業場所の分）を前に足す。端末の ↑ と同じものをたどれるように
@@ -626,8 +671,9 @@ impl Render for ConversationView {
                 .child(div().flex_1().min_w_0().overflow_hidden().text_ellipsis().whitespace_nowrap().text_color(text).children(activity))
         });
         // 送ったが、まだ記録に載っていない文。読み物の最後と同じ右寄せの吹き出しで、受け取り待ちであることを添えて出す
+        let can_take_back = self.can_take_back(cx);
         let pending = (!self.pending.is_empty()).then(|| {
-            div().flex().flex_col().gap_1().w_full().text_size(px(base)).children(self.pending.iter().map(|(t, _)| {
+            div().flex().flex_col().gap_1().w_full().text_size(px(base)).children(self.pending.iter().enumerate().map(|(i, (t, _))| {
                 let shown: String = t.lines().next().unwrap_or("").chars().take(200).collect();
                 div()
                     .flex()
@@ -637,6 +683,25 @@ impl Render for ConversationView {
                     .gap_2()
                     .child(div().flex_none().text_size(px(base * 0.86)).text_color(muted).child(if working { "送信済み・区切りで渡します" } else { "送信済み" }))
                     .child(div().max_w(gpui::relative(0.7)).px_3().py_1().rounded_xl().bg(hover).border_1().border_color(hsla(chrome.accent, 0.5)).text_color(text).overflow_hidden().text_ellipsis().whitespace_nowrap().child(shown))
+                    .when(can_take_back, |d| {
+                        d.child(
+                            div()
+                                .id(("conv-take-back", i))
+                                .flex_none()
+                                .px_2()
+                                .py(px(1.0))
+                                .rounded_md()
+                                .text_size(px(base * 0.86))
+                                .text_color(accent)
+                                .hover(move |s| s.bg(hover))
+                                .child("戻す（↑）")
+                                .tooltip(|_, cx| crate::tooltip::text("入力欄に戻して書き直す", cx))
+                                .on_click(cx.listener(|view, _: &ClickEvent, window, cx| {
+                                    view.take_back(cx);
+                                    view.focus(window, cx);
+                                })),
+                        )
+                    })
             }))
         });
         let menu = self.menu.clone().map(|menu| {
