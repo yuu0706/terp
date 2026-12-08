@@ -214,11 +214,24 @@ impl ConversationView {
                 if view.source.as_ref().map(|s| &s.0) == Some(&file) {
                     view.seen = stamp;
                     view.log = log;
+                    // 送ったばかりの文が記録に載ったら、末尾まで送る。送った時点でも末尾へ送っているが、その後に入力欄の上に
+                    // 順番待ちの吹き出しが出て読み物の枠が縮むと、末尾を見ている判定（末尾から 24px 以内）から外れ、
+                    // 載った文を追わなくなるため。考え中に送って後から渡った文は、読み返している途中で飛ばないように追わない
+                    let mut follow = false;
                     if !view.pending.is_empty() {
                         let said = user_texts(&view.log.rows);
-                        view.pending.retain(|(text, _)| !said_already(&said, text));
+                        view.pending.retain(|(text, at)| {
+                            let landed = said_already(&said, text);
+                            follow |= landed && at.elapsed() < Duration::from_secs(15);
+                            !landed
+                        });
                     }
-                    view.editor.update(cx, |e, cx| e.set_markdown(&text, cx));
+                    view.editor.update(cx, |e, cx| {
+                        e.set_markdown(&text, cx);
+                        if follow {
+                            e.set_markdown_follow(cx);
+                        }
+                    });
                 }
                 cx.notify();
             });
