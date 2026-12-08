@@ -1297,14 +1297,14 @@ impl FileEditor {
             .track_scroll(&self.preview_scroll)
             .text_color(hsla(cx.global::<Appearance>().chrome.text, 1.0))
             .map(|d| match ctx_base {
-                // 会話の読み物は、読みやすい幅の列を中央に置く（1行の幅は日本語で約45字）
+                // 会話の読み物は、窓の幅いっぱいに置く（列の上限は conversation::column_width）
                 // 塊をそのまま送りの箱の子にする（前の塊を足した後に、塊の番号で位置を戻すため）
                 Some(base) => d
                     .flex()
                     .flex_col()
                     .items_center()
                     .gap_4()
-                    .px_6()
+                    .px_3()
                     .py_4()
                     .text_size(px(base))
                     .line_height(relative(1.7))

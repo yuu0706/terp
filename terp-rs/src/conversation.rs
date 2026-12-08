@@ -733,7 +733,7 @@ impl Render for ConversationView {
             }))
             // 地の色は外側の面が塗る。ここでも塗ると半透明が二重になる
             .child(body)
-            .child(div().flex_none().flex().flex_col().items_center().px_6().pt_2().pb_3().child(
+            .child(div().flex_none().flex().flex_col().items_center().px_3().pt_2().pb_3().child(
                 div().w_full().max_w(width).flex().flex_col().gap_1().children(menu).children(suggest).children(thinking).children(images).child(field).children(usage_row).child(footer),
             ))
     }
@@ -1096,10 +1096,11 @@ enum Speaker {
 }
 
 // 読み物の区切りの印。行の頭に置き、続く Markdown がどの塊かを示す。描くとき（editor.rs の会話の読み物）に読み、画面には出さない
-/// 読み物と入力欄の列の最大の幅。文字の大きさに比例させる案は、文字を小さくしても列が細くなるだけで
-/// 1行に入る量が増えず、左右の余白が広がるため採らない。画面の幅と設定（ui の conversationWidth）で決める
+/// 読み物と入力欄の列の最大の幅。既定は上限なしで、窓の幅いっぱいに使う。中央に細い列を置く案は、
+/// 端末より1行に入る量が減って読みにくく、文字を小さくしても余白が広がるだけのため採らない。
+/// 列を絞りたいときだけ、設定（ui の conversationWidth）で上限を付ける
 pub fn column_width(cx: &gpui::App) -> gpui::Pixels {
-    crate::ui::size("conversationWidth", 760.0, cx)
+    crate::ui::size("conversationWidth", 4000.0, cx)
 }
 
 pub const MARK: char = '\u{1}';
