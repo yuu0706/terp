@@ -56,6 +56,9 @@ pub struct ConversationView {
     files: Vec<String>,
     // CLI の入力の履歴（history.jsonl）を ↑ の履歴に足したか
     history_loaded: bool,
+    // 送ったが、まだ記録に載っていない文と送った時刻。考え中に送った文は、CLI が次の区切りで受け取るまで記録に載らず、
+    // 握りつぶされたように見えるため、載るまで入力欄の上に出しておく
+    pending: Vec<(String, std::time::Instant)>,
     _subscriptions: Vec<Subscription>,
     _poll: Task<()>,
 }
@@ -136,6 +139,7 @@ impl ConversationView {
             screen_limits: (None, None),
             one_million: false,
             history_loaded: false,
+            pending: Vec::new(),
             _subscriptions: subscriptions,
             _poll: poll,
         }
@@ -176,8 +180,16 @@ impl ConversationView {
             }
         }
         // 考え中の経過の時間を進める。端末は黙って考えている間は描き直しを知らせないため
-        if self.terminal.read(cx).agent_state() == crate::agent::AgentState::Working {
+        let working = self.terminal.read(cx).agent_state() == crate::agent::AgentState::Working;
+        if working {
             self.pulse = !self.pulse;
+            cx.notify();
+        }
+        // 記録に載らないまま考え中でなくなった文は、CLI が受け取り済み（コマンドなど記録の形が違うもの）とみなして下げる。
+        // 考え中のままなら、CLI が受け取るまで出し続ける
+        let before = self.pending.len();
+        self.pending.retain(|(_, at)| working || at.elapsed() < Duration::from_secs(8));
+        if self.pending.len() != before {
             cx.notify();
         }
         let Some((file, kind)) = source else { return };
@@ -202,6 +214,10 @@ impl ConversationView {
                 if view.source.as_ref().map(|s| &s.0) == Some(&file) {
                     view.seen = stamp;
                     view.log = log;
+                    if !view.pending.is_empty() {
+                        let said = user_texts(&view.log.rows);
+                        view.pending.retain(|(text, _)| !said_already(&said, text));
+                    }
                     view.editor.update(cx, |e, cx| e.set_markdown(&text, cx));
                 }
                 cx.notify();
@@ -249,6 +265,8 @@ impl ConversationView {
         if !text.trim().is_empty() {
             self.sent.retain(|s| s != &text);
             self.sent.push(text.clone());
+            self.pending.push((text.clone(), std::time::Instant::now()));
+            cx.notify();
         }
         self.sent_at = None;
         self.input.update(cx, |i, cx| i.set_text("", cx));
@@ -607,6 +625,20 @@ impl Render for ConversationView {
                 .child(div().flex_none().text_color(accent).font_weight(gpui::FontWeight::SEMIBOLD).child(state.clone()))
                 .child(div().flex_1().min_w_0().overflow_hidden().text_ellipsis().whitespace_nowrap().text_color(text).children(activity))
         });
+        // 送ったが、まだ記録に載っていない文。読み物の最後と同じ右寄せの吹き出しで、受け取り待ちであることを添えて出す
+        let pending = (!self.pending.is_empty()).then(|| {
+            div().flex().flex_col().gap_1().w_full().text_size(px(base)).children(self.pending.iter().map(|(t, _)| {
+                let shown: String = t.lines().next().unwrap_or("").chars().take(200).collect();
+                div()
+                    .flex()
+                    .flex_row()
+                    .justify_end()
+                    .items_center()
+                    .gap_2()
+                    .child(div().flex_none().text_size(px(base * 0.86)).text_color(muted).child(if working { "送信済み・区切りで渡します" } else { "送信済み" }))
+                    .child(div().max_w(gpui::relative(0.7)).px_3().py_1().rounded_xl().bg(hover).border_1().border_color(hsla(chrome.accent, 0.5)).text_color(text).overflow_hidden().text_ellipsis().whitespace_nowrap().child(shown))
+            }))
+        });
         let menu = self.menu.clone().map(|menu| {
             let mut card = div()
                 .flex()
@@ -734,7 +766,7 @@ impl Render for ConversationView {
             // 地の色は外側の面が塗る。ここでも塗ると半透明が二重になる
             .child(body)
             .child(div().flex_none().flex().flex_col().items_center().px_3().pt_2().pb_3().child(
-                div().w_full().max_w(width).flex().flex_col().gap_1().children(menu).children(suggest).children(thinking).children(images).child(field).children(usage_row).child(footer),
+                div().w_full().max_w(width).flex().flex_col().gap_1().children(pending).children(menu).children(suggest).children(thinking).children(images).child(field).children(usage_row).child(footer),
             ))
     }
 }
@@ -1353,6 +1385,37 @@ enum Answer {
 }
 
 // 考え中に送った文。claude は user の行でなく、添え物（attachment の queued_command）として記録する
+// 記録の終わりの方にある、利用者が送った文（送った文が記録に載ったかを見るため）
+fn user_texts(rows: &[Value]) -> Vec<String> {
+    let mut out = Vec::new();
+    for row in rows.iter().rev().take(200) {
+        if let Some(q) = queued_prompt(row) {
+            out.push(squash(q));
+        }
+        let content = row.pointer("/message/content").or_else(|| (row.pointer("/payload/role").and_then(Value::as_str) == Some("user")).then(|| row.pointer("/payload/content")).flatten());
+        match content {
+            Some(Value::String(t)) => out.push(squash(t)),
+            Some(Value::Array(blocks)) => out.extend(blocks.iter().filter_map(|b| b.get("text").and_then(Value::as_str)).map(squash)),
+            _ => {}
+        }
+        if row.get("type").and_then(Value::as_str) == Some("system") {
+            out.extend(row.get("content").and_then(Value::as_str).map(squash));
+        }
+    }
+    out
+}
+
+// 空白を除いた文。CLI は貼った文を包み直したり、改行を整えたりするため、空白を無視して比べる
+fn squash(text: &str) -> String {
+    text.chars().filter(|c| !c.is_whitespace()).collect()
+}
+
+// 送った文の頭（空白を除いて 40 字）が、記録のどれかに含まれるか
+fn said_already(said: &[String], text: &str) -> bool {
+    let head: String = squash(text).chars().take(40).collect();
+    !head.is_empty() && said.iter().any(|s| s.contains(&head))
+}
+
 fn queued_prompt(row: &Value) -> Option<&str> {
     let a = row.get("attachment")?;
     if a.get("type").and_then(Value::as_str) != Some("queued_command") || a.pointer("/origin/kind").and_then(Value::as_str) != Some("human") {
@@ -1693,6 +1756,18 @@ mod tests {
         assert!(shows_menu(permission));
         let codex = "› 1. Approve and run now\n  2. Cancel\n\nPress enter to confirm or esc to cancel";
         assert!(shows_menu(codex));
+    }
+
+    #[test]
+    fn 送った文が記録に載ったかを空白を無視して見る() {
+        let rows = vec![
+            json!({"type": "attachment", "attachment": {"type": "queued_command", "origin": {"kind": "human"}, "prompt": "テストも\n直して"}}),
+            json!({"type": "response_item", "payload": {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "一覧を出して"}]}}),
+        ];
+        let said = user_texts(&rows);
+        assert!(said_already(&said, "テストも 直して"));
+        assert!(said_already(&said, "一覧を出して"));
+        assert!(!said_already(&said, "別の依頼"));
     }
 
     #[test]
