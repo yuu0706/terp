@@ -182,6 +182,8 @@ pub struct FileEditor {
     conv_limit: usize,
     // 前の塊を足した後、それまで先頭だった塊（塊の番号）を上の端に保つ
     conv_anchor: Option<usize>,
+    // 開いている作業の束（塊の番号）。作業の束は畳んで出し、押したら開く
+    conv_open: std::collections::HashSet<usize>,
     states_cache: Option<(u64, Vec<bool>)>,
     scroll: Point<Pixels>,
     reveal: bool,
@@ -341,6 +343,7 @@ impl FileEditor {
             conv_parts: None,
             conv_limit: CONV_PAGE,
             conv_anchor: None,
+            conv_open: Default::default(),
             states_cache: None,
             scroll: point(px(0.0), px(0.0)),
             reveal: true,
@@ -1243,7 +1246,7 @@ impl FileEditor {
                         .into_any_element(),
                 );
             }
-            items.extend(conversation_items(&parts[start..], &ctx, &mut counter, cx));
+            items.extend(conversation_items(&parts, start, &self.conv_open, &ctx, &mut counter, cx));
             if let Some(anchor) = self.conv_anchor.take() {
                 // 足した後も、それまで先頭だった塊を上の端に置く（足した分だけ下へずれる）
                 self.preview_scroll.scroll_to_top_of_item(anchor.saturating_sub(start) + usize::from(start > 0));
@@ -1305,7 +1308,6 @@ impl FileEditor {
                     .flex()
                     .flex_col()
                     .items_center()
-                    .gap_3()
                     .px_3()
                     .py_4()
                     .text_size(px(base))
@@ -1655,27 +1657,106 @@ fn conversation_parts(source: &str) -> Vec<(char, Vec<Block>)> {
     parts.into_iter().map(|(k, t)| (k, crate::markdown::parse(&t))).filter(|(_, b)| !b.is_empty()).collect()
 }
 
-// 塊を描く。利用者の発言は右寄せの吹き出し、返答は地の文、道具の呼び出しと知らせは小さく薄くする。
-// 塊ごとに別のエディタにすると、吹き出しをまたいで範囲を選べなくなるため、1つのプレビューの中で描き分ける
-fn conversation_items(parts: &[(char, Vec<Block>)], ctx: &PreviewCtx, counter: &mut usize, cx: &App) -> Vec<AnyElement> {
+// 塊を描く。利用者の発言は右寄せの吹き出し、その後の返答（地の文・作業・知らせ）は1枚の紙に載せる。
+// 塊ごとに別のエディタにすると、吹き出しをまたいで範囲を選べなくなるため、1つのプレビューの中で描き分ける。
+// 紙は塊ごとの要素の上下の縁を合わせて1枚に見せる。返答ごとに1つの要素へまとめる案は、前の塊を読み足した後に
+// 塊の番号で送りの位置を戻す仕組み（conv_anchor）が使えなくなるため採らない
+fn conversation_items(parts: &[(char, Vec<Block>)], start: usize, open: &std::collections::HashSet<usize>, ctx: &PreviewCtx, counter: &mut usize, cx: &App) -> Vec<AnyElement> {
     let a = cx.global::<Appearance>();
     let base = ctx.font_base.unwrap_or(14.0);
     let width = crate::conversation::column_width(cx);
-    let (muted, bubble) = (hsla(a.chrome.text_muted, 1.0), hsla(a.chrome.bg_hover, 1.0));
+    let (muted, bubble, border) = (hsla(a.chrome.text_muted, 1.0), hsla(a.chrome.bg_hover, 1.0), hsla(a.chrome.border, 1.0));
+    let paper = hsla(a.chrome.bg_hover, 0.35);
+    let (green, blue) = (hsla(a.theme.palette[2], 1.0), hsla(a.theme.palette[4], 1.0));
+    let is_user = |i: usize| parts.get(i).is_none_or(|(k, _)| *k == 'U');
     let mut out = Vec::new();
-    for (kind, blocks) in parts {
-        ctx.tools.set(*kind == 'T');
-        let body = div().flex().flex_col().gap_2().children(blocks.iter().map(|b| render_block(b, ctx, counter, cx)).collect::<Vec<_>>());
-        ctx.tools.set(false);
-        let item = match kind {
-            'U' => div().flex().flex_row().justify_end().pt_2().child(div().max_w(relative(0.85)).px_4().py_2().rounded_xl().bg(bubble).child(body)),
-            'T' => div().text_size(px(base * 0.86)).text_color(muted).child(body),
-            'N' => div().text_size(px(base * 0.86)).text_color(muted).italic().child(body),
-            _ => div().child(body),
+    for (i, (kind, blocks)) in parts.iter().enumerate().skip(start) {
+        if *kind == 'U' {
+            let body = div().flex().flex_col().gap_2().children(blocks.iter().map(|b| render_block(b, ctx, counter, cx)).collect::<Vec<_>>());
+            out.push(div().w_full().max_w(width).flex().flex_row().justify_end().pt_4().pb_3().child(div().max_w(relative(0.85)).px_4().py_2().rounded_xl().bg(bubble).child(body)).into_any_element());
+            continue;
+        }
+        // 紙の上の端と下の端（前後が利用者の発言か、読み物の端）
+        let (first, last) = (i == start || is_user(i - 1), is_user(i + 1));
+        let body: AnyElement = match kind {
+            'T' => {
+                // 最後の塊（いま進んでいる作業）は開いて出す
+                let opened = open.contains(&i) || i + 1 == parts.len();
+                let (count, verbs) = tool_summary(blocks);
+                let summary = verbs.iter().map(|(v, n)| format!("{v} {n}")).collect::<Vec<_>>().join(" · ");
+                let editor = ctx.editor.clone();
+                *counter += 1;
+                let head = div()
+                    .id(("conv-tools", i))
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_2()
+                    .px_2()
+                    .py(px(2.0))
+                    .rounded_md()
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(bubble))
+                    .child(div().flex_none().text_color(green).child("●"))
+                    .child(div().flex_none().text_color(blue).font_weight(FontWeight::SEMIBOLD).child(format!("作業 {count} 件")))
+                    .child(div().flex_1().min_w_0().overflow_hidden().text_ellipsis().whitespace_nowrap().text_color(muted).child(summary))
+                    .child(div().flex_none().text_color(muted).child(if opened { "▾" } else { "▸" }))
+                    .on_click(move |_, _, cx| {
+                        if let Some(editor) = editor.upgrade() {
+                            editor.update(cx, |e, cx| {
+                                if !e.conv_open.remove(&i) {
+                                    e.conv_open.insert(i);
+                                }
+                                cx.notify();
+                            });
+                        }
+                    });
+                let mut d = div().flex().flex_col().gap_1().text_size(px(base * 0.86)).text_color(muted).child(head);
+                if opened {
+                    ctx.tools.set(true);
+                    d = d.child(div().pl_2().ml_2().border_l_2().border_color(border).flex().flex_col().gap_2().children(blocks.iter().map(|b| render_block(b, ctx, counter, cx)).collect::<Vec<_>>()));
+                    ctx.tools.set(false);
+                }
+                d.into_any_element()
+            }
+            'N' => div().text_size(px(base * 0.86)).text_color(muted).italic().flex().flex_col().gap_2().children(blocks.iter().map(|b| render_block(b, ctx, counter, cx)).collect::<Vec<_>>()).into_any_element(),
+            _ => div().flex().flex_col().gap_2().children(blocks.iter().map(|b| render_block(b, ctx, counter, cx)).collect::<Vec<_>>()).into_any_element(),
         };
-        out.push(item.w_full().max_w(width).into_any_element());
+        let item = div()
+            .w_full()
+            .max_w(width)
+            .px_4()
+            .bg(paper)
+            .border_color(border)
+            .border_l_1()
+            .border_r_1()
+            .when(first, |d| d.border_t_1().rounded_t_xl().pt_3())
+            .when(!first, |d| d.pt_1())
+            .when(last, |d| d.border_b_1().rounded_b_xl().pb_3())
+            .when(!last, |d| d.pb_1())
+            .child(body);
+        out.push(item.into_any_element());
     }
     out
+}
+
+// 作業の束の件数と、動詞（「実行」「読む」など）ごとの件数（出てきた順）
+fn tool_summary(blocks: &[Block]) -> (usize, Vec<(String, usize)>) {
+    let mut verbs: Vec<(String, usize)> = Vec::new();
+    let mut count = 0;
+    for block in blocks {
+        let Block::List { items, .. } = block else { continue };
+        for item in items {
+            count += 1;
+            let Some(Block::Para(inline)) = item.first() else { continue };
+            let verb = inline.text.split(' ').next().unwrap_or("").to_string();
+            match verbs.iter_mut().find(|(v, _)| *v == verb) {
+                Some((_, n)) => *n += 1,
+                None => verbs.push((verb, 1)),
+            }
+        }
+    }
+    (count, verbs)
 }
 
 fn render_block(block: &Block, ctx: &PreviewCtx, counter: &mut usize, cx: &App) -> AnyElement {
@@ -1701,8 +1782,8 @@ fn render_block(block: &Block, ctx: &PreviewCtx, counter: &mut usize, cx: &App) 
             div()
                 .text_size(px(size))
                 .font_weight(FontWeight::BOLD)
-                .when_some(color, |d, c| d.text_color(c))
-                .when(*level <= 2, |d| d.pb_1().border_b_1().border_color(border))
+                .when_some(color, |d, c| d.text_color(c).pl_2().border_l_4().border_color(c).mt_1())
+                .when(*level <= 2 && color.is_none(), |d| d.pb_1().border_b_1().border_color(border))
                 .child(inline_element(inline, id, ctx, cx))
                 .into_any_element()
         }
@@ -2350,7 +2431,8 @@ fn diff_spans(code: &str, conversation: bool) -> Vec<(Range<usize>, Mark)> {
 mod tests {
     #[test]
     fn 会話の読み物を区切りの印ごとの塊に分ける() {
-        let parts = super::conversation_parts("\u{1}U\n直して\n\n\u{1}T\n- 実行 `ls`\n\n\u{1}A\n直しました\n");
+        let parts = super::conversation_parts("\u{1}U\n直して\n\n\u{1}T\n- 実行 `ls`\n- 読む `a.rs`\n- 実行 `pwd`\n\n\u{1}A\n直しました\n");
+        assert_eq!(super::tool_summary(&parts[1].1), (3, vec![("実行".to_string(), 2), ("読む".to_string(), 1)]));
         assert_eq!(parts.iter().map(|(k, _)| *k).collect::<String>(), "UTA");
         assert_eq!(super::conversation_parts("\u{1}N\n\n").len(), 0);
     }
