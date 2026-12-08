@@ -53,10 +53,13 @@ impl TerpApp {
             self.refresh_repos(cx);
             self.scan_new_repos(cx);
         }
-        // 記録がまだ見つからないエージェントの端末があるときは、毎回探す。会話の画面を早く出すため
+        // 動き出して 30 秒以内で、記録がまだ見つからないエージェントの端末があるときは、毎回探す。会話の画面を早く出すため。
+        // 時間で区切らない案は、記録の見つからない端末が1つあるだけで、プロセスの一覧を毎秒取り続けて重かったため採らない
         let unfound = self.sessions.iter().any(|s| {
             let v = s.view.read(cx);
-            crate::conversation::is_agent_program(v) && v.agent_session.as_ref().is_none_or(|a| a.file.is_none())
+            crate::conversation::is_agent_program(v)
+                && v.process_since.elapsed() < Duration::from_secs(30)
+                && v.agent_session.as_ref().is_none_or(|a| a.file.is_none())
         });
         if unfound || self.poll_count % 3 == 0 {
             self.refresh_intel(cx);

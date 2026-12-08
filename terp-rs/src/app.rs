@@ -668,6 +668,7 @@ impl Focusable for TerpApp {
 
 impl Render for TerpApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        crate::terminal_view::next_frame();
         let p = palette(cx);
         let font = cx.global::<Appearance>().font.clone();
         let error = cx.global::<Appearance>().error.clone().or_else(|| self.notice.clone());

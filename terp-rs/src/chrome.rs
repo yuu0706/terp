@@ -332,7 +332,8 @@ impl TerpApp {
             // 端末の中身は、その端末が変わったときだけ描き直す。ほかの端末の出力や上の帯の動きでは、前のフレームの絵を使い回す
             // 地の色は外側の面が塗っている。ここでも塗ると半透明が二重になり、枠の中だけ透けなくなる
             Some(session) => match self.shown_conversation(session.id, cx) {
-                Some(conv) => div().size_full().child(conv).into_any_element(),
+                // 端末と同じく、会話の画面が変わったときだけ描き直す
+                Some(conv) => div().size_full().child(gpui::AnyView::from(conv).cached(gpui::StyleRefinement::default().size_full())).into_any_element(),
                 // 会話の画面を用意している間は、端末を見せずに待つ。シェルの起動や再開の行の打ち込みが見えないように
                 None if self.conversation_pending(session.id, cx) => {
                     let view = session.view.read(cx);
@@ -348,6 +349,7 @@ impl TerpApp {
                 }
                 None => {
                     let sid = session.id;
+                    session.view.read(cx).mark_shown();
                     // 端末の表示に固定した端末には、会話の表示へ戻るボタンを重ねる（⌘⇧C を外した後の戻り道）
                     let back = self.conversation_pinned_off(sid).then(|| {
                         div()

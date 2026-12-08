@@ -6,7 +6,7 @@ use crate::editor::{EditorEvent, FileEditor};
 use crate::input::{InputEvent, TextInput};
 use crate::terminal_view::TerminalView;
 use crate::transcript::{self, Kind};
-use gpui::{Animation, AnimationExt, AnyElement, ClickEvent, Context, Entity, EventEmitter, FocusHandle, Focusable, Subscription, Task, Window, div, prelude::*, px};
+use gpui::{AnyElement, ClickEvent, Context, Entity, EventEmitter, FocusHandle, Focusable, Subscription, Task, Window, div, prelude::*, px};
 use serde_json::Value;
 use std::fmt::Write as _;
 use std::collections::HashSet;
@@ -34,6 +34,10 @@ pub struct ConversationView {
     // 送った文の履歴（入力欄が空のとき ↑↓ でたどる）
     sent: Vec<String>,
     sent_at: Option<usize>,
+    // 前に描いたときの端末の様子（状態の文・活動・プログラム・エージェントか）。変わったときだけ描き直す
+    shown_state: Option<(String, Option<String>, Option<String>, bool)>,
+    // 考え中の印の濃淡（見回りごとに替える）
+    pulse: bool,
     _subscriptions: Vec<Subscription>,
     _poll: Task<()>,
 }
@@ -62,7 +66,15 @@ impl ConversationView {
                     cx.emit(ConversationEvent::OpenLink(target.clone(), base.clone(), *alternate));
                 }
             }),
-            cx.observe(&terminal, |_, _, cx| cx.notify()),
+            // 端末は出力のたびに知らせるため、この画面に出すもの（状態・活動・プログラム）が変わったときだけ描き直す
+            cx.observe(&terminal, |view: &mut Self, terminal, cx| {
+                let t = terminal.read(cx);
+                let shown = (t.agent.text(std::time::Instant::now()), t.activity.clone(), t.process.as_ref().map(|p| p.name.clone()), t.is_agent());
+                if view.shown_state.as_ref() != Some(&shown) {
+                    view.shown_state = Some(shown);
+                    cx.notify();
+                }
+            }),
         ];
         let poll = cx.spawn(async move |this, cx| {
             loop {
@@ -82,6 +94,8 @@ impl ConversationView {
             log: Log::default(),
             sent: Vec::new(),
             sent_at: None,
+            shown_state: None,
+            pulse: true,
             _subscriptions: subscriptions,
             _poll: poll,
         }
@@ -128,6 +142,7 @@ impl ConversationView {
         }
         // 考え中の経過の時間を進める。端末は黙って考えている間は描き直しを知らせないため
         if self.terminal.read(cx).agent_state() == crate::agent::AgentState::Working {
+            self.pulse = !self.pulse;
             cx.notify();
         }
         let Some((file, kind)) = source else { return };
@@ -232,7 +247,9 @@ impl Render for ConversationView {
 .child(if term.is_agent() { "会話を開いています" } else { "この端末で claude・codex が動いていません" })
                 .into_any_element()
         } else {
-            div().flex_1().min_h_0().child(self.editor.clone()).into_any_element()
+            // 読み物は、読み物が変わったときだけ組み直す。この画面は考え中の時計や端末の出力で頻繁に描き直すため、
+            // 使い回さないと長い会話の全文を毎回組み直して重くなる
+            div().flex_1().min_h_0().child(gpui::AnyView::from(self.editor.clone()).cached(gpui::StyleRefinement::default().size_full())).into_any_element()
         };
         // 入力欄は、Claude のアプリと同じく角の丸い枠に入れ、右に送るボタンを置く。状態と補助の操作は枠の下の1行にまとめる
         let send = div()
@@ -300,7 +317,9 @@ impl Render for ConversationView {
                         .size(px(base * 0.6))
                         .rounded_full()
                         .bg(accent)
-                        .with_animation("conv-thinking", Animation::new(Duration::from_millis(1400)).repeat().with_easing(gpui::pulsating_between(0.25, 1.0)), |d, t| d.opacity(t)),
+                        // 見回り（0.7 秒）ごとに濃淡を替える。gpui の連続の動き（with_animation）は、動いている間ずっと窓全体を毎フレーム
+                        // 描き直し、PC 全体の入力が遅れるほど重かったため採らない
+                        .opacity(if self.pulse { 1.0 } else { 0.35 }),
                 )
                 .child(div().flex_none().text_color(accent).font_weight(gpui::FontWeight::SEMIBOLD).child(state.clone()))
                 .child(div().flex_1().min_w_0().overflow_hidden().text_ellipsis().whitespace_nowrap().text_color(text).children(activity))

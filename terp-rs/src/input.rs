@@ -631,12 +631,18 @@ impl gpui::Element for TextElement {
         let empty = input.content.is_empty();
         let line_height = window.line_height();
         let wrap = input.multiline.then_some(bounds.size.width);
+        // 高さを決めたときの行の数。前に描いた幅が無かった最初の1回は、改行の数で決めている
+        let planned = match laid {
+            Some(l) => l.lines.len(),
+            None => input.content.split('\n').count(),
+        };
         let lines = match laid.take() {
             Some(l) if Some(l.width) == wrap => l.lines,
             _ => shape_lines(input, wrap, hsla(chrome.text_muted, 1.0), window),
         };
-        // 幅が変わって折り返しの行の数が変わったら、高さを決め直すためにもう一度描く
-        if input.multiline && (line_height * lines.len().max(input.min_rows) as f32 - bounds.size.height).abs() > px(0.5) {
+        // 幅が変わって折り返しの行の数が変わったときだけ、高さを決め直すためにもう一度描く。
+        // 描いた高さと比べる案は、親が欄を縮めて高さが合わないと、毎フレーム描き直し続けて重くなったため採らない
+        if input.multiline && lines.len().max(input.min_rows) != planned.max(input.min_rows) {
             let entity = self.input.entity_id();
             window.on_next_frame(move |_, cx| cx.notify(entity));
         }
