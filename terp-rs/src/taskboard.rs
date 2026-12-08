@@ -758,6 +758,10 @@ impl Render for BoardWindow {
 impl TerpApp {
     // メニューと ⌘⇧K。タスクの窓を出し入れする
     pub(crate) fn toggle_board(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.board.window.is_none() && !cx.global::<crate::appearance::Appearance>().config.tasks_window {
+            self.show_toast("タスクの画面は設定（tasksWindow）で切っている。取得は裏で続く".into(), cx);
+            return;
+        }
         if self.board.window.is_some() {
             self.hide_board(cx);
         } else {

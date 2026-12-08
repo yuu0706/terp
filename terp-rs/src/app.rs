@@ -582,8 +582,10 @@ impl TerpApp {
             }
         })
         .detach();
-        // タスクの窓は、起動のたびに出す。前に閉じていても出し、位置と大きさは前のものを使う
-        app.show_board(window, cx);
+        // タスクの窓は、起動のたびに出す。前に閉じていても出し、位置と大きさは前のものを使う。設定で切っていれば出さない
+        if cx.global::<crate::appearance::Appearance>().config.tasks_window {
+            app.show_board(window, cx);
+        }
         app
     }
 

@@ -86,6 +86,8 @@ pub struct Config {
     pub ai_daily_limit: u32,
     // 受け口（work-inbox）の常駐を起動するコマンド。空なら起動しない
     pub work_inbox_command: Vec<String>,
+    // タスクの画面を出すか。false なら画面を出さず、残タスクの取得と仕分けは裏で続ける
+    pub tasks_window: bool,
     // 外部のエディタで開くコマンド。{file}・{line}・{col} を置き換える。空なら macOS の既定のアプリで開く
     pub editor: String,
     // リンクの開き方。ファイル: tab（terp のタブ）/ editor（外部のエディタ）/ system（macOS の既定のアプリ）
@@ -143,6 +145,7 @@ impl Default for Config {
             ai_auto_title: false,
             ai_daily_limit: 30,
             work_inbox_command: Vec::new(),
+            tasks_window: true,
             editor: String::new(),
             link_file: "tab".into(),
             link_folder: "finder".into(),
@@ -234,6 +237,7 @@ impl Config {
             "aiAutoTitle" => self.ai_auto_title = parsed.ai_auto_title,
             "aiDailyLimit" => self.ai_daily_limit = parsed.ai_daily_limit,
             "workInboxCommand" => self.work_inbox_command = parsed.work_inbox_command,
+            "tasksWindow" => self.tasks_window = parsed.tasks_window,
             "editor" => self.editor = parsed.editor,
             "linkFile" => self.link_file = parsed.link_file,
             "linkFolder" => self.link_folder = parsed.link_folder,
@@ -581,6 +585,12 @@ mod tests {
         assert_eq!(resolve_theme(&config).0.app_background, Rgb::parse("#e6ecf5"));
         let (config, _) = Config::parse(r##"{"theme": "0x96f", "appBackground": "#e6ecf5", "appBackgroundTheme": ""}"##);
         assert_eq!(resolve_theme(&config).0.app_background, None);
+    }
+
+    #[test]
+    fn タスクの画面は既定で出し_設定で切れる() {
+        assert!(Config::parse("{}").0.tasks_window);
+        assert!(!Config::parse(r#"{"tasksWindow": false}"#).0.tasks_window);
     }
 
     #[test]
