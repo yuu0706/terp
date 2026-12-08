@@ -95,12 +95,38 @@ pub fn limits_from_screen(screen: &str) -> (Option<Limit>, Option<Limit>) {
     (read(&FIVE), read(&WEEK))
 }
 
-/// 下の帯に出ていないときの控え。~/.claude の usage-gate が書く rate_limits.json（その設定のフォルダの分だけ）
+/// 下の帯に出ていないときの控え。~/.claude の usage-gate が書く rate_limits.json（その設定のフォルダの分だけ）。
+/// 戻る時刻を過ぎた枠は、すでに空いていて割合が古いため使わない
 pub fn limits_from_file(config_dir: &Path) -> (Option<Limit>, Option<Limit>) {
     let Ok(text) = std::fs::read_to_string(config_dir.join("usage-gate/rate_limits.json")) else { return (None, None) };
     let Ok(v) = serde_json::from_str::<Value>(&text) else { return (None, None) };
-    let limit = |k: &str, r: &str| Some(Limit { percent: v.get(k)?.as_f64()? as f32, resets: v.get(r).and_then(Value::as_i64).map(reset_text) });
+    limits_from_json(&v, now_secs())
+}
+
+fn limits_from_json(v: &Value, now: i64) -> (Option<Limit>, Option<Limit>) {
+    let limit = |k: &str, r: &str| {
+        let at = v.get(r).and_then(Value::as_i64).filter(|&at| at > now)?;
+        Some(Limit { percent: v.get(k)?.as_f64()? as f32, resets: Some(reset_text(at)) })
+    };
     (limit("five_hour", "five_hour_resets_at"), limit("seven_day", "seven_day_resets_at"))
+}
+
+/// 画面から読んだ枠に戻る時刻が無ければ、控えの時刻を足す。画面に枠が無ければ控えをそのまま使う。
+/// 割合は画面のほうが新しいため、控えの割合では上書きしない
+pub fn with_resets(shown: Option<Limit>, saved: Option<Limit>) -> Option<Limit> {
+    match (shown, saved) {
+        (Some(mut l), Some(s)) => {
+            if l.resets.is_none() {
+                l.resets = s.resets;
+            }
+            Some(l)
+        }
+        (shown, saved) => shown.or(saved),
+    }
+}
+
+fn now_secs() -> i64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0)
 }
 
 /// 設定のモデルが 1M の文脈か（settings.json の model に [1m] がある）
@@ -122,8 +148,7 @@ fn reset_text(epoch: i64) -> String {
         }
         tm
     };
-    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0);
-    let (a, b) = (tm(epoch), tm(now));
+    let (a, b) = (tm(epoch), tm(now_secs()));
     if a.tm_yday == b.tm_yday && a.tm_year == b.tm_year {
         format!("{:02}:{:02}", a.tm_hour, a.tm_min)
     } else {
@@ -145,6 +170,21 @@ mod tests {
         let (five, week) = limits_from_screen("❯ \n5h 23% · 7d 14%\n");
         assert_eq!((five.map(|l| l.percent), week.map(|l| l.percent)), (Some(23.0), Some(14.0)));
         assert_eq!(limits_from_screen("❯ \n? for shortcuts\n"), (None, None));
+    }
+
+    #[test]
+    fn 割合だけの帯には控えから戻る時刻を足す() {
+        let saved = json!({"five_hour": 2, "seven_day": 15, "five_hour_resets_at": 2000, "seven_day_resets_at": 900});
+        let (five, week) = limits_from_json(&saved, 1000);
+        // 戻る時刻を過ぎた枠は使わない
+        assert_eq!(week, None);
+        let shown = Some(Limit { percent: 23.0, resets: None });
+        let merged = with_resets(shown, five.clone()).unwrap();
+        assert_eq!(merged.percent, 23.0);
+        assert_eq!(merged.resets, five.and_then(|l| l.resets));
+        // 画面に時刻があればそのまま
+        let shown = Some(Limit { percent: 23.0, resets: Some("14:30".into()) });
+        assert_eq!(with_resets(shown.clone(), Some(Limit { percent: 2.0, resets: Some("09:00".into()) })), shown);
     }
 
     #[test]

@@ -302,8 +302,11 @@ impl ConversationView {
         if five.is_none() && week.is_none() {
             (five, week) = self.screen_limits.clone();
         }
-        if five.is_none() && week.is_none() && self.source.as_ref().is_some_and(|s| s.1 == Kind::Claude) {
-            (five, week) = crate::usage::limits_from_file(&self.config_dir(cx));
+        if self.source.as_ref().is_some_and(|s| s.1 == Kind::Claude) {
+            // 下の帯が割合だけ（「5h 23% · 7d 14%」）のときは、戻る時刻を控えから補う
+            let (file_five, file_week) = crate::usage::limits_from_file(&self.config_dir(cx));
+            five = crate::usage::with_resets(five, file_five);
+            week = crate::usage::with_resets(week, file_week);
         }
         crate::usage::Usage { context: self.log.usage.context(self.one_million), five_hour: five, week }
     }
