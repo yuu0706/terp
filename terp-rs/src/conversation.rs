@@ -48,8 +48,8 @@ pub struct ConversationView {
     commands: Vec<crate::slash::Command>,
     suggest_at: usize,
     suggest_closed: bool,
-    // CLI に取り込ませた画像の数（送ると一緒に届く）
-    images: usize,
+    // @ のファイルの候補に使う、作業場所のファイルの一覧（@ を打ち始めたときに読む）
+    files: Vec<String>,
     // CLI の入力の履歴（history.jsonl）を ↑ の履歴に足したか
     history_loaded: bool,
     _subscriptions: Vec<Subscription>,
@@ -123,7 +123,7 @@ impl ConversationView {
             commands: Vec::new(),
             suggest_at: 0,
             suggest_closed: false,
-            images: 0,
+            files: Vec::new(),
             history_loaded: false,
             _subscriptions: subscriptions,
             _poll: poll,
@@ -146,14 +146,8 @@ impl ConversationView {
 
     // 落としたパスを入力欄に足す（端末に落としたときと同じ書き方）
     pub fn input_paths(&mut self, paths: &[PathBuf], cx: &mut Context<Self>) {
-        let text = crate::terminal_view::terminal_paths(paths);
-        if text.is_empty() {
-            return;
-        }
-        self.input.update(cx, |input, cx| {
-            let joined = format!("{}{text}", input.text());
-            input.set_text(&joined, cx);
-        });
+        // 画像のファイルは「[画像 #1]」の印にし、入力欄の上に見本を出す。送るときにパスへ戻す
+        self.input.update(cx, |input, cx| input.add_paths(paths, cx));
     }
 
     // 記録の場所が変わったか、記録が伸びたら、前に読んだ所から後ろを読み足して読み物を作り直す
@@ -206,6 +200,25 @@ impl ConversationView {
 
     // 文を端末へ送る。メニューを出すコマンドなら、入力欄が消えるので見回りが端末の表示に戻す
     pub fn send(&mut self, text: String, cx: &mut Context<Self>) {
+        // 端末で CLI の入力欄に打ちかけの文があると、送った文がその後ろにつながる。消してから送り、消した文は ↑ の履歴に残す。
+        // 打ちかけを送る文の前に足す案は、端末を見ていない利用者には見えない文が混ざるため採らない
+        // 写した画像を貼ったときは、CLI の入力欄に画像の印（[Image #1]）が入っている。消すと画像も外れるため、そのときは消さない
+        static IMAGE_MARK: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| regex::Regex::new(r"\[Image #\d+\]").unwrap());
+        let pasted_image = self.input.read(cx).images().iter().any(|(_, a)| matches!(a, crate::input::Attachment::ClipImage(_)));
+        let leftover = self
+            .terminal
+            .read(cx)
+            .agent_input_box()
+            .map(|(b, _)| b.text)
+            .filter(|t| !pasted_image && !IMAGE_MARK.replace_all(t, "").trim().is_empty());
+        if let Some(left) = leftover {
+            let count = left.chars().count() + 1;
+            let mut keys = b"\x05".to_vec();
+            keys.extend(std::iter::repeat_n(0x7f, count));
+            self.terminal.update(cx, |t, cx| t.press(&keys, cx));
+            self.sent.retain(|s| s != &left);
+            self.sent.push(left);
+        }
         // ! で始まる文は、CLI のシェルのモードで打つ。! は打ち込みとして送らないとモードが切り替わらないため、
         // ! だけを先に打ち、CLI がモードを替えてから残りを送る
         match text.strip_prefix('!').filter(|rest| !rest.trim().is_empty()) {
@@ -221,7 +234,6 @@ impl ConversationView {
             }
             None => self.terminal.update(cx, |t, cx| t.submit_line(&text, cx)),
         }
-        self.images = 0;
         if !text.trim().is_empty() {
             self.sent.retain(|s| s != &text);
             self.sent.push(text.clone());
@@ -231,13 +243,39 @@ impl ConversationView {
         self.editor.update(cx, |e, cx| e.set_markdown_follow(cx));
     }
 
-    // 入力欄の文に合うコマンドの候補（多くて8件）。/ で始まり、空白を打つまでの間だけ出す
-    fn suggestions(&self, cx: &gpui::App) -> Vec<crate::slash::Command> {
+    // 入力欄の文に合う候補（多くて8件）。/ で始めたときはコマンド、最後の語が @ で始まるときはファイル
+    fn suggestions(&self, cx: &gpui::App) -> Vec<Suggestion> {
         let text = self.input.read(cx).text();
-        if self.suggest_closed || self.menu.is_some() || !text.starts_with('/') || text.contains(char::is_whitespace) {
+        if self.suggest_closed || self.menu.is_some() {
             return Vec::new();
         }
-        crate::slash::matches(&self.commands, &text[1..]).into_iter().take(8).cloned().collect()
+        if text.starts_with('/') && !text.contains(char::is_whitespace) {
+            return crate::slash::matches(&self.commands, &text[1..])
+                .into_iter()
+                .take(8)
+                .map(|c| Suggestion { label: format!("/{}", c.name), description: c.description.clone(), file_at: None })
+                .collect();
+        }
+        let token = text.rsplit(char::is_whitespace).next().unwrap_or("");
+        let Some(needle) = token.strip_prefix('@') else { return Vec::new() };
+        let at = text.len() - token.len();
+        crate::slash::match_files(&self.files, needle)
+            .into_iter()
+            .take(8)
+            .map(|f| Suggestion { label: format!("@{f}"), description: String::new(), file_at: Some(at) })
+            .collect()
+    }
+
+    // 候補を選んだ。コマンドは送り（Tab のときは名前を埋める）、ファイルは @ の語を置き換える
+    fn accept(&mut self, s: &Suggestion, send: bool, cx: &mut Context<Self>) {
+        match s.file_at {
+            Some(at) => {
+                let text = format!("{}{} ", &self.input.read(cx).text()[..at], s.label);
+                self.input.update(cx, |i, cx| i.set_text(&text, cx));
+            }
+            None if send => self.send(s.label.clone(), cx),
+            None => self.input.update(cx, |i, cx| i.set_text(&format!("{} ", s.label), cx)),
+        }
     }
 
     // 候補を読む。スキルを足しても拾えるように、/ を打ち始めるたびに読み直す
@@ -253,7 +291,6 @@ impl ConversationView {
         // 画像の貼り付けは、端末で Ctrl+V を押したのと同じにする（CLI が写しの画像を取り込む）
         if let InputEvent::PasteImage = event {
             self.terminal.update(cx, |t, cx| t.press(b"\x16", cx));
-            self.images += 1;
             cx.notify();
             return;
         }
@@ -274,7 +311,11 @@ impl ConversationView {
             if text == "/" {
                 self.load_commands(cx);
             }
-            if !text.starts_with('/') {
+            let token = text.rsplit(char::is_whitespace).next().unwrap_or("");
+            if token == "@" {
+                self.files = crate::slash::list_files(&self.terminal.read(cx).cwd());
+            }
+            if !text.starts_with('/') && !token.starts_with('@') {
                 self.suggest_closed = false;
             }
             self.suggest_at = 0;
@@ -283,7 +324,7 @@ impl ConversationView {
         let suggestions = self.suggestions(cx);
         if !suggestions.is_empty() {
             let at = self.suggest_at.min(suggestions.len() - 1);
-            let chosen = format!("/{}", suggestions[at].name);
+            let chosen = suggestions[at].clone();
             match event {
                 InputEvent::Up | InputEvent::Down => {
                     let n = suggestions.len();
@@ -291,14 +332,14 @@ impl ConversationView {
                     cx.notify();
                     return;
                 }
-                // Tab は名前を埋めて、続けて引数を打てるようにする
+                // Tab は名前を埋めて、続けて打てるようにする
                 InputEvent::Tab { back: false } => {
-                    self.input.update(cx, |i, cx| i.set_text(&format!("{chosen} "), cx));
+                    self.accept(&chosen, false, cx);
                     return;
                 }
-                // Enter は選んでいるコマンドを送る（CLI の候補と同じ）
+                // Enter はコマンドなら送り（CLI の候補と同じ）、ファイルなら埋める
                 InputEvent::Submit { .. } => {
-                    self.send(chosen, cx);
+                    self.accept(&chosen, true, cx);
                     return;
                 }
                 InputEvent::Cancel => {
@@ -333,7 +374,10 @@ impl ConversationView {
         match event {
             // ⇧Tab は CLI のモードの切り替え（通常・編集を自動で許可・計画など）。端末で押したのと同じにする
             InputEvent::Tab { back: true } => self.terminal.update(cx, |t, cx| t.press(b"\x1b[Z", cx)),
-            InputEvent::Submit { .. } => self.send(text, cx),
+            InputEvent::Submit { .. } => {
+                let full = self.input.read(cx).expanded_text();
+                self.send(full, cx)
+            }
             // 空のまま Esc は、端末で Esc を押したのと同じ（考え中なら中断）
             InputEvent::Cancel if text.is_empty() => self.terminal.update(cx, |t, cx| t.press(b"\x1b", cx)),
             InputEvent::Cancel => self.input.update(cx, |i, cx| i.set_text("", cx)),
@@ -408,7 +452,7 @@ impl Render for ConversationView {
             .child(crate::ui::icon("arrow-up", base * 1.1, if empty { muted } else { hsla(chrome.term_bg, 1.0) }))
             .tooltip(|_, cx| crate::tooltip::text("送る（Enter）", cx))
             .on_click(cx.listener(|view, _: &ClickEvent, _, cx| {
-                let text = view.input.read(cx).text().to_string();
+                let text = view.input.read(cx).expanded_text();
                 view.send(text, cx);
             }));
         let field = div()
@@ -539,23 +583,31 @@ impl Render for ConversationView {
                 std::iter::once("数字・クリック・↑↓ と Enter で選ぶ · Esc で取り消す".to_string()).chain(menu.hint.iter().cloned()).collect::<Vec<_>>().join(" · "),
             ))
         });
-        let images = (self.images > 0).then(|| {
-            div()
-                .flex()
-                .flex_row()
-                .gap_2()
-                .px_3()
-                .text_size(px(base * 0.86))
-                .text_color(muted)
-                .child(crate::ui::icon("file", base * 0.9, muted))
-                .child(format!("画像 {} 枚を添えています（送ると一緒に届きます）", self.images))
+        // 添えた画像の見本。入力欄の印（[画像 #1]）と同じ名前を下に添える
+        let attached = self.input.read(cx).images();
+        let images = (!attached.is_empty()).then(|| {
+            div().flex().flex_row().flex_wrap().gap_2().px_1().children(attached.into_iter().map(|(mark, a)| {
+                let source: Option<gpui::ImageSource> = match a {
+                    crate::input::Attachment::ClipImage(i) => Some(i.into()),
+                    crate::input::Attachment::ImagePath(p) => Some(p.into()),
+                    crate::input::Attachment::Text(_) => None,
+                };
+                div()
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .gap(px(2.0))
+                    .children(source.map(|s| gpui::img(s).size(px(base * 5.0)).rounded_md().object_fit(gpui::ObjectFit::Cover)))
+                    .child(div().text_size(px(base * 0.78)).text_color(muted).child(mark))
+            }))
         });
         let suggestions = self.suggestions(cx);
         let suggest_at = self.suggest_at.min(suggestions.len().saturating_sub(1));
         let suggest = (!suggestions.is_empty()).then(|| {
             let mut list = div().flex().flex_col().w_full().py_1().rounded_xl().border_1().border_color(border).bg(hover).text_size(px(base));
             for (i, c) in suggestions.iter().enumerate() {
-                let name = format!("/{}", c.name);
+                let name = c.label.clone();
+                let chosen = c.clone();
                 list = list.child(
                     div()
                         .id(("conv-slash", i))
@@ -569,12 +621,17 @@ impl Render for ConversationView {
                         .child(div().flex_none().text_color(accent).child(name.clone()))
                         .child(div().flex_1().min_w_0().overflow_hidden().text_ellipsis().whitespace_nowrap().text_color(muted).child(c.description.clone()))
                         .on_click(cx.listener(move |view, _: &ClickEvent, window, cx| {
-                            view.send(name.clone(), cx);
+                            view.accept(&chosen, true, cx);
                             view.focus(window, cx);
                         })),
                 );
             }
-            list.child(div().px_3().pt_1().text_size(px(base * 0.86)).text_color(muted).child("↑↓ で選ぶ · Enter で送る · Tab で名前を埋める · Esc で閉じる"))
+            let hint = if suggestions.first().is_some_and(|s| s.file_at.is_some()) {
+                "↑↓ で選ぶ · Enter か Tab で入れる · Esc で閉じる"
+            } else {
+                "↑↓ で選ぶ · Enter で送る · Tab で名前を埋める · Esc で閉じる"
+            };
+            list.child(div().px_3().pt_1().text_size(px(base * 0.86)).text_color(muted).child(hint))
         });
         div()
             .id("conversation")
@@ -588,6 +645,15 @@ impl Render for ConversationView {
             .capture_any_mouse_up(cx.listener(|view, event: &gpui::MouseUpEvent, window, cx| {
                 if event.button == gpui::MouseButton::Left {
                     view.focus(window, cx);
+                }
+            }))
+            // Ctrl+B（動いているコマンドを裏へ回す）は端末で押したのと同じにする。
+            // Ctrl+O・Ctrl+T・Ctrl+R は CLI の画面の中の表示を替えるだけで、この画面からは見えないため送らない
+            .capture_key_down(cx.listener(|view, e: &gpui::KeyDownEvent, _, cx| {
+                let k = &e.keystroke;
+                if k.modifiers.control && !k.modifiers.platform && !k.modifiers.alt && !k.modifiers.shift && k.key == "b" {
+                    view.terminal.update(cx, |t, cx| t.press(b"\x02", cx));
+                    cx.stop_propagation();
                 }
             }))
             // 地の色は外側の面が塗る。ここでも塗ると半透明が二重になる
@@ -638,6 +704,14 @@ pub fn shows_menu(screen: &str) -> bool {
         return false;
     }
     crate::permission::parse(screen).is_some() || tail.iter().any(|l| OPTION.is_match(l) || HINT.is_match(l))
+}
+
+// 入力欄の上に出す候補。file_at は、置き換える @ の語の始まり（ファイルの候補のとき）
+#[derive(Clone)]
+struct Suggestion {
+    label: String,
+    description: String,
+    file_at: Option<usize>,
 }
 
 // CLI が出している選択肢の札。問い（例「Do you want to proceed?」と実行するコマンド）・番号付きの選択肢・操作の案内

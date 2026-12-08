@@ -89,8 +89,27 @@ pub enum InputEvent {
     PasteImage,
 }
 
+// 会話の入力欄で、文の代わりに印を置いた添え物。送るときに印を中身へ戻す
+#[derive(Clone)]
+pub enum Attachment {
+    // 長い貼り付け。印は「[貼り付け #1 +12 行]」
+    Text(String),
+    // 画像のファイル（Finder で写した・落とした）。送るときはパスにする（CLI がパスの画像を取り込む）
+    ImagePath(std::path::PathBuf),
+    // 写した画像。貼り付けたときに CLI に取り込ませてあるので、送るときは何も足さない
+    ClipImage(std::sync::Arc<gpui::Image>),
+}
+
+// 長い貼り付けを印にする境目。CLI の「[Pasted text #1 +N lines]」に合わせる
+const PASTE_LINES: usize = 8;
+const PASTE_CHARS: usize = 800;
+
+const IMAGE_EXTENSIONS: [&str; 6] = ["png", "jpg", "jpeg", "gif", "webp", "heic"];
+
 pub struct TextInput {
     focus: FocusHandle,
+    // 印とその中身（会話の入力欄だけが使う）
+    attachments: Vec<(String, Attachment)>,
     content: String,
     placeholder: SharedString,
     selected: Range<usize>,
@@ -125,6 +144,7 @@ impl TextInput {
         let focus = cx.focus_handle();
         TextInput {
             focus,
+            attachments: Vec::new(),
             content: String::new(),
             placeholder: placeholder.into(),
             selected: 0..0,
@@ -156,7 +176,54 @@ impl TextInput {
         self.chat = true;
     }
 
+    /// 印を中身に戻した文（送る文）
+    pub fn expanded_text(&self) -> String {
+        let mut text = self.content.clone();
+        for (mark, a) in &self.attachments {
+            let value = match a {
+                Attachment::Text(t) => t.clone(),
+                Attachment::ImagePath(p) => crate::terminal_view::escape_path(&p.display().to_string()),
+                Attachment::ClipImage(_) => String::new(),
+            };
+            text = text.replace(mark.as_str(), &value);
+        }
+        text.trim().to_string()
+    }
+
+    /// 欄に印が残っている画像（印, 中身）。入力欄の上に見本を出すため
+    pub fn images(&self) -> Vec<(String, Attachment)> {
+        self.attachments.iter().filter(|(m, a)| !matches!(a, Attachment::Text(_)) && self.content.contains(m.as_str())).cloned().collect()
+    }
+
+    fn next_image_mark(&self) -> String {
+        format!("[画像 #{}]", self.attachments.iter().filter(|(_, a)| !matches!(a, Attachment::Text(_))).count() + 1)
+    }
+
+    /// パスを入れる。画像のファイルは印にする
+    pub fn add_paths(&mut self, paths: &[std::path::PathBuf], cx: &mut Context<Self>) {
+        let mut parts = Vec::new();
+        for p in paths {
+            let image = p.extension().and_then(|e| e.to_str()).is_some_and(|e| IMAGE_EXTENSIONS.contains(&e.to_lowercase().as_str()));
+            if image && self.chat {
+                let mark = self.next_image_mark();
+                self.attachments.push((mark.clone(), Attachment::ImagePath(p.clone())));
+                parts.push(mark);
+            } else {
+                parts.push(crate::terminal_view::escape_path(&p.display().to_string()));
+            }
+        }
+        if parts.is_empty() {
+            return;
+        }
+        let at = self.content.len();
+        let lead = if self.content.is_empty() || self.content.ends_with(char::is_whitespace) { "" } else { " " };
+        self.replace(at..at, &format!("{lead}{} ", parts.join(" ")), cx);
+    }
+
     pub fn set_text(&mut self, text: &str, cx: &mut Context<Self>) {
+        if text.is_empty() {
+            self.attachments.clear();
+        }
         self.content = if self.multiline { text.replace("\r\n", "\n") } else { text.replace(['\n', '\r'], " ") };
         self.selected = self.content.len()..self.content.len();
         self.marked = None;
@@ -443,7 +510,16 @@ impl Render for TextInput {
             .on_action(cx.listener(|this, _: &Paste, _, cx| {
                 let Some(item) = cx.read_from_clipboard() else { return };
                 if let Some(text) = item.text() {
-                    this.replace(this.selected.clone(), &text, cx);
+                    // 会話の入力欄では、長い貼り付けを印にして欄を短く保つ（CLI と同じ）
+                    let lines = text.lines().count();
+                    if this.chat && (lines > PASTE_LINES || text.chars().count() > PASTE_CHARS) {
+                        let n = this.attachments.iter().filter(|(_, a)| matches!(a, Attachment::Text(_))).count() + 1;
+                        let mark = format!("[貼り付け #{n} +{lines} 行]");
+                        this.attachments.push((mark.clone(), Attachment::Text(text)));
+                        this.replace(this.selected.clone(), &mark, cx);
+                    } else {
+                        this.replace(this.selected.clone(), &text, cx);
+                    }
                     return;
                 }
                 if !this.chat {
@@ -460,8 +536,14 @@ impl Render for TextInput {
                     .flatten()
                     .collect();
                 if !paths.is_empty() {
-                    this.replace(this.selected.clone(), &crate::terminal_view::terminal_paths(&paths), cx);
-                } else if item.entries().iter().any(|e| matches!(e, gpui::ClipboardEntry::Image(_))) {
+                    this.add_paths(&paths, cx);
+                } else if let Some(image) = item.entries().iter().find_map(|e| match e {
+                    gpui::ClipboardEntry::Image(i) => Some(i.clone()),
+                    _ => None,
+                }) {
+                    let mark = this.next_image_mark();
+                    this.attachments.push((mark.clone(), Attachment::ClipImage(std::sync::Arc::new(image))));
+                    this.replace(this.selected.clone(), &format!("{mark} "), cx);
                     cx.emit(InputEvent::PasteImage);
                 }
             }))

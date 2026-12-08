@@ -165,6 +165,59 @@ fn front_matter(text: &str) -> (Option<String>, Option<String>) {
     (name, description)
 }
 
+/// 作業場所のファイルの一覧（@ の候補）。git の管理下なら git に聞き、そうでなければ浅くたどる
+pub fn list_files(cwd: &Path) -> Vec<String> {
+    const MAX: usize = 20000;
+    let out = std::process::Command::new("git").arg("-C").arg(cwd).args(["ls-files", "--cached", "--others", "--exclude-standard"]).output();
+    if let Ok(out) = out.ok().filter(|o| o.status.success()).ok_or(()) {
+        return String::from_utf8_lossy(&out.stdout).lines().take(MAX).map(String::from).collect();
+    }
+    let mut files = Vec::new();
+    let mut stack = vec![(cwd.to_path_buf(), 0)];
+    while let Some((dir, depth)) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else { continue };
+        for e in entries.flatten() {
+            let name = e.file_name().to_string_lossy().to_string();
+            if name.starts_with('.') || name == "node_modules" || name == "target" {
+                continue;
+            }
+            let path = e.path();
+            if path.is_dir() {
+                if depth < 3 {
+                    stack.push((path, depth + 1));
+                }
+            } else if let Ok(rel) = path.strip_prefix(cwd) {
+                files.push(rel.display().to_string());
+                if files.len() >= MAX {
+                    return files;
+                }
+            }
+        }
+    }
+    files
+}
+
+/// ファイルの候補。ファイル名の頭が合うものを先に、パスに含むものを後に、短いパスほど先に並べる
+pub fn match_files<'a>(files: &'a [String], typed: &str) -> Vec<&'a String> {
+    let typed = typed.to_lowercase();
+    let mut hits: Vec<(u8, usize, &String)> = files
+        .iter()
+        .filter_map(|f| {
+            let lower = f.to_lowercase();
+            let name = lower.rsplit('/').next().unwrap_or(&lower);
+            if name.starts_with(&typed) {
+                Some((0, f.len(), f))
+            } else if lower.contains(&typed) {
+                Some((1, f.len(), f))
+            } else {
+                None
+            }
+        })
+        .collect();
+    hits.sort();
+    hits.into_iter().map(|(_, _, f)| f).collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -187,5 +240,12 @@ mod tests {
         assert_eq!(names.first(), Some(&"compact"));
         assert!(names.contains(&"frontend:component"));
         std::fs::remove_dir_all(&home).unwrap();
+    }
+
+    #[test]
+    fn ファイルの候補は名前の頭が合うものを先に出す() {
+        let files: Vec<String> = ["src/app.rs", "docs/mapping.md", "src/main.rs", "README.md"].iter().map(|s| s.to_string()).collect();
+        let hits: Vec<&str> = match_files(&files, "ma").iter().map(|s| s.as_str()).collect();
+        assert_eq!(hits, vec!["src/main.rs", "docs/mapping.md"]);
     }
 }
