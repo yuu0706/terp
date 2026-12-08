@@ -125,6 +125,9 @@ pub struct TerminalView {
     pub activity: Option<String>,
     // 動いているエージェントの会話（記録の場所）
     pub agent_session: Option<crate::transcript::Session>,
+    // 起動時に開き直した端末の、端末を隠して待つ期限と、エージェントの再開を打ったか。
+    // 会話の画面を出すか端末を出すかが決まるまでは、端末を描かない
+    pub opening: Option<(Instant, bool)>,
     // エージェントが編集したファイルと時刻（秒）
     pub edits: Vec<(PathBuf, i64)>,
     pub subagents: Vec<crate::transcript::Subagent>,
@@ -193,6 +196,7 @@ impl TerminalView {
                 quick: false,
                 activity: None,
                 agent_session: None,
+                opening: None,
                 edits: Vec::new(),
                 subagents: Vec::new(),
                 last_reply: None,
@@ -354,6 +358,19 @@ impl TerminalView {
 
     pub fn is_agent(&self) -> bool {
         agent::is_agent(self.process.as_ref().map(|p| p.name.as_str()))
+    }
+
+    /// 起動時に開き直していて、まだ端末を見せない間か。動いているプログラムが分かるまで待ち、
+    /// エージェントの再開を打った端末は、エージェントが動き出すまで待つ。期限を過ぎたら端末を見せる
+    pub fn is_opening(&self) -> bool {
+        let Some((until, resume)) = self.opening else { return false };
+        if Instant::now() >= until {
+            return false;
+        }
+        match &self.process {
+            None => true,
+            Some(p) => resume && !agent::is_agent(Some(&p.name)),
+        }
     }
 
     pub fn agent_state(&self) -> AgentState {

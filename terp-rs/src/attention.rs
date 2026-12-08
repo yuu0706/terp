@@ -13,7 +13,6 @@ use std::time::{Duration, Instant};
 impl TerpApp {
     pub(crate) fn poll(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.auto_title_scan(cx);
-        self.scan_conversations(window, cx);
         let focused = window.is_window_active();
         let visible: Vec<u64> = self.layout().map(|l| l.visible()).unwrap_or_default();
         for session in &self.sessions {
@@ -25,6 +24,8 @@ impl TerpApp {
                 }
             });
         }
+        // プロセスを読み直した後に出し分けを決める。前に決めると、起動したての端末が1回分遅れて会話の画面になる
+        self.scan_conversations(window, cx);
         let current = mtime(&config_path());
         if current != self.config_mtime {
             self.config_mtime = current;
@@ -52,7 +53,12 @@ impl TerpApp {
             self.refresh_repos(cx);
             self.scan_new_repos(cx);
         }
-        if self.poll_count % 3 == 0 {
+        // 記録がまだ見つからないエージェントの端末があるときは、毎回探す。会話の画面を早く出すため
+        let unfound = self.sessions.iter().any(|s| {
+            let v = s.view.read(cx);
+            crate::conversation::is_agent_program(v) && v.agent_session.as_ref().is_none_or(|a| a.file.is_none())
+        });
+        if unfound || self.poll_count % 3 == 0 {
             self.refresh_intel(cx);
         }
         if self.poll_count % 10 == 0 {
@@ -194,7 +200,13 @@ impl TerpApp {
         if targets.is_empty() {
             return;
         }
-        let cached = self.claude_cache.clone().filter(|(at, _)| at.elapsed() < Duration::from_secs(15)).map(|(_, m)| m);
+        // 控えに無い claude の端末があれば（起動したて）、控えを使わずに探し直す
+        let cached = self
+            .claude_cache
+            .clone()
+            .filter(|(at, m)| at.elapsed() < Duration::from_secs(15) && targets.iter().filter(|x| x.2 == "claude").all(|x| m.contains_key(&x.1)))
+            .map(|(_, m)| m);
+        let fresh = cached.is_none();
         self.intel_running = true;
         cx.spawn(async move |this, cx| {
             let (found, sessions) = cx
@@ -229,7 +241,7 @@ impl TerpApp {
                 .await;
             let _ = this.update(cx, |app, cx| {
                 app.intel_running = false;
-                if app.claude_cache.as_ref().is_none_or(|(at, _)| at.elapsed() >= Duration::from_secs(15)) {
+                if fresh {
                     app.claude_cache = Some((Instant::now(), sessions));
                 }
                 for (id, session, activity, subagents) in found {

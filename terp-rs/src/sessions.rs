@@ -11,6 +11,13 @@ use gpui::{
     App, Context, Entity, Focusable, Window, };
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::time::Duration;
+
+// 起動時に開き直した端末を、会話の画面か端末かが決まるまで隠しておく上限。
+// 常駐のプロセスにつなぎ直した端末は、動いているプログラムが分かれば決まる。
+// 会話を再開する行を打った端末は、シェルが起きて claude・codex が動き出すまで待つ。上限を過ぎたら端末を見せる（再開に失敗した画面を隠さないため）
+const OPENING_ATTACH: Duration = Duration::from_secs(5);
+const OPENING_RESUME: Duration = Duration::from_secs(20);
 
 impl TerpApp {
     pub(crate) fn spawn_session(&mut self, cwd: PathBuf, window: &mut Window, cx: &mut Context<Self>) -> Option<u64> {
@@ -61,6 +68,7 @@ impl TerpApp {
                     v.custom_name = s.custom_name.clone();
                     v.work_path = s.work_path.clone();
                     v.bypass = s.bypass && line.is_some();
+                    v.opening = Some((std::time::Instant::now() + OPENING_RESUME, line.is_some()));
                     v.save_meta(&workspace);
                     if let Some(line) = &line {
                         v.terminal.write(format!("{line}\r").as_bytes());
@@ -205,6 +213,7 @@ impl TerpApp {
                 view.work_path = work_path;
                 view.bypass = bypass;
                 view.quick = quick;
+                view.opening = Some((std::time::Instant::now() + OPENING_ATTACH, false));
             });
             let id = self.add_session(view, workspace.clone(), window, cx);
             // 小さいターミナルは、枠には戻さず隠したまま持つ

@@ -6,7 +6,7 @@ use crate::editor::{EditorEvent, FileEditor};
 use crate::input::{InputEvent, TextInput};
 use crate::terminal_view::TerminalView;
 use crate::transcript::{self, Kind};
-use gpui::{AnyElement, ClickEvent, Context, Entity, EventEmitter, FocusHandle, Focusable, Subscription, Task, Window, div, prelude::*, px};
+use gpui::{Animation, AnimationExt, AnyElement, ClickEvent, Context, Entity, EventEmitter, FocusHandle, Focusable, Subscription, Task, Window, div, prelude::*, px};
 use serde_json::Value;
 use std::fmt::Write as _;
 use std::collections::HashSet;
@@ -125,6 +125,10 @@ impl ConversationView {
                 cx.notify();
             }
         }
+        // 考え中の経過の時間を進める。端末は黙って考えている間は描き直しを知らせないため
+        if self.terminal.read(cx).agent_state() == crate::agent::AgentState::Working {
+            cx.notify();
+        }
         let Some((file, kind)) = source else { return };
         let stamp = std::fs::metadata(&file).ok().map(|m| (m.modified().unwrap_or(SystemTime::UNIX_EPOCH), m.len()));
         if stamp == self.seen || self.loading {
@@ -213,6 +217,8 @@ impl Render for ConversationView {
         let term = self.terminal.read(cx);
         let state = term.agent.text(std::time::Instant::now());
         let program = term.process.as_ref().map(|p| p.name.clone()).unwrap_or_default();
+        let working = term.agent_state() == crate::agent::AgentState::Working;
+        let activity = term.activity.clone();
         let empty = self.input.read(cx).text().trim().is_empty();
         let body: AnyElement = if self.source.is_none() {
             div()
@@ -222,7 +228,7 @@ impl Render for ConversationView {
                 .justify_center()
                 .text_size(px(base))
                 .text_color(muted)
-                .child(if term.is_agent() { "会話の記録を探しています" } else { "この端末で claude・codex が動いていません" })
+.child(if term.is_agent() { "会話を開いています" } else { "この端末で claude・codex が動いていません" })
                 .into_any_element()
         } else {
             div().flex_1().min_h_0().child(self.editor.clone()).into_any_element()
@@ -268,12 +274,36 @@ impl Render for ConversationView {
             .px_1()
             .text_size(px(base * 0.86))
             .child(div().flex_1().min_w_0().overflow_hidden().text_ellipsis().whitespace_nowrap().text_color(muted).child(
-                [program, state].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" · "),
+                // 考え中は入力欄の上の帯に出すため、ここには繰り返さない
+                [program, if working { String::new() } else { state.clone() }].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" · "),
             ))
             .child(small("conv-interrupt", "中断（Esc）").on_click(cx.listener(|view, _: &ClickEvent, _, cx| {
                 view.terminal.update(cx, |t, cx| t.press(b"\x1b", cx));
             })))
             .child(small("conv-terminal", "端末の表示（⌘⇧C）").on_click(cx.listener(|_, _: &ClickEvent, _, cx| cx.emit(ConversationEvent::ShowTerminal))));
+        // 考え中は、入力欄のすぐ上に、色の付いた点滅する印と経過の時間、いま行っていることを出す。
+        // 下の帯の小さな薄い文字だけでは、応答を待っているのか終わったのかが見分けにくかったため
+        let thinking = working.then(|| {
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap_2()
+                .w_full()
+                .px_3()
+                .py_1()
+                .text_size(px(base))
+                .child(
+                    div()
+                        .flex_none()
+                        .size(px(base * 0.6))
+                        .rounded_full()
+                        .bg(accent)
+                        .with_animation("conv-thinking", Animation::new(Duration::from_millis(1400)).repeat().with_easing(gpui::pulsating_between(0.25, 1.0)), |d, t| d.opacity(t)),
+                )
+                .child(div().flex_none().text_color(accent).font_weight(gpui::FontWeight::SEMIBOLD).child(state.clone()))
+                .child(div().flex_1().min_w_0().overflow_hidden().text_ellipsis().whitespace_nowrap().text_color(text).children(activity))
+        });
         div()
             .id("conversation")
             .size_full()
@@ -284,7 +314,7 @@ impl Render for ConversationView {
             // 地の色は外側の面が塗る。ここでも塗ると半透明が二重になる
             .child(body)
             .child(div().flex_none().flex().flex_col().items_center().px_6().pt_2().pb_3().child(
-                div().w_full().max_w(width).flex().flex_col().gap_1().child(field).child(footer),
+                div().w_full().max_w(width).flex().flex_col().gap_1().children(thinking).child(field).child(footer),
             ))
     }
 }
@@ -331,7 +361,7 @@ pub fn shows_menu(screen: &str) -> bool {
     crate::permission::parse(screen).is_some() || tail.iter().any(|l| OPTION.is_match(l) || HINT.is_match(l))
 }
 
-fn is_agent_program(view: &TerminalView) -> bool {
+pub(crate) fn is_agent_program(view: &TerminalView) -> bool {
     view.is_agent() && view.process.as_ref().is_some_and(|p| p.name == "claude" || p.name == "codex")
 }
 
@@ -346,9 +376,20 @@ impl crate::app::TerpApp {
         if !is_agent_program(view) || view.agent_state() == crate::agent::AgentState::Waiting {
             return None;
         }
-        // 記録が見つかるまでは端末を出す（起動したての確かめの画面に答えられるように）
-        view.agent_session.as_ref()?.file.as_ref()?;
+        // 記録が見つかる前から会話の画面を出し、「会話を開いています」と出す。起動したての確かめの画面はメニューとして端末に戻す
         self.conversations.get(&id).map(|(c, _)| c.clone())
+    }
+
+    /// 会話の画面か端末かが決まるまで、端末を隠して待つか。起動時に開き直している間と、
+    /// エージェントが動き出してから会話の画面を用意するまで（次の見回りまで）の間
+    pub(crate) fn conversation_pending(&self, id: u64, cx: &gpui::App) -> bool {
+        let st = &self.conversation_state;
+        if st.off.contains(&id) || st.blocked.contains(&id) {
+            return false;
+        }
+        let Some(session) = self.session(id) else { return false };
+        let view = session.view.read(cx);
+        view.is_opening() || (is_agent_program(view) && !self.conversations.contains_key(&id) && view.agent_state() != crate::agent::AgentState::Waiting)
     }
 
     // 1秒ごとの見回り。エージェントの端末に会話の画面を用意し、メニューが出ているかを確かめ、出し分けが変わったら入力の向け先を直す
@@ -359,6 +400,15 @@ impl crate::app::TerpApp {
             .filter(|s| is_agent_program(s.view.read(cx)))
             .map(|s| (s.id, s.view.clone(), shows_menu(&s.view.read(cx).screen_text())))
             .collect();
+        // 待つのを終えた端末は印を消して描き直す（期限切れは端末から知らせが来ないため）
+        let settled: Vec<Entity<TerminalView>> =
+            self.sessions.iter().filter(|s| s.view.read(cx).opening.is_some() && !s.view.read(cx).is_opening()).map(|s| s.view.clone()).collect();
+        if !settled.is_empty() {
+            for view in settled {
+                view.update(cx, |v, _| v.opening = None);
+            }
+            cx.notify();
+        }
         let alive: HashSet<u64> = agents.iter().map(|(id, _, _)| *id).collect();
         self.conversations.retain(|id, _| alive.contains(id));
         for (id, view, menu) in agents {

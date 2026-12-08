@@ -333,6 +333,19 @@ impl TerpApp {
             // 地の色は外側の面が塗っている。ここでも塗ると半透明が二重になり、枠の中だけ透けなくなる
             Some(session) => match self.shown_conversation(session.id, cx) {
                 Some(conv) => div().size_full().child(conv).into_any_element(),
+                // 会話の画面を用意している間は、端末を見せずに待つ。シェルの起動や再開の行の打ち込みが見えないように
+                None if self.conversation_pending(session.id, cx) => {
+                    let view = session.view.read(cx);
+                    let agent = view.opening.is_some_and(|(_, resume)| resume) || view.is_agent();
+                    div()
+                        .size_full()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .text_color(p.muted)
+                        .when(agent, |d| d.child("会話を開いています"))
+                        .into_any_element()
+                }
                 None => {
                     let sid = session.id;
                     // 端末の表示に固定した端末には、会話の表示へ戻るボタンを重ねる（⌘⇧C を外した後の戻り道）

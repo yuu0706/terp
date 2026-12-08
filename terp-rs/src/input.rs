@@ -486,6 +486,97 @@ struct TextElement {
     input: Entity<TextInput>,
 }
 
+/// 高さを決めるときに組んだ行。同じ幅なら描くときにそのまま使う
+pub struct Laid {
+    width: Pixels,
+    lines: Vec<(usize, ShapedLine)>,
+}
+
+/// 欄の文を、見える行ごとの (文の中の始まりの位置, 字形) に組む。wrap があれば、その幅で折り返す
+fn shape_lines(input: &TextInput, wrap: Option<Pixels>, muted: gpui::Hsla, window: &Window) -> Vec<(usize, ShapedLine)> {
+    let style = window.text_style();
+    let empty = input.content.is_empty();
+    let color = if empty { muted } else { style.color };
+    let font_size = style.font_size.to_pixels(window.rem_size());
+    let source: String = if empty { input.placeholder.to_string() } else { input.content.clone() };
+    let mut lines = Vec::new();
+    let mut offset = 0;
+    for text in source.split('\n') {
+        let start = offset;
+        offset += text.len() + 1;
+        let mut runs = Vec::new();
+        let base = TextRun { len: 0, font: style.font(), color, background_color: None, underline: None, strikethrough: None };
+        // 変換中の文字は下線を引く
+        match input.marked.as_ref().filter(|_| !empty) {
+            Some(m) if m.start < start + text.len() && m.end > start => {
+                let a = m.start.max(start) - start;
+                let b = m.end.min(start + text.len()) - start;
+                runs.push(TextRun { len: a, ..base.clone() });
+                runs.push(TextRun { len: b - a, underline: Some(UnderlineStyle { color: Some(color), thickness: px(1.0), wavy: false }), ..base.clone() });
+                runs.push(TextRun { len: text.len() - b, ..base.clone() });
+            }
+            _ => runs.push(TextRun { len: text.len(), ..base.clone() }),
+        }
+        let runs: Vec<TextRun> = runs.into_iter().filter(|r| r.len > 0).collect();
+        let shaped = window.text_system().shape_line(SharedString::from(text.to_string()), font_size, &runs, None);
+        let Some(width) = wrap.filter(|w| shaped.width > *w) else {
+            lines.push((start, shaped));
+            continue;
+        };
+        // 字形の位置から折り返す所を決め、切った断片ごとに組み直す
+        // ShapedLine を切り分ける手段が gpui に無いため。WrappedLine（shape_text）は描けるが、行ごとの位置の引き方が
+        // 欄の他の処理（カーソル・範囲・変換の窓の位置）と合わないため採らない
+        let mut glyphs: Vec<(usize, f32)> = shaped.runs.iter().flat_map(|r| r.glyphs.iter().map(|g| (g.index, f32::from(g.position.x)))).collect();
+        glyphs.sort_by_key(|g| g.0);
+        let starts = wrap_starts(text, &glyphs, f32::from(shaped.width), f32::from(width) - 2.0);
+        for (k, &a) in starts.iter().enumerate() {
+            let b = starts.get(k + 1).copied().unwrap_or(text.len());
+            let piece = slice_runs(&runs, a, b);
+            let shaped = window.text_system().shape_line(SharedString::from(text[a..b].to_string()), font_size, &piece, None);
+            lines.push((start + a, shaped));
+        }
+    }
+    lines
+}
+
+/// 1つの行を幅 width で折り返したときの、各行の始まりの位置（先頭の 0 を含む）。
+/// glyphs は字形の (文の中の位置, 左端の x) を位置の順に並べたもの、total は行全体の幅。
+/// 空白があれば空白の後ろで切り、無ければ（日本語など）字の境目で切る
+fn wrap_starts(text: &str, glyphs: &[(usize, f32)], total: f32, width: f32) -> Vec<usize> {
+    let mut starts = vec![0];
+    let (mut row_start, mut x0) = (0usize, 0f32);
+    let mut space: Option<(usize, f32)> = None;
+    for (k, &(i, x)) in glyphs.iter().enumerate() {
+        let right = glyphs.get(k + 1).map(|g| g.1).unwrap_or(total);
+        if right - x0 > width && i > row_start {
+            let (at, ax) = space.filter(|s| s.0 > row_start && s.0 <= i).unwrap_or((i, x));
+            starts.push(at);
+            (row_start, x0) = (at, ax);
+            space = None;
+        }
+        if text[i..].starts_with(' ')
+            && let Some(&next) = glyphs.get(k + 1)
+        {
+            space = Some(next);
+        }
+    }
+    starts
+}
+
+/// 行全体の書式の並びから、a..b の断片の分を切り出す
+fn slice_runs(runs: &[TextRun], a: usize, b: usize) -> Vec<TextRun> {
+    let mut out = Vec::new();
+    let mut at = 0;
+    for run in runs {
+        let (s, e) = (at.max(a), (at + run.len).min(b));
+        if s < e {
+            out.push(TextRun { len: e - s, ..run.clone() });
+        }
+        at += run.len;
+    }
+    out
+}
+
 pub struct TextPrepaint {
     lines: Vec<(usize, ShapedLine)>,
     cursor: Option<PaintQuad>,
@@ -494,7 +585,7 @@ pub struct TextPrepaint {
 }
 
 impl gpui::Element for TextElement {
-    type RequestLayoutState = ();
+    type RequestLayoutState = Option<Laid>;
     type PrepaintState = TextPrepaint;
 
     fn id(&self) -> Option<ElementId> {
@@ -505,13 +596,25 @@ impl gpui::Element for TextElement {
         None
     }
 
-    fn request_layout(&mut self, _: Option<&GlobalElementId>, _: Option<&gpui::InspectorElementId>, window: &mut Window, cx: &mut App) -> (LayoutId, ()) {
+    fn request_layout(&mut self, _: Option<&GlobalElementId>, _: Option<&gpui::InspectorElementId>, window: &mut Window, cx: &mut App) -> (LayoutId, Option<Laid>) {
+        let muted = hsla(cx.global::<Appearance>().chrome.text_muted, 1.0);
         let input = self.input.read(cx);
-        let rows = if input.multiline { input.content.split('\n').count().max(input.min_rows) } else { 1 };
+        // 複数行の欄は、前に描いた幅で折り返して行の数を決める。幅が変わったときは prepaint で組み直す
+        // 幅の決まる前に高さを決める必要があるため。高さを測る関数（request_measured_layout）に字形の組み立てを渡す案は、
+        // 欄の中身を 'static の閉包へ写すことになり、打つたびに文全体を写すため採らない
+        let laid = match (input.multiline, input.last_bounds) {
+            (true, Some(b)) => Some(Laid { width: b.size.width, lines: shape_lines(input, Some(b.size.width), muted, window) }),
+            _ => None,
+        };
+        let rows = match (&laid, input.multiline) {
+            (Some(l), _) => l.lines.len().max(input.min_rows),
+            (None, true) => input.content.split('\n').count().max(input.min_rows),
+            (None, false) => 1,
+        };
         let mut style = Style::default();
         style.size.width = relative(1.).into();
         style.size.height = (window.line_height() * rows as f32).into();
-        (window.request_layout(style, [], cx), ())
+        (window.request_layout(style, [], cx), laid)
     }
 
     fn prepaint(
@@ -519,39 +622,23 @@ impl gpui::Element for TextElement {
         _: Option<&GlobalElementId>,
         _: Option<&gpui::InspectorElementId>,
         bounds: Bounds<Pixels>,
-        _: &mut (),
+        laid: &mut Option<Laid>,
         window: &mut Window,
         cx: &mut App,
     ) -> TextPrepaint {
         let chrome = cx.global::<Appearance>().chrome.clone();
         let input = self.input.read(cx);
-        let style = window.text_style();
         let empty = input.content.is_empty();
-        let color = if empty { hsla(chrome.text_muted, 1.0) } else { style.color };
-        let font_size = style.font_size.to_pixels(window.rem_size());
         let line_height = window.line_height();
-        let source: String = if empty { input.placeholder.to_string() } else { input.content.clone() };
-        let mut lines = Vec::new();
-        let mut offset = 0;
-        for text in source.split('\n') {
-            let start = offset;
-            offset += text.len() + 1;
-            let mut runs = Vec::new();
-            let base = TextRun { len: 0, font: style.font(), color, background_color: None, underline: None, strikethrough: None };
-            // 変換中の文字は下線を引く
-            match input.marked.as_ref().filter(|_| !empty) {
-                Some(m) if m.start < start + text.len() && m.end > start => {
-                    let a = m.start.max(start) - start;
-                    let b = m.end.min(start + text.len()) - start;
-                    runs.push(TextRun { len: a, ..base.clone() });
-                    runs.push(TextRun { len: b - a, underline: Some(UnderlineStyle { color: Some(color), thickness: px(1.0), wavy: false }), ..base.clone() });
-                    runs.push(TextRun { len: text.len() - b, ..base.clone() });
-                }
-                _ => runs.push(TextRun { len: text.len(), ..base.clone() }),
-            }
-            let runs: Vec<TextRun> = runs.into_iter().filter(|r| r.len > 0).collect();
-            let shaped = window.text_system().shape_line(SharedString::from(text.to_string()), font_size, &runs, None);
-            lines.push((start, shaped));
+        let wrap = input.multiline.then_some(bounds.size.width);
+        let lines = match laid.take() {
+            Some(l) if Some(l.width) == wrap => l.lines,
+            _ => shape_lines(input, wrap, hsla(chrome.text_muted, 1.0), window),
+        };
+        // 幅が変わって折り返しの行の数が変わったら、高さを決め直すためにもう一度描く
+        if input.multiline && (line_height * lines.len().max(input.min_rows) as f32 - bounds.size.height).abs() > px(0.5) {
+            let entity = self.input.entity_id();
+            window.on_next_frame(move |_, cx| cx.notify(entity));
         }
         let locate = |i: usize| -> (usize, Pixels) {
             if empty {
@@ -597,7 +684,7 @@ impl gpui::Element for TextElement {
         _: Option<&GlobalElementId>,
         _: Option<&gpui::InspectorElementId>,
         bounds: Bounds<Pixels>,
-        _: &mut (),
+        _: &mut Option<Laid>,
         prepaint: &mut TextPrepaint,
         window: &mut Window,
         cx: &mut App,
@@ -648,6 +735,20 @@ impl gpui::Element for TextElement {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn 欄の幅で折り返す() {
+        // 1字 10 の幅で、幅 25 の欄。2字ずつの行になる
+        let text = "あいうえおか";
+        let glyphs: Vec<(usize, f32)> = text.char_indices().enumerate().map(|(k, (i, _))| (i, k as f32 * 10.0)).collect();
+        assert_eq!(super::wrap_starts(text, &glyphs, 60.0, 25.0), vec![0, 6, 12]);
+        // 空白があれば、語の途中でなく空白の後ろで切る
+        let text = "ab cdef";
+        let glyphs: Vec<(usize, f32)> = (0..text.len()).map(|i| (i, i as f32 * 10.0)).collect();
+        assert_eq!(super::wrap_starts(text, &glyphs, 70.0, 45.0), vec![0, 3]);
+        // 収まる行は切らない
+        assert_eq!(super::wrap_starts(text, &glyphs, 70.0, 100.0), vec![0]);
+    }
+
     #[test]
     fn 単語の境目() {
         use unicode_segmentation::UnicodeSegmentation;
