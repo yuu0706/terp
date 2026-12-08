@@ -333,7 +333,35 @@ impl TerpApp {
             // 地の色は外側の面が塗っている。ここでも塗ると半透明が二重になり、枠の中だけ透けなくなる
             Some(session) => match self.shown_conversation(session.id, cx) {
                 Some(conv) => div().size_full().child(conv).into_any_element(),
-                None => div().size_full().child(gpui::AnyView::from(session.view.clone()).cached(gpui::StyleRefinement::default().size_full())).into_any_element(),
+                None => {
+                    let sid = session.id;
+                    // 端末の表示に固定した端末には、会話の表示へ戻るボタンを重ねる（⌘⇧C を外した後の戻り道）
+                    let back = self.conversation_pinned_off(sid).then(|| {
+                        div()
+                            .id(("conv-back", sid))
+                            .absolute()
+                            .top_2()
+                            .right_4()
+                            .px_2()
+                            .py(px(2.0))
+                            .rounded_md()
+                            .border_1()
+                            .border_color(p.border)
+                            .bg(p.term_bg)
+                            .text_xs()
+                            .text_color(p.text)
+                            .hover(|s| s.bg(p.hover))
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .on_click(cx.listener(move |app, _: &ClickEvent, window, cx| app.back_to_conversation(sid, window, cx)))
+                            .child("会話の表示に戻る")
+                    });
+                    div()
+                        .relative()
+                        .size_full()
+                        .child(gpui::AnyView::from(session.view.clone()).cached(gpui::StyleRefinement::default().size_full()))
+                        .children(back)
+                        .into_any_element()
+                }
             },
             None if file.is_some() => div().size_full().children(file).into_any_element(),
             None => div()

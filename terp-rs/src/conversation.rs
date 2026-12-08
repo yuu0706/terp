@@ -9,13 +9,14 @@ use crate::transcript::{self, Kind};
 use gpui::{AnyElement, ClickEvent, Context, Entity, EventEmitter, FocusHandle, Focusable, Subscription, Task, Window, div, prelude::*, px};
 use serde_json::Value;
 use std::fmt::Write as _;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::time::{Duration, SystemTime};
 
 const POLL: Duration = Duration::from_millis(700);
 
 pub enum ConversationEvent {
-    // 端末の表示に戻す（スラッシュコマンドの結果やメニューを端末で見るため）
+    // 端末の表示に固定する（利用者が選んだとき）
     ShowTerminal,
     OpenLink(crate::links::Target, PathBuf, bool),
 }
@@ -138,7 +139,7 @@ impl ConversationView {
         .detach();
     }
 
-    // 文を端末へ送る。スラッシュコマンドの結果やメニューは端末の画面にしか出ないため、端末の表示に戻す
+    // 文を端末へ送る。メニューを出すコマンドなら、入力欄が消えるので見回りが端末の表示に戻す
     pub fn send(&mut self, text: String, cx: &mut Context<Self>) {
         self.terminal.update(cx, |t, cx| t.submit_line(&text, cx));
         if !text.trim().is_empty() {
@@ -148,9 +149,6 @@ impl ConversationView {
         self.sent_at = None;
         self.input.update(cx, |i, cx| i.set_text("", cx));
         self.editor.update(cx, |e, cx| e.set_markdown_follow(cx));
-        if text.trim_start().starts_with('/') {
-            cx.emit(ConversationEvent::ShowTerminal);
-        }
     }
 
     fn on_input(&mut self, event: InputEvent, cx: &mut Context<Self>) {
@@ -237,45 +235,124 @@ impl Render for ConversationView {
     }
 }
 
+// 端末ごとの出し分け。claude・codex が動く端末は会話の画面を出し、CLI が入力欄を出していない間
+// （メニュー・許可の確認・起動時の確かめ）は端末を出す。入力欄が無い画面で会話の画面から Enter を送ると、
+// メニューの既定の項目が選ばれてしまうため
+#[derive(Default)]
+pub struct ConversationState {
+    // 利用者が端末の表示に固定した端末
+    pub off: HashSet<u64>,
+    // CLI の入力欄が見えない端末と、続けて見えなかった回数（1回だけの見落としでは切り替えない）
+    blocked: HashSet<u64>,
+    misses: HashMap<u64, u8>,
+    // 前の見回りで会話の画面を出していた端末（切り替わったら入力の向け先を直す）
+    shown: HashSet<u64>,
+}
+
+impl ConversationState {
+    pub fn forget(&mut self, id: u64) {
+        self.off.remove(&id);
+        self.blocked.remove(&id);
+        self.misses.remove(&id);
+        self.shown.remove(&id);
+    }
+}
+
+const BLOCK_AFTER_MISSES: u8 = 2;
+
+fn is_agent_program(view: &TerminalView) -> bool {
+    view.is_agent() && view.process.as_ref().is_some_and(|p| p.name == "claude" || p.name == "codex")
+}
+
 impl crate::app::TerpApp {
-    // 会話の画面で出している端末なら、その画面。許可待ちの間と、エージェントが動いていない間は端末を出す
+    // 会話の画面を出している端末なら、その画面
     pub(crate) fn shown_conversation(&self, id: u64, cx: &gpui::App) -> Option<Entity<ConversationView>> {
-        if !self.conversation_on.contains(&id) {
+        let st = &self.conversation_state;
+        if st.off.contains(&id) || st.blocked.contains(&id) {
             return None;
         }
         let view = self.session(id)?.view.read(cx);
-        if !view.is_agent() || view.agent_state() == crate::agent::AgentState::Waiting {
+        if !is_agent_program(view) || view.agent_state() == crate::agent::AgentState::Waiting {
             return None;
         }
+        // 記録が見つかるまでは端末を出す（起動したての確かめの画面に答えられるように）
+        view.agent_session.as_ref()?.file.as_ref()?;
         self.conversations.get(&id).map(|(c, _)| c.clone())
     }
 
-    pub(crate) fn toggle_active_conversation(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(id) = self.active_id().filter(|id| self.session(*id).is_some()) {
-            self.toggle_conversation(id, window, cx);
-        }
-    }
-
-    // 端末の表示と会話の表示を切り替える（⌘⇧C）
-    pub(crate) fn toggle_conversation(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.conversation_on.remove(&id) {
-            let Some(view) = self.session(id).map(|s| s.view.clone()) else { return };
+    // 1秒ごとの見回り。エージェントの端末に会話の画面を用意し、入力欄の有無を確かめ、出し分けが変わったら入力の向け先を直す
+    pub(crate) fn scan_conversations(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let agents: Vec<(u64, Entity<TerminalView>, bool)> = self
+            .sessions
+            .iter()
+            .filter(|s| is_agent_program(s.view.read(cx)))
+            .map(|s| (s.id, s.view.clone(), s.view.read(cx).agent_input_box().is_some()))
+            .collect();
+        let alive: HashSet<u64> = agents.iter().map(|(id, _, _)| *id).collect();
+        self.conversations.retain(|id, _| alive.contains(id));
+        for (id, view, has_box) in agents {
+            let st = &mut self.conversation_state;
+            if has_box {
+                st.misses.remove(&id);
+                st.blocked.remove(&id);
+            } else {
+                let n = st.misses.entry(id).or_default();
+                *n = n.saturating_add(1);
+                if *n >= BLOCK_AFTER_MISSES {
+                    st.blocked.insert(id);
+                }
+            }
             if !self.conversations.contains_key(&id) {
                 let conv = cx.new(|cx| ConversationView::new(view, window, cx));
                 let subscription = cx.subscribe_in(&conv, window, move |app, _, event: &ConversationEvent, window, cx| match event {
-                    ConversationEvent::ShowTerminal => {
-                        app.conversation_on.remove(&id);
-                        app.refocus(window, cx);
-                        cx.notify();
-                    }
+                    ConversationEvent::ShowTerminal => app.set_conversation_off(id, true, window, cx),
                     ConversationEvent::OpenLink(target, base, alternate) => app.open_link_target(target.clone(), base, None, *alternate, window, cx),
                 });
                 self.conversations.insert(id, (conv, subscription));
             }
-            self.conversation_on.insert(id);
+        }
+        let shown: HashSet<u64> = alive.iter().copied().filter(|id| self.shown_conversation(*id, cx).is_some()).collect();
+        if shown != self.conversation_state.shown {
+            let active = self.active_id();
+            let changed = active.is_some_and(|a| shown.contains(&a) != self.conversation_state.shown.contains(&a));
+            self.conversation_state.shown = shown;
+            if changed {
+                self.refocus(window, cx);
+            }
+            cx.notify();
+        }
+    }
+
+    fn set_conversation_off(&mut self, id: u64, off: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if off {
+            self.conversation_state.off.insert(id);
+        } else {
+            self.conversation_state.off.remove(&id);
+        }
+        let shown = self.shown_conversation(id, cx).is_some();
+        if shown {
+            self.conversation_state.shown.insert(id);
+        } else {
+            self.conversation_state.shown.remove(&id);
         }
         self.refocus(window, cx);
         cx.notify();
+    }
+
+    // 端末の表示に固定しているか（枠に「会話の表示に戻る」を出す）
+    pub(crate) fn conversation_pinned_off(&self, id: u64) -> bool {
+        self.conversation_state.off.contains(&id) && self.conversations.contains_key(&id)
+    }
+
+    pub(crate) fn back_to_conversation(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) {
+        self.set_conversation_off(id, false, window, cx);
+    }
+
+    // 端末の表示と会話の表示を切り替える（⌘⇧C）。不具合で会話の画面から話せないときの逃げ道として当面残す
+    pub(crate) fn toggle_active_conversation(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(id) = self.active_id().filter(|id| self.conversations.contains_key(id)) else { return };
+        let off = !self.conversation_state.off.contains(&id);
+        self.set_conversation_off(id, off, window, cx);
     }
 }
 

@@ -13,6 +13,7 @@ use std::time::{Duration, Instant};
 impl TerpApp {
     pub(crate) fn poll(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.auto_title_scan(cx);
+        self.scan_conversations(window, cx);
         let focused = window.is_window_active();
         let visible: Vec<u64> = self.layout().map(|l| l.visible()).unwrap_or_default();
         for session in &self.sessions {

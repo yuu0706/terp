@@ -415,7 +415,7 @@ impl TerpApp {
         }
         self.sessions.retain(|s| s.id != id);
         self.conversations.remove(&id);
-        self.conversation_on.remove(&id);
+        self.conversation_state.forget(id);
         self.recent.retain(|r| *r != id);
         if was_active {
             match self.active_id() {

@@ -200,9 +200,9 @@ pub struct TerpApp {
     // シェルの pid ごとの claude の会話（15秒使い回す）
     pub(crate) claude_cache: Option<(Instant, HashMap<i32, (String, Option<PathBuf>)>)>,
     pub(crate) dialog: Option<crate::overlay::Dialog>,
-    // 端末ごとの会話の画面と、会話の画面で出している端末（conversation.rs）
+    // 端末ごとの会話の画面と、その出し分け（conversation.rs）
     pub(crate) conversations: HashMap<u64, (Entity<crate::conversation::ConversationView>, Subscription)>,
-    pub(crate) conversation_on: std::collections::HashSet<u64>,
+    pub(crate) conversation_state: crate::conversation::ConversationState,
     pub(crate) _poll: Task<()>,
 }
 
@@ -489,7 +489,7 @@ impl TerpApp {
             menu: None,
             dialog: None,
             conversations: HashMap::new(),
-            conversation_on: std::collections::HashSet::new(),
+            conversation_state: Default::default(),
             repos: HashMap::new(),
             repos_loading: false,
             agents: Vec::new(),
