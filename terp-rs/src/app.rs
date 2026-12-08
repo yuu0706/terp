@@ -201,7 +201,7 @@ pub struct TerpApp {
     pub(crate) claude_cache: Option<(Instant, HashMap<i32, (String, Option<PathBuf>)>)>,
     pub(crate) dialog: Option<crate::overlay::Dialog>,
     // 端末ごとの会話の画面と、その出し分け（conversation.rs）
-    pub(crate) conversations: HashMap<u64, (Entity<crate::conversation::ConversationView>, Subscription)>,
+    pub(crate) conversations: HashMap<u64, (Entity<crate::conversation::ConversationView>, Vec<Subscription>)>,
     pub(crate) conversation_state: crate::conversation::ConversationState,
     pub(crate) _poll: Task<()>,
 }

@@ -1182,9 +1182,15 @@ impl FileEditor {
             segments: std::cell::RefCell::new(Vec::new()),
             selection,
             selection_color,
+            font_base: self.conversation.then(|| f32::from(cx.global::<Appearance>().font_size)),
             hits: self.preview_hits.clone(),
         };
-        let items: Vec<AnyElement> = blocks.iter().map(|block| div().max_w(px(820.0)).child(render_block(block, &ctx, &mut counter, cx)).into_any_element()).collect();
+        let items: Vec<AnyElement> = if self.conversation {
+            let source = b.text().to_string();
+            conversation_items(&source, &ctx, &mut counter, cx)
+        } else {
+            blocks.iter().map(|block| div().max_w(px(820.0)).child(render_block(block, &ctx, &mut counter, cx)).into_any_element()).collect()
+        };
         // 選んだ範囲を写すための、文書の全体の文字（塊の間は改行1つ）
         let mut whole = String::new();
         for (start, text) in ctx.segments.borrow().iter() {
@@ -1194,6 +1200,7 @@ impl FileEditor {
             whole.push_str(text);
         }
         self.preview_text = whole;
+        let ctx_base = ctx.font_base;
         if self.stick_bottom {
             self.stick_bottom = false;
             self.preview_scroll.scroll_to_bottom();
@@ -1205,8 +1212,8 @@ impl FileEditor {
                 e.preview_sel = None;
                 cx.notify();
             }))
-            .on_mouse_up(MouseButton::Left, cx.listener(|e, _: &MouseUpEvent, _, _| e.end_preview_drag()))
-            .on_mouse_up_out(MouseButton::Left, cx.listener(|e, _: &MouseUpEvent, _, _| e.end_preview_drag()))
+            .on_mouse_up(MouseButton::Left, cx.listener(|e, _: &MouseUpEvent, _, cx| e.end_preview_drag(cx)))
+            .on_mouse_up_out(MouseButton::Left, cx.listener(|e, _: &MouseUpEvent, _, cx| e.end_preview_drag(cx)))
             // 選んでいる間は、枠の外の指の動きも受ける
             .when(self.preview_selecting, |d| {
                 let editor = cx.entity().downgrade();
@@ -1229,17 +1236,27 @@ impl FileEditor {
             .size_full()
             .overflow_y_scroll()
             .track_scroll(&self.preview_scroll)
-            .flex()
-            .flex_col()
-            .gap_3()
-            .px_6()
-            .py_4()
             .text_color(hsla(cx.global::<Appearance>().chrome.text, 1.0))
-            .children(items)
+            .map(|d| match ctx_base {
+                // 会話の読み物は、読みやすい幅の列を中央に置く（1行の幅は日本語で約45字）
+                Some(base) => d.flex().flex_col().items_center().px_6().py_4().text_size(px(base)).line_height(relative(1.7)).child(
+                    div().w_full().max_w(crate::ui::size("conversationWidth", base * 46.0, cx)).flex().flex_col().gap_4().children(items),
+                ),
+                None => d.flex().flex_col().gap_3().px_6().py_4().children(items),
+            })
             .into_any_element()
     }
 
-    fn end_preview_drag(&mut self) {
+    fn end_preview_drag(&mut self, cx: &mut Context<Self>) {
+        // 会話の読み物は、端末の claude と同じく、選び終えたら写す
+        if self.conversation
+            && self.preview_selecting
+            && let Some((a, b)) = self.preview_sel
+            && let Some(text) = self.preview_text.get(a.min(b)..a.max(b))
+            && !text.trim().is_empty()
+        {
+            cx.write_to_clipboard(ClipboardItem::new_string(text.to_string()));
+        }
         self.preview_selecting = false;
         self.preview_drag = None;
         self.preview_drag_task = None;
@@ -1367,6 +1384,8 @@ struct PreviewCtx {
     segments: std::cell::RefCell<Vec<(usize, String)>>,
     selection: Option<Range<usize>>,
     selection_color: gpui::Hsla,
+    // 会話の読み物の文字の大きさ（端末の文字の大きさ）。見出しとコードをこれに合わせる。None ならファイルのプレビューの固定の寸法
+    font_base: Option<f32>,
     hits: std::rc::Rc<std::cell::RefCell<Vec<(usize, usize, gpui::TextLayout, Bounds<Pixels>)>>>,
 }
 
@@ -1442,6 +1461,8 @@ fn inline_element(inline: &Inline, id: usize, ctx: &PreviewCtx, cx: &App) -> Any
         let style = match mark {
             Mark::Bold => HighlightStyle { font_weight: Some(FontWeight::BOLD), ..Default::default() },
             Mark::Italic => HighlightStyle { font_style: Some(FontStyle::Italic), ..Default::default() },
+            // 会話の読み物では、端末の claude と同じくコードとパスを色の付いた文字で出す
+            Mark::Code if ctx.font_base.is_some() => HighlightStyle { color: Some(hsla(a.theme.palette[12], 1.0)), background_color: Some(code_bg), ..Default::default() },
             Mark::Code => HighlightStyle { background_color: Some(code_bg), ..Default::default() },
             Mark::Strike => HighlightStyle { strikethrough: Some(StrikethroughStyle { thickness: px(1.0), color: None }), ..Default::default() },
             Mark::Link(url) => {
@@ -1527,6 +1548,41 @@ fn inline_element(inline: &Inline, id: usize, ctx: &PreviewCtx, cx: &App) -> Any
         .into_any_element()
 }
 
+// 会話の読み物（conversation.rs の to_markdown）を、区切りの印ごとに描く。
+// 利用者の発言は右寄せの吹き出し、返答は地の文、道具の呼び出しと知らせは小さく薄くする。
+// 塊ごとに別のエディタにすると、吹き出しをまたいで範囲を選べなくなるため、1つのプレビューの中で描き分ける
+fn conversation_items(source: &str, ctx: &PreviewCtx, counter: &mut usize, cx: &App) -> Vec<AnyElement> {
+    let a = cx.global::<Appearance>();
+    let base = ctx.font_base.unwrap_or(14.0);
+    let (muted, bubble) = (hsla(a.chrome.text_muted, 1.0), hsla(a.chrome.bg_hover, 1.0));
+    let mut parts: Vec<(char, String)> = Vec::new();
+    for line in source.split_inclusive('\n') {
+        if let Some(rest) = line.strip_prefix(crate::conversation::MARK) {
+            parts.push((rest.chars().next().unwrap_or('A'), String::new()));
+        } else if let Some((_, text)) = parts.last_mut() {
+            text.push_str(line);
+        } else {
+            parts.push(('A', line.to_string()));
+        }
+    }
+    let mut out = Vec::new();
+    for (kind, text) in parts {
+        let blocks = crate::markdown::parse(&text);
+        if blocks.is_empty() {
+            continue;
+        }
+        let body = div().flex().flex_col().gap_3().children(blocks.iter().map(|b| render_block(b, ctx, counter, cx)).collect::<Vec<_>>());
+        let item = match kind {
+            'U' => div().w_full().flex().flex_row().justify_end().pt_2().child(div().max_w(relative(0.85)).px_4().py_2().rounded_xl().bg(bubble).child(body)),
+            'T' => div().w_full().text_size(px(base * 0.86)).text_color(muted).child(body),
+            'N' => div().w_full().text_size(px(base * 0.86)).text_color(muted).italic().child(body),
+            _ => div().w_full().child(body),
+        };
+        out.push(item.into_any_element());
+    }
+    out
+}
+
 fn render_block(block: &Block, ctx: &PreviewCtx, counter: &mut usize, cx: &App) -> AnyElement {
     *counter += 1;
     let id = *counter;
@@ -1535,11 +1591,15 @@ fn render_block(block: &Block, ctx: &PreviewCtx, counter: &mut usize, cx: &App) 
     let mono = a.font.family.clone();
     match block {
         Block::Heading(level, inline) => {
-            let size = match level {
-                1 => 26.0,
-                2 => 21.0,
-                3 => 18.0,
-                _ => 15.0,
+            let size = match (ctx.font_base, level) {
+                (Some(base), 1) => base * 1.5,
+                (Some(base), 2) => base * 1.3,
+                (Some(base), 3) => base * 1.15,
+                (Some(base), _) => base,
+                (None, 1) => 26.0,
+                (None, 2) => 21.0,
+                (None, 3) => 18.0,
+                (None, _) => 15.0,
             };
             div()
                 .text_size(px(size))
@@ -1554,7 +1614,10 @@ fn render_block(block: &Block, ctx: &PreviewCtx, counter: &mut usize, cx: &App) 
             .rounded_md()
             .bg(code_bg)
             .font_family(mono)
-            .text_sm()
+            .map(|d| match ctx.font_base {
+                Some(base) => d.text_size(px(base * 0.92)),
+                None => d.text_sm(),
+            })
             .child(inline_element(&Inline { text: code.clone(), spans: Vec::new() }, id, ctx, cx))
             .into_any_element(),
         Block::Quote(blocks) => div()

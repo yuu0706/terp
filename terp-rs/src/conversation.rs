@@ -29,6 +29,8 @@ pub struct ConversationView {
     source: Option<(PathBuf, Kind)>,
     seen: Option<(SystemTime, u64)>,
     loading: bool,
+    // 読んだ記録（読み物に使う行だけ）と、読んだ所
+    log: Log,
     // 送った文の履歴（入力欄が空のとき ↑↓ でたどる）
     sent: Vec<String>,
     sent_at: Option<usize>,
@@ -49,8 +51,8 @@ impl ConversationView {
         let cwd = terminal.read(cx).cwd();
         let editor = cx.new(|cx| FileEditor::conversation(&cwd, window, cx));
         let input = cx.new(|cx| {
-            let mut input = TextInput::new("メッセージ・/コマンド（Enter で送る・⇧Enter で改行・空のまま Esc で中断）", cx);
-            input.set_chat(2);
+            let mut input = TextInput::new("返信", cx);
+            input.set_chat(1);
             input
         });
         let subscriptions = vec![
@@ -77,6 +79,7 @@ impl ConversationView {
             source: None,
             seen: None,
             loading: false,
+            log: Log::default(),
             sent: Vec::new(),
             sent_at: None,
             _subscriptions: subscriptions,
@@ -84,8 +87,17 @@ impl ConversationView {
         }
     }
 
+    // 入力欄へ移す。読み物を押して選んでいる間（読み物に入力がある間）は移さない
     pub fn focus(&self, window: &mut Window, cx: &mut gpui::App) {
+        if self.editor.read(cx).focus_handle(cx).is_focused(window) || self.input.read(cx).focus_handle(cx).is_focused(window) {
+            return;
+        }
         window.focus(&self.input.read(cx).focus_handle(cx), cx);
+    }
+
+    // 入力が移ったら枠とタブを選ぶために、親が見張る入力の受け口
+    pub fn focus_handles(&self, cx: &gpui::App) -> [FocusHandle; 2] {
+        [self.input.read(cx).focus_handle(cx), self.editor.read(cx).focus_handle(cx)]
     }
 
     // 落としたパスを入力欄に足す（端末に落としたときと同じ書き方）
@@ -100,13 +112,14 @@ impl ConversationView {
         });
     }
 
-    // 記録の場所が変わったか、記録が伸びたら読み直す
+    // 記録の場所が変わったか、記録が伸びたら、前に読んだ所から後ろを読み足して読み物を作り直す
     fn check(&mut self, cx: &mut Context<Self>) {
         let session = self.terminal.read(cx).agent_session.clone();
         let source = session.and_then(|s| s.file.map(|f| (f, s.kind)));
         if source != self.source {
             self.source = source.clone();
             self.seen = None;
+            self.log = Log::default();
             if source.is_none() {
                 self.editor.update(cx, |e, cx| e.set_markdown("", cx));
                 cx.notify();
@@ -118,19 +131,22 @@ impl ConversationView {
             return;
         }
         self.loading = true;
+        let mut log = std::mem::take(&mut self.log);
         cx.spawn(async move |this, cx| {
             let f = file.clone();
-            let text = cx
+            let (log, text) = cx
                 .background_executor()
                 .spawn(async move {
-                    let (rows, whole) = transcript::tail_rows(&f, transcript::MAX_BYTES);
-                    to_markdown(&rows, kind, !whole)
+                    log.read_more(&f, kind);
+                    let text = to_markdown(&log.rows, kind, false);
+                    (log, text)
                 })
                 .await;
             let _ = this.update(cx, |view, cx| {
                 view.loading = false;
                 if view.source.as_ref().map(|s| &s.0) == Some(&file) {
                     view.seen = stamp;
+                    view.log = log;
                     view.editor.update(cx, |e, cx| e.set_markdown(&text, cx));
                 }
                 cx.notify();
@@ -185,53 +201,91 @@ impl ConversationView {
 
 impl Render for ConversationView {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let chrome = cx.global::<Appearance>().chrome.clone();
-        let (text, muted, border, hover) = (hsla(chrome.text, 1.0), hsla(chrome.text_muted, 1.0), hsla(chrome.border, 1.0), hsla(chrome.bg_hover, 1.0));
-        let button = |id: &'static str, label: &'static str| {
-            div().id(id).flex_none().px_2().py(px(1.0)).rounded_md().border_1().border_color(border).text_xs().text_color(text).hover(move |s| s.bg(hover)).child(label)
+        let a = cx.global::<Appearance>();
+        let chrome = a.chrome.clone();
+        let base = f32::from(a.font_size);
+        let (text, muted, border, hover, field, accent) =
+            (hsla(chrome.text, 1.0), hsla(chrome.text_muted, 1.0), hsla(chrome.border, 1.0), hsla(chrome.bg_hover, 1.0), hsla(chrome.bg_hover, 1.0), hsla(chrome.accent, 1.0));
+        let width = crate::ui::size("conversationWidth", base * 46.0, cx);
+        let small = |id: &'static str, label: &'static str| {
+            div().id(id).flex_none().px_2().py(px(1.0)).rounded_md().text_color(muted).hover(move |s| s.bg(hover).text_color(text)).child(label)
         };
         let term = self.terminal.read(cx);
         let state = term.agent.text(std::time::Instant::now());
         let program = term.process.as_ref().map(|p| p.name.clone()).unwrap_or_default();
+        let empty = self.input.read(cx).text().trim().is_empty();
         let body: AnyElement = if self.source.is_none() {
             div()
                 .flex_1()
                 .flex()
                 .items_center()
                 .justify_center()
-                .text_sm()
+                .text_size(px(base))
                 .text_color(muted)
                 .child(if term.is_agent() { "会話の記録を探しています" } else { "この端末で claude・codex が動いていません" })
                 .into_any_element()
         } else {
             div().flex_1().min_h_0().child(self.editor.clone()).into_any_element()
         };
-        let bar = div()
+        // 入力欄は、Claude のアプリと同じく角の丸い枠に入れ、右に送るボタンを置く。状態と補助の操作は枠の下の1行にまとめる
+        let send = div()
+            .id("conv-send")
             .flex()
-            .flex_row()
             .flex_none()
             .items_center()
+            .justify_center()
+            .size(px(base * 2.0))
+            .rounded_lg()
+            .when(!empty, |d| d.bg(accent))
+            .when(empty, |d| d.border_1().border_color(border))
+            .child(crate::ui::icon("arrow-up", base * 1.1, if empty { muted } else { hsla(chrome.term_bg, 1.0) }))
+            .tooltip(|_, cx| crate::tooltip::text("送る（Enter）", cx))
+            .on_click(cx.listener(|view, _: &ClickEvent, _, cx| {
+                let text = view.input.read(cx).text().to_string();
+                view.send(text, cx);
+            }));
+        let field = div()
+            .flex()
+            .flex_row()
+            .items_end()
             .gap_2()
-            .px_3()
-            .py_1()
-            .border_t_1()
+            .w_full()
+            .pl_4()
+            .pr_2()
+            .py_2()
+            .rounded_xl()
+            .border_1()
             .border_color(border)
-            .text_xs()
+            .bg(field)
+            .child(div().flex_1().min_w_0().py_1().text_size(px(base)).text_color(text).child(self.input.clone()))
+            .child(send);
+        let footer = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap_1()
+            .w_full()
+            .px_1()
+            .text_size(px(base * 0.86))
             .child(div().flex_1().min_w_0().overflow_hidden().text_ellipsis().whitespace_nowrap().text_color(muted).child(
                 [program, state].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" · "),
             ))
-            .child(button("conv-interrupt", "中断（Esc）").on_click(cx.listener(|view, _: &ClickEvent, _, cx| {
+            .child(small("conv-interrupt", "中断（Esc）").on_click(cx.listener(|view, _: &ClickEvent, _, cx| {
                 view.terminal.update(cx, |t, cx| t.press(b"\x1b", cx));
             })))
-            .child(button("conv-terminal", "端末の表示（⌘⇧C）").on_click(cx.listener(|_, _: &ClickEvent, _, cx| cx.emit(ConversationEvent::ShowTerminal))));
+            .child(small("conv-terminal", "端末の表示（⌘⇧C）").on_click(cx.listener(|_, _: &ClickEvent, _, cx| cx.emit(ConversationEvent::ShowTerminal))));
         div()
+            .id("conversation")
             .size_full()
             .flex()
             .flex_col()
+            // 読み物と入力欄の外（帯・余白）を押しても、入力欄へ移して枠を選ぶ
+            .on_mouse_down(gpui::MouseButton::Left, cx.listener(|view, _, window, cx| view.focus(window, cx)))
             // 地の色は外側の面が塗る。ここでも塗ると半透明が二重になる
             .child(body)
-            .child(bar)
-            .child(div().flex_none().px_3().pb_2().text_sm().text_color(text).child(self.input.clone()))
+            .child(div().flex_none().flex().flex_col().items_center().px_6().pt_2().pb_3().child(
+                div().w_full().max_w(width).flex().flex_col().gap_1().child(field).child(footer),
+            ))
     }
 }
 
@@ -308,7 +362,15 @@ impl crate::app::TerpApp {
                     ConversationEvent::ShowTerminal => app.set_conversation_off(id, true, window, cx),
                     ConversationEvent::OpenLink(target, base, alternate) => app.open_link_target(target.clone(), base, None, *alternate, window, cx),
                 });
-                self.conversations.insert(id, (conv, subscription));
+                // 端末と同じく、会話の画面に入力が移ったら、その枠とタブを選ぶ
+                let mut subs = vec![subscription];
+                for handle in conv.read(cx).focus_handles(cx) {
+                    subs.push(cx.on_focus(&handle, window, move |app, window, cx| {
+                        app.sidebar_state.focused_repo = None;
+                        app.select(id, window, cx);
+                    }));
+                }
+                self.conversations.insert(id, (conv, subs));
             }
         }
         let shown: HashSet<u64> = alive.iter().copied().filter(|id| self.shown_conversation(*id, cx).is_some()).collect();
@@ -356,6 +418,61 @@ impl crate::app::TerpApp {
     }
 }
 
+// ---- 記録を読む ----
+
+// 会話の記録の全文。読み物に使う行だけを持ち、次は読んだ所から後ろだけを読む
+// （毎回全部を読み直すと、長い会話で記録が伸びるたびに数十 MB を読み直すことになるため）
+#[derive(Default)]
+pub struct Log {
+    pub rows: Vec<Value>,
+    offset: u64,
+}
+
+impl Log {
+    pub fn read_more(&mut self, file: &std::path::Path, kind: Kind) {
+        use std::io::{Read, Seek, SeekFrom};
+        let Ok(mut f) = std::fs::File::open(file) else { return };
+        let size = f.metadata().map(|m| m.len()).unwrap_or(0);
+        if size < self.offset {
+            // 記録が短くなった（作り直された）ら、初めから読む
+            *self = Log::default();
+        }
+        let mut buf = Vec::new();
+        if f.seek(SeekFrom::Start(self.offset)).is_err() || f.read_to_end(&mut buf).is_err() {
+            return;
+        }
+        // 書きかけの最後の行は、次に読む
+        let Some(end) = buf.iter().rposition(|b| *b == b'\n') else { return };
+        for line in buf[..end].split(|b| *b == b'\n') {
+            if let Ok(row) = serde_json::from_slice::<Value>(line)
+                && wanted(&row, kind)
+            {
+                self.rows.push(row);
+            }
+        }
+        self.offset += end as u64 + 1;
+    }
+}
+
+// 読み物に使う行か。道具の結果だけの行（大きい）は持たない
+fn wanted(row: &Value, kind: Kind) -> bool {
+    let ty = row.get("type").and_then(Value::as_str);
+    match kind {
+        Kind::Claude => match ty {
+            Some("assistant") => true,
+            Some("user") => match row.pointer("/message/content") {
+                Some(Value::Array(blocks)) => blocks.iter().any(|b| b.get("type").and_then(Value::as_str) != Some("tool_result")),
+                _ => true,
+            },
+            _ => false,
+        },
+        Kind::Codex => {
+            ty == Some("response_item") && !matches!(row.pointer("/payload/type").and_then(Value::as_str), Some("function_call_output" | "custom_tool_call_output" | "reasoning"))
+                || ty == Some("event_msg") && row.pointer("/payload/type").and_then(Value::as_str) == Some("patch_apply_begin")
+        }
+    }
+}
+
 // ---- 記録を読み物（Markdown）にする ----
 
 // codex の自由形式の道具の呼び出し。exec は中の JavaScript から打ったコマンドとパッチの対象を拾う
@@ -383,25 +500,56 @@ enum Speaker {
     Agent,
 }
 
+// 読み物の区切りの印。行の頭に置き、続く Markdown がどの塊かを示す。描くとき（editor.rs の会話の読み物）に読み、画面には出さない
+pub const MARK: char = '\u{1}';
+
+#[derive(Clone, Copy, PartialEq)]
+enum Part {
+    User,
+    Agent,
+    Tools,
+    Note,
+}
+
+impl Part {
+    fn letter(self) -> char {
+        match self {
+            Part::User => 'U',
+            Part::Agent => 'A',
+            Part::Tools => 'T',
+            Part::Note => 'N',
+        }
+    }
+}
+
 #[derive(Default)]
 struct Doc {
     out: String,
     speaker: Option<Speaker>,
+    part: Option<Part>,
     tools: Vec<String>,
 }
 
 impl Doc {
-    fn speak(&mut self, who: Speaker, label: &str, time: &str) {
+    fn open(&mut self, part: Part) {
+        if self.part == Some(part) {
+            return;
+        }
+        self.part = Some(part);
+        if !self.out.is_empty() && !self.out.ends_with("\n\n") {
+            self.out.push('\n');
+        }
+        let _ = writeln!(self.out, "{MARK}{}", part.letter());
+    }
+
+    // 話し手が変わったら区切る。同じ話し手の続きはまとめる
+    fn speak(&mut self, who: Speaker, _label: &str, _time: &str) {
         if self.speaker == Some(who) {
             return;
         }
         self.flush_tools();
         self.speaker = Some(who);
-        if time.is_empty() {
-            let _ = write!(self.out, "#### {label}\n\n");
-        } else {
-            let _ = write!(self.out, "#### {label}　{time}\n\n");
-        }
+        self.part = None;
     }
 
     fn text(&mut self, text: &str) {
@@ -410,6 +558,7 @@ impl Doc {
             return;
         }
         self.flush_tools();
+        self.open(if self.speaker == Some(Speaker::User) { Part::User } else { Part::Agent });
         self.out.push_str(text);
         self.out.push_str("\n\n");
     }
@@ -417,7 +566,8 @@ impl Doc {
     // 話し手の区切りにしない知らせ（要約した・中断した）
     fn note(&mut self, text: &str) {
         self.flush_tools();
-        let _ = write!(self.out, "*{text}*\n\n");
+        self.open(Part::Note);
+        let _ = write!(self.out, "{text}\n\n");
     }
 
     // 道具の呼び出しは、続けて呼んだ分を1つの箇条書きに畳む
@@ -437,6 +587,7 @@ impl Doc {
         if self.tools.is_empty() {
             return;
         }
+        self.open(Part::Tools);
         for t in self.tools.drain(..) {
             let _ = writeln!(self.out, "- {t}");
         }
@@ -648,7 +799,7 @@ mod tests {
         ];
         assert_eq!(
             to_markdown(&rows, Kind::Claude, false),
-            "#### あなた\n\nテストを直して\n\n#### Claude\n\n調べます\n\n- 実行 `テストを回す`\n- 編集 `a.rs`\n\n直しました\n"
+            "\u{1}U\nテストを直して\n\n\u{1}A\n調べます\n\n\u{1}T\n- 実行 `テストを回す`\n- 編集 `a.rs`\n\n\u{1}A\n直しました\n"
         );
     }
 
@@ -662,7 +813,7 @@ mod tests {
             json!({"type": "user", "message": {"content": "<system-reminder>x</system-reminder>"}}),
             json!({"type": "user", "message": {"content": [{"type": "text", "text": "[Request interrupted by user]"}]}}),
         ];
-        assert_eq!(to_markdown(&rows, Kind::Claude, false), "#### あなた\n\n`/model opus`\n\n```\nSet model\n```\n\n*中断しました*\n");
+        assert_eq!(to_markdown(&rows, Kind::Claude, false), "\u{1}U\n`/model opus`\n\n```\nSet model\n```\n\n\u{1}N\n中断しました\n");
     }
 
     #[test]
@@ -678,7 +829,7 @@ mod tests {
         ];
         assert_eq!(
             to_markdown(&rows, Kind::Codex, false),
-            "#### あなた\n\n一覧を出して\n\n#### Codex\n\n- 実行 `ls -la`\n- 実行 `git status`\n\n出しました\n"
+            "\u{1}U\n一覧を出して\n\n\u{1}T\n- 実行 `ls -la`\n- 実行 `git status`\n\n\u{1}A\n出しました\n"
         );
     }
 
@@ -690,15 +841,32 @@ mod tests {
     }
 
     #[test]
+    fn 記録は読んだ所から後ろだけを読み足し_書きかけの行は次に読む() {
+        let dir = std::env::temp_dir().join(format!("terp-conv-log-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("s.jsonl");
+        std::fs::write(&file, "{\"type\":\"user\",\"message\":{\"content\":\"一つ目\"}}\n{\"type\":\"user\",\"message\":{\"content\":[{\"type\":\"tool_result\"}]}}\n{\"type\":\"assi").unwrap();
+        let mut log = Log::default();
+        log.read_more(&file, Kind::Claude);
+        assert_eq!(log.rows.len(), 1);
+        let mut f = std::fs::OpenOptions::new().append(true).open(&file).unwrap();
+        std::io::Write::write_all(&mut f, "stant\",\"message\":{\"content\":[{\"type\":\"text\",\"text\":\"二つ目\"}]}}\n".as_bytes()).unwrap();
+        log.read_more(&file, Kind::Claude);
+        assert_eq!(log.rows.len(), 2);
+        assert_eq!(to_markdown(&log.rows, Kind::Claude, false), "\u{1}U\n一つ目\n\n\u{1}A\n二つ目\n");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
     fn 先頭を読めていなければ省いたと書く() {
-        assert_eq!(to_markdown(&[], Kind::Claude, true), "*古い発言は省いています*\n");
+        assert_eq!(to_markdown(&[], Kind::Claude, true), "\u{1}N\n古い発言は省いています\n");
     }
 
     #[test]
     fn 道具の説明に入った逆引用符は置き換える() {
         let mut doc = Doc::default();
         doc.tool("実行 echo `date`");
-        assert_eq!(doc.finish(), "- 実行 `echo 'date'`\n");
+        assert_eq!(doc.finish(), "\u{1}T\n- 実行 `echo 'date'`\n");
     }
 }
 
@@ -710,7 +878,11 @@ mod probe {
     fn 手元の記録を読み物にする() {
         let file = std::path::PathBuf::from(std::env::var("TERP_PROBE_FILE").unwrap());
         let kind = if std::env::var("TERP_PROBE_KIND").as_deref() == Ok("codex") { super::Kind::Codex } else { super::Kind::Claude };
-        let (rows, whole) = crate::transcript::tail_rows(&file, crate::transcript::MAX_BYTES);
-        print!("{}", super::to_markdown(&rows, kind, !whole));
+        let t = std::time::Instant::now();
+        let mut log = super::Log::default();
+        log.read_more(&file, kind);
+        let text = super::to_markdown(&log.rows, kind, false);
+        eprintln!("rows={} chars={} elapsed={:?}", log.rows.len(), text.chars().count(), t.elapsed());
+        print!("{text}");
     }
 }
