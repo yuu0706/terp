@@ -19,6 +19,7 @@ mod assets;
 mod assist;
 mod appearance;
 mod config;
+mod conversation;
 mod dock;
 mod editor;
 mod filetabs;
@@ -82,6 +83,7 @@ fn shortcuts() -> Vec<(&'static str, &'static str, Box<dyn Action>)> {
         ("new", "Command+T", Box::new(NewTerminal)),
         ("quick-terminal", "Command+Alt+N", Box::new(ToggleQuick)),
         ("tasks", "Command+Shift+K", Box::new(ToggleTasks)),
+        ("conversation", "Command+Shift+C", Box::new(ToggleConversation)),
         ("improve-jarvis", "Command+Shift+I", Box::new(ImproveJarvis)),
         ("split-right", "Command+\\", Box::new(SplitRight)),
         ("next-attention", "Command+Shift+J", Box::new(NextAttention)),
@@ -254,6 +256,7 @@ fn set_menus(cx: &mut App) {
             MenuItem::action("変更の一覧", ToggleChanges),
             MenuItem::action("履歴", ToggleHistory),
             MenuItem::action("タスクの画面", ToggleTasks),
+            MenuItem::action("会話の表示と端末の表示", ToggleConversation),
             MenuItem::separator(),
             MenuItem::action("ターミナルの表示を作り直す", RedrawTerminal),
             MenuItem::action("常駐のプロセスを入れ替える…", ReplaceHost),

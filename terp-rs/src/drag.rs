@@ -105,8 +105,10 @@ impl TerpApp {
     pub(crate) fn drop_paths(&mut self, pane: u64, paths: &ExternalPaths, window: &mut Window, cx: &mut Context<Self>) {
         let Some(id) = self.layout().and_then(|l| l.pane(pane)).and_then(|p| p.active) else { return };
         self.select(id, window, cx);
-        if let Some(session) = self.session(id) {
-            let paths = paths.paths().to_vec();
+        let paths = paths.paths().to_vec();
+        if let Some(conv) = self.shown_conversation(id, cx) {
+            conv.update(cx, |c, cx| c.input_paths(&paths, cx));
+        } else if let Some(session) = self.session(id) {
             session.view.update(cx, |view, cx| view.input_paths(&paths, cx));
         }
     }

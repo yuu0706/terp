@@ -101,6 +101,8 @@ pub struct TextInput {
     // 複数行（コミットメッセージなど）。Enter で改行し、⌘Enter で確定する
     multiline: bool,
     min_rows: usize,
+    // 会話の入力欄。複数行だが、Enter で確定し、⇧Enter で改行する
+    chat: bool,
     selecting: bool,
     // 範囲を引いている間の最後のポインターの位置。欄の外で止めていても、そこへ向けて送り続ける
     drag_position: Option<Point<Pixels>>,
@@ -131,6 +133,7 @@ impl TextInput {
             last_line_height: px(18.0),
             multiline: false,
             min_rows: 1,
+            chat: false,
             selecting: false,
             drag_position: None,
             scroll_x: px(0.0),
@@ -144,6 +147,11 @@ impl TextInput {
     pub fn set_multiline(&mut self, rows: usize) {
         self.multiline = true;
         self.min_rows = rows.max(1);
+    }
+
+    pub fn set_chat(&mut self, rows: usize) {
+        self.set_multiline(rows);
+        self.chat = true;
     }
 
     pub fn set_text(&mut self, text: &str, cx: &mut Context<Self>) {
@@ -447,14 +455,20 @@ impl Render for TextInput {
                 }
             }))
             .on_action(cx.listener(|this, _: &Submit, _, cx| {
-                if this.multiline {
+                if this.multiline && !this.chat {
                     this.replace(this.selected.clone(), "\n", cx);
                 } else {
                     cx.emit(InputEvent::Submit { shift: false })
                 }
             }))
             .on_action(cx.listener(|_, _: &SubmitCommand, _, cx| cx.emit(InputEvent::Submit { shift: false })))
-            .on_action(cx.listener(|_, _: &SubmitShift, _, cx| cx.emit(InputEvent::Submit { shift: true })))
+            .on_action(cx.listener(|this, _: &SubmitShift, _, cx| {
+                if this.chat {
+                    this.replace(this.selected.clone(), "\n", cx);
+                } else {
+                    cx.emit(InputEvent::Submit { shift: true })
+                }
+            }))
             .on_action(cx.listener(|_, _: &Cancel, _, cx| cx.emit(InputEvent::Cancel)))
             .on_action(cx.listener(|_, _: &Up, _, cx| cx.emit(InputEvent::Up)))
             .on_action(cx.listener(|_, _: &Down, _, cx| cx.emit(InputEvent::Down)))

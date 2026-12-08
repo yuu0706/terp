@@ -354,12 +354,15 @@ impl TerpApp {
             self.recent.retain(|r| *r != previous);
             self.recent.push(previous);
         }
-        view.update(cx, |view, cx| {
-            view.mark_seen();
-            if !view.focus_handle(cx).is_focused(window) {
-                view.focus(window, cx);
-            }
-        });
+        view.update(cx, |view, _| view.mark_seen());
+        match self.shown_conversation(id, cx) {
+            Some(conv) => conv.update(cx, |c, cx| c.focus(window, cx)),
+            None => view.update(cx, |view, cx| {
+                if !view.focus_handle(cx).is_focused(window) {
+                    view.focus(window, cx);
+                }
+            }),
+        }
         self.notice = None;
         cx.notify();
     }
@@ -411,6 +414,8 @@ impl TerpApp {
             layout.remove_tab(id, &recent);
         }
         self.sessions.retain(|s| s.id != id);
+        self.conversations.remove(&id);
+        self.conversation_on.remove(&id);
         self.recent.retain(|r| *r != id);
         if was_active {
             match self.active_id() {

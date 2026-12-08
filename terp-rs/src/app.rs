@@ -75,6 +75,7 @@ actions!(
         RedrawTerminal,
         ToggleLock,
         ReplaceHost,
+        ToggleConversation,
     ]
 );
 
@@ -199,6 +200,9 @@ pub struct TerpApp {
     // シェルの pid ごとの claude の会話（15秒使い回す）
     pub(crate) claude_cache: Option<(Instant, HashMap<i32, (String, Option<PathBuf>)>)>,
     pub(crate) dialog: Option<crate::overlay::Dialog>,
+    // 端末ごとの会話の画面と、会話の画面で出している端末（conversation.rs）
+    pub(crate) conversations: HashMap<u64, (Entity<crate::conversation::ConversationView>, Subscription)>,
+    pub(crate) conversation_on: std::collections::HashSet<u64>,
     pub(crate) _poll: Task<()>,
 }
 
@@ -484,6 +488,8 @@ impl TerpApp {
             host: None,
             menu: None,
             dialog: None,
+            conversations: HashMap::new(),
+            conversation_on: std::collections::HashSet::new(),
             repos: HashMap::new(),
             repos_loading: false,
             agents: Vec::new(),
@@ -688,6 +694,7 @@ impl Render for TerpApp {
             .on_action(cx.listener(|app, _: &ToggleQuick, window, cx| app.toggle_quick(window, cx)))
             .on_action(cx.listener(|app, _: &ImproveJarvis, window, cx| app.open_selfedit_dialog(window, cx)))
             .on_action(cx.listener(|app, _: &ToggleTasks, window, cx| app.toggle_board(window, cx)))
+            .on_action(cx.listener(|app, _: &ToggleConversation, window, cx| app.toggle_active_conversation(window, cx)))
             .on_action(cx.listener(Self::split_right))
             .on_action(cx.listener(Self::close_tab))
             .on_action(cx.listener(Self::recent_tab))

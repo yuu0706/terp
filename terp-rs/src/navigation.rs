@@ -13,6 +13,9 @@ impl TerpApp {
             window.focus(&handle, cx);
             return;
         }
+        if let Some(conv) = self.active_id().and_then(|a| self.shown_conversation(a, cx)) {
+            return conv.update(cx, |c, cx| c.focus(window, cx));
+        }
         match self.active_id().and_then(|a| self.session(a)).map(|s| s.view.clone()) {
             Some(view) => view.update(cx, |view, cx| view.focus(window, cx)),
             None => window.focus(&self.focus, cx),

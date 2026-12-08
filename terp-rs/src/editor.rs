@@ -170,6 +170,10 @@ pub struct FileEditor {
     preview_hits: std::rc::Rc<std::cell::RefCell<Vec<(usize, usize, gpui::TextLayout, Bounds<Pixels>)>>>,
     preview_drag: Option<(f32, Point<Pixels>)>,
     preview_drag_task: Option<Task<()>>,
+    // エージェントの会話の読み物。ファイルを持たず、プレビューだけを出し、編集と保存を受け付けない
+    conversation: bool,
+    // 次に描くときに末尾まで送る（会話の読み物が伸びたとき、末尾を見ていたなら追う）
+    stick_bottom: bool,
     states_cache: Option<(u64, Vec<bool>)>,
     scroll: Point<Pixels>,
     reveal: bool,
@@ -324,6 +328,8 @@ impl FileEditor {
             preview_hits: Default::default(),
             preview_drag: None,
             preview_drag_task: None,
+            conversation: false,
+            stick_bottom: false,
             states_cache: None,
             scroll: point(px(0.0), px(0.0)),
             reveal: true,
@@ -342,6 +348,42 @@ impl FileEditor {
         }
     }
 
+    // 会話の読み物。base は相対のパスを開くときの基準（会話の作業場所）
+    pub fn conversation(base: &Path, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let mut editor = Self::open(base.join("会話.md"), None, window, cx);
+        editor.body = Body::Text(TextBuffer::new(""));
+        editor.saved_text = String::new();
+        editor.mtime = None;
+        editor.preview = true;
+        editor.conversation = true;
+        editor.stick_bottom = true;
+        editor._poll = Task::ready(());
+        editor
+    }
+
+    // 会話の読み物を差し替える。末尾を見ていたなら、描いた後も末尾を見せる
+    pub fn set_markdown(&mut self, text: &str, cx: &mut Context<Self>) {
+        let Body::Text(b) = &mut self.body else { return };
+        if b.text() == text {
+            return;
+        }
+        let max = self.preview_scroll.max_offset().y;
+        let at_bottom = max <= px(1.0) || self.preview_scroll.offset().y <= -max + px(24.0);
+        // 伸びただけなら、選んでいる範囲の位置は変わらない。それ以外は選択を外す
+        if !text.starts_with(b.text()) {
+            self.preview_sel = None;
+        }
+        b.reload(text);
+        self.stick_bottom = self.stick_bottom || at_bottom;
+        cx.notify();
+    }
+
+    // 次に描くときに末尾を見せる（会話へ送った直後）
+    pub fn set_markdown_follow(&mut self, cx: &mut Context<Self>) {
+        self.stick_bottom = true;
+        cx.notify();
+    }
+
     pub fn is_dirty(&self) -> bool {
         self.dirty
     }
@@ -351,6 +393,9 @@ impl FileEditor {
     }
 
     pub fn reveal_line(&mut self, line: usize, cx: &mut Context<Self>) {
+        if self.conversation {
+            return;
+        }
         if let Body::Text(b) = &mut self.body {
             let at = b.line_start(line.saturating_sub(1));
             b.move_to(at, false);
@@ -633,6 +678,9 @@ impl FileEditor {
     }
 
     pub fn save(&mut self, cx: &mut Context<Self>) {
+        if self.conversation {
+            return;
+        }
         let Body::Text(b) = &self.body else { return };
         let text = b.file_text();
         match std::fs::write(&self.path, &text) {
@@ -694,6 +742,9 @@ impl FileEditor {
     }
 
     fn set_preview(&mut self, on: bool, cx: &mut Context<Self>) {
+        if self.conversation {
+            return;
+        }
         self.preview = on;
         PREVIEW_PREFERRED.store(on, Ordering::Relaxed);
         cx.notify();
@@ -1143,6 +1194,10 @@ impl FileEditor {
             whole.push_str(text);
         }
         self.preview_text = whole;
+        if self.stick_bottom {
+            self.stick_bottom = false;
+            self.preview_scroll.scroll_to_bottom();
+        }
         div()
             .id("md-preview")
             .on_mouse_down(MouseButton::Left, cx.listener(|e, _: &MouseDownEvent, window, cx| {
@@ -1635,7 +1690,7 @@ impl EntityInputHandler for FileEditor {
 impl Render for FileEditor {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let chrome = cx.global::<Appearance>().chrome.clone();
-        let header = self.render_header(cx);
+        let header = (!self.conversation).then(|| self.render_header(cx));
         let banner = self.render_banner(cx);
         let search = if self.preview { None } else { self.render_search(cx) };
         let completion = self.render_completion(cx);
@@ -1806,7 +1861,7 @@ impl Render for FileEditor {
                     e.set_preview(on, cx);
                 }
             }))
-            .child(header)
+            .children(header)
             .children(banner)
             .children(search)
             .child(body)

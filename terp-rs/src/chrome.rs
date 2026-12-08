@@ -331,7 +331,10 @@ impl TerpApp {
         let content: AnyElement = match pane.active.and_then(|id| self.session(id)) {
             // 端末の中身は、その端末が変わったときだけ描き直す。ほかの端末の出力や上の帯の動きでは、前のフレームの絵を使い回す
             // 地の色は外側の面が塗っている。ここでも塗ると半透明が二重になり、枠の中だけ透けなくなる
-            Some(session) => div().size_full().child(gpui::AnyView::from(session.view.clone()).cached(gpui::StyleRefinement::default().size_full())).into_any_element(),
+            Some(session) => match self.shown_conversation(session.id, cx) {
+                Some(conv) => div().size_full().child(conv).into_any_element(),
+                None => div().size_full().child(gpui::AnyView::from(session.view.clone()).cached(gpui::StyleRefinement::default().size_full())).into_any_element(),
+            },
             None if file.is_some() => div().size_full().children(file).into_any_element(),
             None => div()
                 .flex_1()

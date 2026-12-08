@@ -415,6 +415,30 @@ impl TerminalView {
         self.terminal.write(text.as_bytes());
     }
 
+    // 会話の入力欄の文を、打って Enter を押したのと同じように送る。
+    // 複数行は貼り付けとして送る（改行で確定させないため）。Enter は貼り付けを CLI が取り込んだ後に送る
+    pub fn submit_line(&mut self, text: &str, cx: &mut Context<Self>) {
+        let text = text.replace("\r\n", "\n");
+        if !text.is_empty() {
+            let bytes = if text.contains('\n') && self.mode().contains(TermMode::BRACKETED_PASTE) {
+                format!("\x1b[200~{}\x1b[201~", text.replace('\x1b', "")).into_bytes()
+            } else {
+                text.replace('\x1b', "").replace('\n', "\r").into_bytes()
+            };
+            self.write_input(&bytes, cx);
+        }
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(std::time::Duration::from_millis(80)).await;
+            let _ = this.update(cx, |view, cx| view.write_input(b"\r", cx));
+        })
+        .detach();
+    }
+
+    // 会話の入力欄から送るキー（Esc での中断・メニューの選択など）
+    pub fn press(&mut self, bytes: &[u8], cx: &mut Context<Self>) {
+        self.write_input(bytes, cx);
+    }
+
     // AI に渡す画面の末尾（最大40行・2,000字）
     // 最後に出力があってからの時間。出力が無ければ None
     pub fn since_output(&self) -> Option<std::time::Duration> {
