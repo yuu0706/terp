@@ -20,6 +20,7 @@ mod assist;
 mod appearance;
 mod config;
 mod conversation;
+mod slash;
 mod dock;
 mod editor;
 mod filetabs;

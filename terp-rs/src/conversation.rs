@@ -42,6 +42,10 @@ pub struct ConversationView {
     menu: Option<Menu>,
     // CLI の今のモード（「accept edits on」など。⇧Tab で切り替わる）。普段のモードは None
     mode: Option<String>,
+    // / で始めたときのコマンドの候補（打ち始めに読む）・選んでいる候補・Esc で閉じたか
+    commands: Vec<crate::slash::Command>,
+    suggest_at: usize,
+    suggest_closed: bool,
     _subscriptions: Vec<Subscription>,
     _poll: Task<()>,
 }
@@ -106,6 +110,9 @@ impl ConversationView {
             pulse: true,
             menu: None,
             mode: None,
+            commands: Vec::new(),
+            suggest_at: 0,
+            suggest_closed: false,
             _subscriptions: subscriptions,
             _poll: poll,
         }
@@ -197,8 +204,64 @@ impl ConversationView {
         self.editor.update(cx, |e, cx| e.set_markdown_follow(cx));
     }
 
+    // 入力欄の文に合うコマンドの候補（多くて8件）。/ で始まり、空白を打つまでの間だけ出す
+    fn suggestions(&self, cx: &gpui::App) -> Vec<crate::slash::Command> {
+        let text = self.input.read(cx).text();
+        if self.suggest_closed || self.menu.is_some() || !text.starts_with('/') || text.contains(char::is_whitespace) {
+            return Vec::new();
+        }
+        crate::slash::matches(&self.commands, &text[1..]).into_iter().take(8).cloned().collect()
+    }
+
+    // 候補を読む。スキルを足しても拾えるように、/ を打ち始めるたびに読み直す
+    fn load_commands(&mut self, cx: &gpui::App) {
+        let t = self.terminal.read(cx);
+        let program = t.process.as_ref().map(|p| p.name.clone()).unwrap_or_default();
+        let config = t.agent_session.as_ref().and_then(|s| s.config_dir.clone());
+        self.commands = crate::slash::load(&program, config.as_deref(), &t.cwd(), &crate::config::home_dir());
+    }
+
     fn on_input(&mut self, event: InputEvent, cx: &mut Context<Self>) {
         let text = self.input.read(cx).text().to_string();
+        if let InputEvent::Changed = event {
+            if text == "/" {
+                self.load_commands(cx);
+            }
+            if !text.starts_with('/') {
+                self.suggest_closed = false;
+            }
+            self.suggest_at = 0;
+            cx.notify();
+        }
+        let suggestions = self.suggestions(cx);
+        if !suggestions.is_empty() {
+            let at = self.suggest_at.min(suggestions.len() - 1);
+            let chosen = format!("/{}", suggestions[at].name);
+            match event {
+                InputEvent::Up | InputEvent::Down => {
+                    let n = suggestions.len();
+                    self.suggest_at = if matches!(event, InputEvent::Up) { (at + n - 1) % n } else { (at + 1) % n };
+                    cx.notify();
+                    return;
+                }
+                // Tab は名前を埋めて、続けて引数を打てるようにする
+                InputEvent::Tab { back: false } => {
+                    self.input.update(cx, |i, cx| i.set_text(&format!("{chosen} "), cx));
+                    return;
+                }
+                // Enter は選んでいるコマンドを送る（CLI の候補と同じ）
+                InputEvent::Submit { .. } => {
+                    self.send(chosen, cx);
+                    return;
+                }
+                InputEvent::Cancel => {
+                    self.suggest_closed = true;
+                    cx.notify();
+                    return;
+                }
+                _ => {}
+            }
+        }
         if let Some(menu) = &self.menu {
             let key: Option<Vec<u8>> = match event {
                 InputEvent::Submit { .. } if text.is_empty() => Some(b"\r".to_vec()),
@@ -413,6 +476,32 @@ impl Render for ConversationView {
                 std::iter::once("数字・クリック・↑↓ と Enter で選ぶ · Esc で取り消す".to_string()).chain(menu.hint.iter().cloned()).collect::<Vec<_>>().join(" · "),
             ))
         });
+        let suggestions = self.suggestions(cx);
+        let suggest_at = self.suggest_at.min(suggestions.len().saturating_sub(1));
+        let suggest = (!suggestions.is_empty()).then(|| {
+            let mut list = div().flex().flex_col().w_full().py_1().rounded_xl().border_1().border_color(border).bg(hover).text_size(px(base));
+            for (i, c) in suggestions.iter().enumerate() {
+                let name = format!("/{}", c.name);
+                list = list.child(
+                    div()
+                        .id(("conv-slash", i))
+                        .flex()
+                        .flex_row()
+                        .gap_3()
+                        .px_3()
+                        .py(px(3.0))
+                        .when(i == suggest_at, |d| d.bg(hsla(chrome.selection, 1.0)))
+                        .hover(|s| s.bg(hsla(chrome.selection, 0.6)))
+                        .child(div().flex_none().text_color(accent).child(name.clone()))
+                        .child(div().flex_1().min_w_0().overflow_hidden().text_ellipsis().whitespace_nowrap().text_color(muted).child(c.description.clone()))
+                        .on_click(cx.listener(move |view, _: &ClickEvent, window, cx| {
+                            view.send(name.clone(), cx);
+                            view.focus(window, cx);
+                        })),
+                );
+            }
+            list.child(div().px_3().pt_1().text_size(px(base * 0.86)).text_color(muted).child("↑↓ で選ぶ · Enter で送る · Tab で名前を埋める · Esc で閉じる"))
+        });
         div()
             .id("conversation")
             .size_full()
@@ -430,7 +519,7 @@ impl Render for ConversationView {
             // 地の色は外側の面が塗る。ここでも塗ると半透明が二重になる
             .child(body)
             .child(div().flex_none().flex().flex_col().items_center().px_6().pt_2().pb_3().child(
-                div().w_full().max_w(width).flex().flex_col().gap_1().children(menu).children(thinking).child(field).child(footer),
+                div().w_full().max_w(width).flex().flex_col().gap_1().children(menu).children(suggest).children(thinking).child(field).child(footer),
             ))
     }
 }
