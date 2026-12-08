@@ -9,7 +9,7 @@ use crate::transcript::{self, Kind};
 use gpui::{AnyElement, ClickEvent, Context, Entity, EventEmitter, FocusHandle, Focusable, Subscription, Task, Window, div, prelude::*, px};
 use serde_json::Value;
 use std::fmt::Write as _;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::path::PathBuf;
 use std::time::{Duration, SystemTime};
 
@@ -289,16 +289,14 @@ impl Render for ConversationView {
     }
 }
 
-// 端末ごとの出し分け。claude・codex が動く端末は会話の画面を出し、CLI が入力欄を出していない間
-// （メニュー・許可の確認・起動時の確かめ）は端末を出す。入力欄が無い画面で会話の画面から Enter を送ると、
-// メニューの既定の項目が選ばれてしまうため
+// 端末ごとの出し分け。claude・codex が動く端末は会話の画面を出し、CLI がメニュー・許可の確認・起動時の確かめを
+// 出している間は端末を出す。メニューの画面で会話の画面から Enter を送ると、既定の項目が選ばれてしまうため
 #[derive(Default)]
 pub struct ConversationState {
     // 利用者が端末の表示に固定した端末
     pub off: HashSet<u64>,
-    // CLI の入力欄が見えない端末と、続けて見えなかった回数（1回だけの見落としでは切り替えない）
+    // CLI がメニュー・確認を出している端末
     blocked: HashSet<u64>,
-    misses: HashMap<u64, u8>,
     // 前の見回りで会話の画面を出していた端末（切り替わったら入力の向け先を直す）
     shown: HashSet<u64>,
 }
@@ -307,12 +305,31 @@ impl ConversationState {
     pub fn forget(&mut self, id: u64) {
         self.off.remove(&id);
         self.blocked.remove(&id);
-        self.misses.remove(&id);
         self.shown.remove(&id);
     }
 }
 
-const BLOCK_AFTER_MISSES: u8 = 2;
+// CLI が選ぶ形のメニュー・確認を出しているか。画面の下の行に、印の付いた番号付きの選択肢か、操作の案内があるときだけそう見なす。
+// 入力欄が見えないことで判定する案は、考え中や出力中に CLI がカーソルを入力欄の外へ動かすと、メニューが無くても端末に戻ってしまったため採らない。
+// claude の入力欄も ❯ で始まるため、番号の無い ❯ の行はメニューと見なさない
+pub fn shows_menu(screen: &str) -> bool {
+    use regex::Regex;
+    use std::sync::LazyLock;
+    static OPTION: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^[\s│┃]*[❯›>]\s*\d+[.)]\s+\S").unwrap());
+    static HINT: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"(?i)enter to (confirm|select|continue)|esc to (cancel|go back|exit)|press enter to|↑/?↓ to|to navigate").unwrap());
+    static RULE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^\s*[╭┌]?[─━]{3,}").unwrap());
+    static PROMPT: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^[\s│┃]*[❯›>]\s").unwrap());
+    let lines: Vec<&str> = screen.lines().filter(|l| !l.trim().is_empty()).collect();
+    let tail = &lines[lines.len().saturating_sub(12)..];
+    // 下のほうに入力欄（横線のすぐ下の、番号の無い ❯ の行）が見えていれば、メニューではない。
+    // 返答の文に「Enter to confirm」などが入っていても、取り違えないため
+    let input_shown = tail.windows(2).any(|w| RULE.is_match(w[0]) && PROMPT.is_match(w[1]) && !OPTION.is_match(w[1]));
+    if input_shown {
+        return false;
+    }
+    crate::permission::parse(screen).is_some() || tail.iter().any(|l| OPTION.is_match(l) || HINT.is_match(l))
+}
 
 fn is_agent_program(view: &TerminalView) -> bool {
     view.is_agent() && view.process.as_ref().is_some_and(|p| p.name == "claude" || p.name == "codex")
@@ -334,27 +351,22 @@ impl crate::app::TerpApp {
         self.conversations.get(&id).map(|(c, _)| c.clone())
     }
 
-    // 1秒ごとの見回り。エージェントの端末に会話の画面を用意し、入力欄の有無を確かめ、出し分けが変わったら入力の向け先を直す
+    // 1秒ごとの見回り。エージェントの端末に会話の画面を用意し、メニューが出ているかを確かめ、出し分けが変わったら入力の向け先を直す
     pub(crate) fn scan_conversations(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let agents: Vec<(u64, Entity<TerminalView>, bool)> = self
             .sessions
             .iter()
             .filter(|s| is_agent_program(s.view.read(cx)))
-            .map(|s| (s.id, s.view.clone(), s.view.read(cx).agent_input_box().is_some()))
+            .map(|s| (s.id, s.view.clone(), shows_menu(&s.view.read(cx).screen_text())))
             .collect();
         let alive: HashSet<u64> = agents.iter().map(|(id, _, _)| *id).collect();
         self.conversations.retain(|id, _| alive.contains(id));
-        for (id, view, has_box) in agents {
+        for (id, view, menu) in agents {
             let st = &mut self.conversation_state;
-            if has_box {
-                st.misses.remove(&id);
-                st.blocked.remove(&id);
+            if menu {
+                st.blocked.insert(id);
             } else {
-                let n = st.misses.entry(id).or_default();
-                *n = n.saturating_add(1);
-                if *n >= BLOCK_AFTER_MISSES {
-                    st.blocked.insert(id);
-                }
+                st.blocked.remove(&id);
             }
             if !self.conversations.contains_key(&id) {
                 let conv = cx.new(|cx| ConversationView::new(view, window, cx));
@@ -855,6 +867,22 @@ mod tests {
         assert_eq!(log.rows.len(), 2);
         assert_eq!(to_markdown(&log.rows, Kind::Claude, false), "\u{1}U\n一つ目\n\n\u{1}A\n二つ目\n");
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn メニューと確認は端末に戻し_入力欄だけの画面は戻さない() {
+        let prompt = "● 直しました\n\n────────────────\n❯ 次は何を\n────────────────\n  ⏵⏵ bypass permissions on";
+        assert!(!shows_menu(prompt));
+        let quoted = "● 確認の窓には Enter to confirm · Esc to cancel と出ます\n────────────────\n❯ \n────────────────\n  ? for shortcuts";
+        assert!(!shows_menu(quoted));
+        let trust = "Quick safety check: Is this a project you trust?\n\n❯ No, exit\n  Yes, I trust this folder\n\nEnter to confirm · Esc to cancel";
+        assert!(shows_menu(trust));
+        let model = " Select model\n\n   1. Default\n ❯ 2. Opus 5.5 ✔\n   3. Haiku\n";
+        assert!(shows_menu(model));
+        let permission = " Do you want to proceed?\n ❯ 1. Yes\n   2. No, and tell Claude what to do differently (esc)\n";
+        assert!(shows_menu(permission));
+        let codex = "› 1. Approve and run now\n  2. Cancel\n\nPress enter to confirm or esc to cancel";
+        assert!(shows_menu(codex));
     }
 
     #[test]
