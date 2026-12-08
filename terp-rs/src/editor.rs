@@ -1208,6 +1208,8 @@ impl FileEditor {
             selection_color,
             font_base: self.conversation.then(|| f32::from(cx.global::<Appearance>().font_size)),
             hits: self.preview_hits.clone(),
+            tools: std::cell::Cell::new(false),
+            tool_verb: std::cell::Cell::new(false),
         };
         let mut conv_more = 0;
         let items: Vec<AnyElement> = if self.conversation {
@@ -1303,11 +1305,11 @@ impl FileEditor {
                     .flex()
                     .flex_col()
                     .items_center()
-                    .gap_4()
+                    .gap_3()
                     .px_3()
                     .py_4()
                     .text_size(px(base))
-                    .line_height(relative(1.7))
+                    .line_height(relative(1.45))
                     .children(items)
                     // 上の端まで送ったら、前の塊を読み込む
                     .when(conv_more > 0, |d| {
@@ -1462,6 +1464,10 @@ struct PreviewCtx {
     // 会話の読み物の文字の大きさ（端末の文字の大きさ）。見出しとコードをこれに合わせる。None ならファイルのプレビューの固定の寸法
     font_base: Option<f32>,
     hits: std::rc::Rc<std::cell::RefCell<Vec<(usize, usize, gpui::TextLayout, Bounds<Pixels>)>>>,
+    // 会話の読み物の、道具の呼び出しの塊を描いている間。行の頭の印と動詞に色を付ける
+    tools: std::cell::Cell<bool>,
+    // 次に描く文の頭の語（「読む」「実行」などの動詞）に色を付ける
+    tool_verb: std::cell::Cell<bool>,
 }
 
 // 重なりうる飾りの範囲を、重ならない区切りにして、重なる所は飾りを重ねる
@@ -1534,6 +1540,7 @@ fn inline_element(inline: &Inline, id: usize, ctx: &PreviewCtx, cx: &App) -> Any
     let mut links: Vec<(Range<usize>, String)> = Vec::new();
     for (range, mark) in &inline.spans {
         let style = match mark {
+            Mark::Bold if ctx.font_base.is_some() => HighlightStyle { font_weight: Some(FontWeight::BOLD), color: Some(hsla(a.theme.palette[3], 1.0)), ..Default::default() },
             Mark::Bold => HighlightStyle { font_weight: Some(FontWeight::BOLD), ..Default::default() },
             Mark::Italic => HighlightStyle { font_style: Some(FontStyle::Italic), ..Default::default() },
             // 会話の読み物では、端末の claude と同じくコードとパスを色の付いた文字で出す
@@ -1549,6 +1556,13 @@ fn inline_element(inline: &Inline, id: usize, ctx: &PreviewCtx, cx: &App) -> Any
             }
         };
         highlights.push((range.clone(), style));
+    }
+    // 道具の呼び出しの行は、頭の動詞（「読む」「実行」など）を太く色付きにする。後ろの対象（パス・コマンド）と見分けやすくするため
+    if ctx.tool_verb.replace(false) {
+        let end = inline.text.find(' ').unwrap_or(inline.text.len());
+        if end > 0 && !inline.spans.iter().any(|(r, _)| r.start < end) {
+            highlights.push((0..end, HighlightStyle { font_weight: Some(FontWeight::SEMIBOLD), color: Some(hsla(a.theme.palette[4], 1.0)), ..Default::default() }));
+        }
     }
     // この塊の文書の中の位置を控え、選んでいる範囲と重なる所を塗る
     let start = ctx.offset.get();
@@ -1650,7 +1664,9 @@ fn conversation_items(parts: &[(char, Vec<Block>)], ctx: &PreviewCtx, counter: &
     let (muted, bubble) = (hsla(a.chrome.text_muted, 1.0), hsla(a.chrome.bg_hover, 1.0));
     let mut out = Vec::new();
     for (kind, blocks) in parts {
-        let body = div().flex().flex_col().gap_3().children(blocks.iter().map(|b| render_block(b, ctx, counter, cx)).collect::<Vec<_>>());
+        ctx.tools.set(*kind == 'T');
+        let body = div().flex().flex_col().gap_2().children(blocks.iter().map(|b| render_block(b, ctx, counter, cx)).collect::<Vec<_>>());
+        ctx.tools.set(false);
         let item = match kind {
             'U' => div().flex().flex_row().justify_end().pt_2().child(div().max_w(relative(0.85)).px_4().py_2().rounded_xl().bg(bubble).child(body)),
             'T' => div().text_size(px(base * 0.86)).text_color(muted).child(body),
@@ -1680,14 +1696,17 @@ fn render_block(block: &Block, ctx: &PreviewCtx, counter: &mut usize, cx: &App) 
                 (None, 3) => 18.0,
                 (None, _) => 15.0,
             };
+            // 会話の読み物では、端末の claude の見出しのように色を付けて、地の文と見分けやすくする
+            let color = ctx.font_base.map(|_| hsla(a.theme.palette[if *level <= 2 { 5 } else { 4 }], 1.0));
             div()
                 .text_size(px(size))
                 .font_weight(FontWeight::BOLD)
+                .when_some(color, |d, c| d.text_color(c))
                 .when(*level <= 2, |d| d.pb_1().border_b_1().border_color(border))
                 .child(inline_element(inline, id, ctx, cx))
                 .into_any_element()
         }
-        Block::Para(inline) => div().line_height(relative(1.6)).child(inline_element(inline, id, ctx, cx)).into_any_element(),
+        Block::Para(inline) => div().line_height(relative(if ctx.font_base.is_some() { 1.45 } else { 1.6 })).child(inline_element(inline, id, ctx, cx)).into_any_element(),
         Block::Code(code) => div()
             .p_3()
             .rounded_md()
@@ -1705,25 +1724,32 @@ fn render_block(block: &Block, ctx: &PreviewCtx, counter: &mut usize, cx: &App) 
             .gap_2()
             .pl_3()
             .border_l_4()
-            .border_color(border)
+            .border_color(if ctx.font_base.is_some() { hsla(a.theme.palette[6], 0.6) } else { border })
             .text_color(muted)
             .children(blocks.iter().map(|b| render_block(b, ctx, counter, cx)))
             .into_any_element(),
         Block::List { start, items } => {
             let mut list = div().flex().flex_col().gap_1();
+            // 会話の読み物では印に色を付ける。道具の呼び出しは、端末の claude と同じく緑の丸を頭に置く
+            let conv = ctx.font_base.is_some();
+            let tools = conv && ctx.tools.get();
+            let marker_color = if tools { hsla(a.theme.palette[2], 1.0) } else if conv { hsla(a.theme.palette[6], 1.0) } else { muted };
             for (i, item) in items.iter().enumerate() {
                 let marker = match start {
                     Some(n) => format!("{}.", n + i as u64),
+                    None if tools => "●".into(),
                     None => "•".into(),
                 };
+                ctx.tool_verb.set(tools);
                 list = list.child(
                     div()
                         .flex()
                         .flex_row()
                         .gap_2()
-                        .child(div().flex_none().min_w(px(18.0)).text_color(muted).child(marker))
+                        .child(div().flex_none().min_w(px(18.0)).text_color(marker_color).child(marker))
                         .child(div().flex_1().min_w_0().flex().flex_col().gap_1().children(item.iter().map(|b| render_block(b, ctx, counter, cx)))),
                 );
+                ctx.tool_verb.set(false);
             }
             list.into_any_element()
         }
