@@ -40,6 +40,8 @@ pub struct ConversationView {
     pulse: bool,
     // CLI が出している選択肢（許可の確認など）。会話の画面の中に出して選ばせる
     menu: Option<Menu>,
+    // 選択肢が消えた時刻。消えた直後の ↑↓ は、選択肢を動かしていた手の続きなので、入力欄の履歴をたどらない
+    menu_closed_at: Option<std::time::Instant>,
     // CLI の今のモード（「accept edits on」など。⇧Tab で切り替わる）。普段のモードは None
     mode: Option<String>,
     // モードの文字の色（端末で CLI が塗っている色）
@@ -102,6 +104,9 @@ impl ConversationView {
                 }
                 if view.shown_state.as_ref() != Some(&shown) || view.menu != menu || view.mode != mode || view.mode_color != mode_color {
                     view.shown_state = Some(shown);
+                    if view.menu.is_some() && menu.is_none() {
+                        view.menu_closed_at = Some(std::time::Instant::now());
+                    }
                     view.menu = menu;
                     view.mode = mode;
                     view.mode_color = mode_color;
@@ -130,6 +135,7 @@ impl ConversationView {
             shown_state: None,
             pulse: true,
             menu: None,
+            menu_closed_at: None,
             mode: None,
             mode_color: None,
             commands: Vec::new(),
@@ -495,6 +501,10 @@ impl ConversationView {
             // 空のまま Esc は、端末で Esc を押したのと同じ（考え中なら中断）
             InputEvent::Cancel if text.is_empty() => self.terminal.update(cx, |t, cx| t.press(b"\x1b", cx)),
             InputEvent::Cancel => self.input.update(cx, |i, cx| i.set_text("", cx)),
+            // 選択肢が消えた直後の ↑↓ は何もしない。選択肢を矢印で動かしている途中で選択肢が閉じると、続けて押した ↑ が
+            // 前に送った文を入力欄に出し、選択肢が消えて前の文が出てきたように見えるため。
+            // 端末へ送り続ける案は、閉じた後の CLI の入力欄でも ↑ が前の文を呼び出すため採らない
+            InputEvent::Up | InputEvent::Down if text.is_empty() && self.menu_closed_at.is_some_and(|at| at.elapsed() < Duration::from_millis(1500)) => {}
             InputEvent::Up | InputEvent::Down if text.is_empty() || self.sent_at.is_some() => {
                 let len = self.sent.len();
                 if len == 0 {
