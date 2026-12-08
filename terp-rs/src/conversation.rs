@@ -275,6 +275,11 @@ impl ConversationView {
             }
             None => self.terminal.update(cx, |t, cx| t.submit_line(&text, cx)),
         }
+        // / のコマンドの後は、会話が替わったか（/clear・/resume など）を急いで確かめる。
+        // 会話を替えるコマンドだけに絞る案は、スキルや自作のコマンドの中で替わるものを漏らすため採らない。急ぐのは 20 秒だけである
+        if text.starts_with('/') {
+            self.terminal.update(cx, |t, _| t.session_moved = Some(std::time::Instant::now()));
+        }
         if !text.trim().is_empty() {
             self.sent.retain(|s| s != &text);
             self.sent.push(text.clone());
@@ -540,7 +545,14 @@ impl Render for ConversationView {
                 .justify_center()
                 .text_size(px(base))
                 .text_color(muted)
-.child(if term.is_agent() { "会話を開いています" } else { "この端末で claude・codex が動いていません" })
+                .child(if !term.is_agent() {
+                    "この端末で claude・codex が動いていません"
+                } else if term.agent_session.as_ref().is_some_and(|s| s.id.is_some()) {
+                    // /clear の直後など、会話の ID は分かったが、まだ何も話していないため記録が無い
+                    "新しい会話です"
+                } else {
+                    "会話を開いています"
+                })
                 .into_any_element()
         } else {
             // 読み物は、読み物が変わったときだけ組み直す。この画面は考え中の時計や端末の出力で頻繁に描き直すため、
@@ -877,8 +889,15 @@ pub fn shows_menu(screen: &str) -> bool {
     use std::sync::LazyLock;
     static OPTION: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^[\s│┃]*[❯›>]\s*\d+[.)]\s+\S").unwrap());
     static HINT: LazyLock<Regex> =
-        LazyLock::new(|| Regex::new(r"(?i)enter to (confirm|select|continue)|esc to (cancel|go back|exit)|press enter to|↑/?↓ to|to navigate").unwrap());
+        LazyLock::new(|| {
+            Regex::new(r"(?i)enter to (confirm|select|continue|resume)|esc to (cancel|go back|exit|close|clear)|press enter to|↑/?↓ to|to navigate|←/?→ to switch")
+                .unwrap()
+        });
     static RULE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^\s*[╭┌]?[─━]{3,}").unwrap());
+    // claude が入力欄の代わりに出す画面（/config・/resume など）の上端の線。案内の行が画面の外に出ていても見分けるため。
+    // 案内の文言だけで見分ける案は、画面やタブごとに文言が違い（「Esc to close」「←/→ to switch」）、漏れた画面で
+    // 会話の画面に戻ってしまい、利用者には打っても反応しないように見えたため、線でも見分ける
+    static PANEL: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^\s*▔{10,}").unwrap());
     static PROMPT: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^[\s│┃]*[❯›>]\s").unwrap());
     let lines: Vec<&str> = screen.lines().filter(|l| !l.trim().is_empty()).collect();
     let tail = &lines[lines.len().saturating_sub(12)..];
@@ -888,7 +907,7 @@ pub fn shows_menu(screen: &str) -> bool {
     if input_shown {
         return false;
     }
-    crate::permission::parse(screen).is_some() || tail.iter().any(|l| OPTION.is_match(l) || HINT.is_match(l))
+    crate::permission::parse(screen).is_some() || tail.iter().any(|l| OPTION.is_match(l) || HINT.is_match(l)) || lines.iter().any(|l| PANEL.is_match(l))
 }
 
 // 入力欄の上に出す候補。file_at は、置き換える @ の語の始まり（ファイルの候補のとき）
@@ -994,6 +1013,11 @@ pub fn mode_of(screen: &str) -> Option<String> {
     })
 }
 
+/// 会話が替わりうる操作の直後か（記録を急いで探し直す間）
+pub(crate) fn session_moving(view: &TerminalView) -> bool {
+    view.session_moved.is_some_and(|at| at.elapsed() < Duration::from_secs(20))
+}
+
 pub(crate) fn is_agent_program(view: &TerminalView) -> bool {
     view.is_agent() && view.process.as_ref().is_some_and(|p| p.name == "claude" || p.name == "codex")
 }
@@ -1052,8 +1076,9 @@ impl crate::app::TerpApp {
             let st = &mut self.conversation_state;
             if menu {
                 st.blocked.insert(id);
-            } else {
-                st.blocked.remove(&id);
+            } else if st.blocked.remove(&id) {
+                // 端末で答えたメニュー（/resume の一覧など）が閉じたら、会話が替わったかを急いで確かめる
+                view.update(cx, |v, _| v.session_moved = Some(std::time::Instant::now()));
             }
             if !self.conversations.contains_key(&id) {
                 let conv = cx.new(|cx| ConversationView::new(view, window, cx));
@@ -1834,6 +1859,21 @@ mod tests {
         assert!(shows_menu(permission));
         let codex = "› 1. Approve and run now\n  2. Cancel\n\nPress enter to confirm or esc to cancel";
         assert!(shows_menu(codex));
+    }
+
+    #[test]
+    fn 入力欄の代わりに出る一覧と設定の画面は端末に戻す() {
+        let rule = "▔".repeat(40);
+        let resume = format!("❯ /clear\n{rule}\n  Resume session (1 of 3)\n\n  ⌕ type to search\n  ❯ 会話の名前\n    main · 2.5MB · /tmp/example\n\n  Enter to resume · Esc to close");
+        assert!(shows_menu(&resume));
+        assert!(menu_of(&resume).is_none());
+        let status = format!("{rule}\n  Settings  Status   Config   Usage   Stats\n\n  Version: 2.1.0\n\n  ←/→ to switch · Esc to close");
+        assert!(shows_menu(&status));
+        // 案内の行が画面の外に出ている長い画面も、上端の線で見分ける
+        let usage = format!("{rule}\n  Settings  Status   Config   Usage   Stats\n{}", "  /example-skill   1%\n".repeat(20));
+        assert!(shows_menu(&usage));
+        let searching = format!("{rule}\n  ⌕ clear\n  No settings match \"clear\"\n\n  ↓ to navigate · ↑ to switch tabs · Esc to clear");
+        assert!(shows_menu(&searching));
     }
 
     #[test]

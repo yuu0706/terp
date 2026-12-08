@@ -55,11 +55,12 @@ impl TerpApp {
         }
         // 動き出して 30 秒以内で、記録がまだ見つからないエージェントの端末があるときは、毎回探す。会話の画面を早く出すため。
         // 時間で区切らない案は、記録の見つからない端末が1つあるだけで、プロセスの一覧を毎秒取り続けて重かったため採らない
+        // /clear・/resume の直後も、新しい会話へ早く移るために毎回探す
         let unfound = self.sessions.iter().any(|s| {
             let v = s.view.read(cx);
             crate::conversation::is_agent_program(v)
-                && v.process_since.elapsed() < Duration::from_secs(30)
-                && v.agent_session.as_ref().is_none_or(|a| a.file.is_none())
+                && ((v.process_since.elapsed() < Duration::from_secs(30) && v.agent_session.as_ref().is_none_or(|a| a.file.is_none()))
+                    || crate::conversation::session_moving(v))
         });
         if unfound || self.poll_count % 3 == 0 {
             self.refresh_intel(cx);
@@ -203,11 +204,16 @@ impl TerpApp {
         if targets.is_empty() {
             return;
         }
-        // 控えに無い claude の端末があれば（起動したて）、控えを使わずに探し直す
+        // 控えに無い claude の端末があれば（起動したて）、控えを使わずに探し直す。
+        // /clear・/resume の直後も控えを使わない。シェルの顔ぶれは変わらないまま会話の ID だけが替わるため、
+        // 控えを使うと最大 15 秒、前の会話を出し続ける
+        let moving = self.sessions.iter().any(|s| crate::conversation::session_moving(s.view.read(cx)));
         let cached = self
             .claude_cache
             .clone()
-            .filter(|(at, m)| at.elapsed() < Duration::from_secs(15) && targets.iter().filter(|x| x.2 == "claude").all(|x| m.contains_key(&x.1)))
+            .filter(|(at, m)| {
+                !moving && at.elapsed() < Duration::from_secs(15) && targets.iter().filter(|x| x.2 == "claude").all(|x| m.contains_key(&x.1))
+            })
             .map(|(_, m)| m);
         let fresh = cached.is_none();
         self.intel_running = true;

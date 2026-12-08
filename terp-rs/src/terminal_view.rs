@@ -130,6 +130,8 @@ pub struct TerminalView {
     pub opening: Option<(Instant, bool)>,
     // 動いているプログラムが替わった時刻（エージェントが動き出した直後だけ記録を急いで探すため）
     pub process_since: Instant,
+    // 会話が替わりうる操作（/clear・/resume など）をした時刻。この後しばらくは、控えを使わずに記録を探し直す
+    pub session_moved: Option<Instant>,
     // 枠に置かれた回の番号（FRAME）。描画中に書くため、通知の要らない Cell にする
     shown_frame: std::cell::Cell<u64>,
     // エージェントが編集したファイルと時刻（秒）
@@ -202,6 +204,7 @@ impl TerminalView {
                 agent_session: None,
                 opening: None,
                 process_since: Instant::now(),
+                session_moved: None,
                 shown_frame: std::cell::Cell::new(0),
                 edits: Vec::new(),
                 subagents: Vec::new(),
