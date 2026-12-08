@@ -88,11 +88,12 @@ impl ConversationView {
     }
 
     // 入力欄へ移す。読み物を押して選んでいる間（読み物に入力がある間）は移さない
+    // いつでも入力欄へ移す。読み物で範囲を選んだときは、選び終えた時点で写してあるため、読み物に入力を残す必要は無い
     pub fn focus(&self, window: &mut Window, cx: &mut gpui::App) {
-        if self.editor.read(cx).focus_handle(cx).is_focused(window) || self.input.read(cx).focus_handle(cx).is_focused(window) {
-            return;
+        let input = self.input.read(cx).focus_handle(cx);
+        if !input.is_focused(window) {
+            window.focus(&input, cx);
         }
-        window.focus(&self.input.read(cx).focus_handle(cx), cx);
     }
 
     // 入力が移ったら枠とタブを選ぶために、親が見張る入力の受け口
@@ -311,6 +312,13 @@ impl Render for ConversationView {
             .flex_col()
             // 読み物と入力欄の外（帯・余白）を押しても、入力欄へ移して枠を選ぶ
             .on_mouse_down(gpui::MouseButton::Left, cx.listener(|view, _, window, cx| view.focus(window, cx)))
+            // 読み物の上で押した・範囲を選んだときも、指を離したら入力欄へ移す。押した所に関わらず、すぐ打てるように。
+            // 読み物は押したときに自分へ入力を移し、親へ伝えないため、離したときに先回りして（capture）受ける
+            .capture_any_mouse_up(cx.listener(|view, event: &gpui::MouseUpEvent, window, cx| {
+                if event.button == gpui::MouseButton::Left {
+                    view.focus(window, cx);
+                }
+            }))
             // 地の色は外側の面が塗る。ここでも塗ると半透明が二重になる
             .child(body)
             .child(div().flex_none().flex().flex_col().items_center().px_6().pt_2().pb_3().child(
