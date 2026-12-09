@@ -28,13 +28,13 @@ pub const LINK_FORM_PROMPT: &str = "この会話を Jarvis のタスク {task}�
 この会話には環境変数 JARVIS_TASK が無いため、form の命令には必ず --task {task} を付けてください。
 元のリンク: {links}
 引き継ぎ資料: {handoff}
-これまでの会話を踏まえ、次に判断が要ることをフォームで出してください。判断が要らなければ、作業を進めてください。";
+これまでの会話を踏まえ、方針の採否が要ればフォームで出してください。要らなければ、作業を進めてください。";
 
 pub const AUTO_FORM_PROMPT: &str = "Jarvis が、この会話の依頼をタスク {task} として作りました。Skill jarvis-form を読み、フォームで進めます。
 この会話には環境変数 JARVIS_TASK が無いため、form の命令には必ず --task {task} を付けてください。
 1. 下の依頼を読み、作業の内容を表す短い件名を form title --task {task} <件名> で付けてください。
 2. 調べて答えるだけの質問なら、フォームを出さずに会話の文で答え、form done --task {task} でタスクを完了の候補にしてください。
-3. 作業が要る依頼なら、調べてから start のフォームを出してください。方針が決まったら handoff new で --jarvis {number} を付けて引き継ぎ資料を作り、handoff set <名前> mode form を書いてください。
+3. 作業が要る依頼なら、調べてから、方針の採否が要るときだけ start のフォームを出してください。方針が決まったら handoff new で --jarvis {number} を付けて引き継ぎ資料を作り、handoff set <名前> mode form を書いてください。
 作業の場所: {place}";
 
 /// 自動で作ったタスクの指示文と、利用者の依頼をつなぐ。依頼は境目の後ろに置き、読み物には依頼だけを出す

@@ -124,7 +124,7 @@ pub struct FormState {
 
 use crate::forms::ANSWER_NOTICE;
 const TO_PROMPT: &str = "進め方をプロンプトに切り替えました（タスク {task}）。以降の問いは会話の文で出してください。回答を待っているフォームがあれば form withdraw --task {task} で取り下げてください。";
-const TO_FORM: &str = "進め方をフォームに切り替えました（タスク {task}）。Skill jarvis-form を読み、以降の問いはフォームで出してください。この会話に環境変数 JARVIS_TASK が無ければ、form の命令に --task {task} を付けてください。";
+const TO_FORM: &str = "進め方をフォームに切り替えました（タスク {task}）。Skill jarvis-form を読み、以降は方針の採否と、取り返しのつかない操作の確認をフォームで出してください。この会話に環境変数 JARVIS_TASK が無ければ、form の命令に --task {task} を付けてください。";
 
 fn text_input(placeholder: &str, value: &str, rows: usize, cx: &mut Context<TerpApp>) -> Entity<TextInput> {
     let placeholder = placeholder.to_string();
