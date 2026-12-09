@@ -1,11 +1,14 @@
-// 右の面のフォーム。Jarvis のタスクから始めた会話の、回答を待っているフォームを出し、回答を書いて会話へ知らせる。
+// 会話の端末の上に重ねるフォーム。Jarvis のタスクから始めた会話の、回答を待っているフォームを出し、回答を書いて会話へ知らせる。
 // フォームの形と保存は crate::forms が持ち、ここは画面と、会話への知らせの順番だけを持つ。
 // 採らなかった案: 回答をすぐ端末へ打ち込む。AI が作業中に打つと、作業の途中に割り込む文になるため、手番が空くまで待つ。
+// 採らなかった案: 窓の右端の列に出す。選んでいる端末が会話でないと消え、会話と離れた所に出るため、会話の端末の枠の中に重ねる。
 use crate::agent::AgentState;
 use crate::app::*;
 use crate::forms::{self, Answer, Form, Question};
 use crate::input::{InputEvent, TextInput};
-use gpui::{AnyElement, ClickEvent, Context, Entity, FontWeight, SharedString, Subscription, Window, div, prelude::*, px};
+use gpui::{AnyElement, ClickEvent, Context, Entity, FontWeight, SharedString, Subscription, WeakEntity, Window, div, prelude::*, px};
+use std::cell::Cell;
+use std::rc::Rc;
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 
@@ -30,7 +33,56 @@ struct Draft {
     /// 背景を聞く欄を開いている問いと、その入力欄
     btw: Option<(String, Entity<TextInput>)>,
     error: Option<String>,
+    /// ↑↓ で動かす札の位置（nav_items の番号）
+    cursor: usize,
     _subs: Vec<Subscription>,
+}
+
+/// ↑↓ で動かせる札の行。選択肢・自分の答えを書く・提出する
+#[derive(Clone, Debug, PartialEq)]
+enum Nav {
+    Choice(usize, String),
+    Other(usize),
+    Submit,
+}
+
+/// 次の問いの頭の行。最後の問いからは提出するの行、提出するの行からは最初の問いへ。
+fn next_question(items: &[Nav], at: usize) -> usize {
+    match &items[at] {
+        Nav::Choice(qi, _) | Nav::Other(qi) => items.iter().position(|n| matches!(n, Nav::Choice(i, _) | Nav::Other(i) if i > qi) || *n == Nav::Submit).unwrap_or(at),
+        Nav::Submit => 0,
+    }
+}
+
+/// 前の問いの頭の行。問いの途中なら、その問いの頭へ。提出するの行からは最後の問いへ。
+fn previous_question(items: &[Nav], at: usize) -> usize {
+    let question = |n: &Nav| match n {
+        Nav::Choice(i, _) | Nav::Other(i) => Some(*i),
+        Nav::Submit => None,
+    };
+    let head = |qi: usize| items.iter().position(|n| question(n) == Some(qi)).unwrap_or(0);
+    match question(&items[at]) {
+        Some(qi) if head(qi) < at => head(qi),
+        Some(qi) => items[..at].iter().rev().find_map(question).filter(|p| *p < qi).map(head).unwrap_or(at),
+        None => items[..at].iter().rev().find_map(question).map(head).unwrap_or(at),
+    }
+}
+
+fn nav_items(form: &Form) -> Vec<Nav> {
+    let mut out = Vec::new();
+    for (qi, q) in form.questions.iter().enumerate() {
+        let options: Vec<String> = match q.kind.as_str() {
+            "yesno" => vec![forms::YES.into(), forms::NO.into()],
+            "single" | "multi" => q.options.clone(),
+            _ => continue,
+        };
+        out.extend(options.into_iter().map(|o| Nav::Choice(qi, o)));
+        if q.kind != "yesno" {
+            out.push(Nav::Other(qi));
+        }
+    }
+    out.push(Nav::Submit);
+    out
 }
 
 #[derive(Default)]
@@ -41,9 +93,13 @@ pub struct FormState {
     modes: HashMap<String, bool>,
     /// 知らせを出したフォームの連番
     notified: HashMap<String, u32>,
+    /// 利用者が畳んだフォームの連番。次の連番が届くと、また開いて出す
+    closed: HashMap<String, u32>,
+    /// 会話ごとの札（端末の番号から）
+    pub(crate) cards: HashMap<u64, Entity<FormCard>>,
 }
 
-const ANSWER_NOTICE: &str = "フォームの回答を受け取りました: ";
+use crate::forms::ANSWER_NOTICE;
 const TO_PROMPT: &str = "進め方をプロンプトに切り替えました（タスク {task}）。以降の問いは会話の文で出してください。回答を待っているフォームがあれば form withdraw --task {task} で取り下げてください。";
 const TO_FORM: &str = "進め方をフォームに切り替えました（タスク {task}）。Skill jarvis-form を読み、以降の問いはフォームで出してください。この会話に環境変数 JARVIS_TASK が無ければ、form の命令に --task {task} を付けてください。";
 
@@ -97,14 +153,94 @@ fn recommended_list(q: &Question) -> Vec<String> {
     }
 }
 
-impl TerpApp {
-    /// 表示中のタブが Jarvis のタスクの会話なら、そのタスクの番号と端末の番号。
-    fn active_task(&self, cx: &gpui::App) -> Option<(String, u64)> {
-        let id = self.active_id()?;
-        let task = self.session(id)?.view.read(cx).jarvis_task.clone()?;
-        Some((task, id))
+/// 会話の画面の入力欄の上に置く回答の札。中身は TerpApp のフォームの下書きから描く。
+pub struct FormCard {
+    app: WeakEntity<TerpApp>,
+    session: u64,
+    /// 札の中で押したか。会話の画面が、指を離したときに入力欄へ入力を移すのを止める
+    pressed: Rc<Cell<bool>>,
+    /// 回答を待っているフォームの連番。読み物は、この連番のフォームの塊を札に差し替える
+    pub(crate) pending: Rc<Cell<Option<u32>>>,
+    /// 札を差し込んでいる読み物。札が変わったら描き直させる（読み物は変わったときだけ描き直すため）
+    editor: WeakEntity<crate::editor::FileEditor>,
+    pub(crate) focus: gpui::FocusHandle,
+    signature: u64,
+    _subs: Vec<Subscription>,
+}
+
+impl FormCard {
+    pub fn new(app: &Entity<TerpApp>, session: u64, pressed: Rc<Cell<bool>>, editor: &Entity<crate::editor::FileEditor>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let focus = cx.focus_handle();
+        let pending: Rc<Cell<Option<u32>>> = Rc::new(Cell::new(None));
+        // TerpApp は端末の出力のたびに描き直すため、札に関わる所が変わったときだけ描き直す
+        let observe = cx.observe(app, move |card: &mut FormCard, app, cx| card.refresh(&app, cx));
+        // 札にフォーカスがあるかで枠の色を変えるため、出入りのたびに描き直す
+        let on_focus = cx.on_focus(&focus, window, |card: &mut FormCard, _, cx| card.redraw(cx));
+        let on_blur = cx.on_blur(&focus, window, |card: &mut FormCard, _, cx| card.redraw(cx));
+        let mut card = Self { app: app.downgrade(), session, pressed, pending, editor: editor.downgrade(), focus, signature: 0, _subs: vec![observe, on_focus, on_blur] };
+        card.refresh(app, cx);
+        card
     }
 
+    fn refresh(&mut self, app: &Entity<TerpApp>, cx: &mut Context<Self>) {
+        let a = app.read(cx);
+        let signature = a.form_signature(self.session, cx);
+        self.pending.set(a.pending_card_seq(self.session, cx));
+        if signature != self.signature {
+            self.signature = signature;
+            self.redraw(cx);
+        }
+    }
+
+    fn redraw(&mut self, cx: &mut Context<Self>) {
+        cx.notify();
+        if let Some(editor) = self.editor.upgrade() {
+            editor.update(cx, |_, cx| cx.notify());
+        }
+    }
+
+    /// 札そのものにフォーカスがある間のキー。札の中の書く欄にあるときは、その欄が受ける
+    fn on_key(&mut self, event: &gpui::KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        use crate::conversation::FormKey;
+        if !self.focus.is_focused(window) {
+            return;
+        }
+        let k = &event.keystroke;
+        if k.modifiers.platform || k.modifiers.control || k.modifiers.alt {
+            return;
+        }
+        let key = match k.key.as_str() {
+            "up" => Some(FormKey::Up),
+            "down" => Some(FormKey::Down),
+            "enter" => Some(FormKey::Enter),
+            "space" => Some(FormKey::Space),
+            "tab" if k.modifiers.shift => Some(FormKey::BackTab),
+            "tab" => Some(FormKey::Tab),
+            "escape" => None,
+            _ => return,
+        };
+        cx.stop_propagation();
+        let session = self.session;
+        let _ = self.app.update(cx, |a, cx| match key {
+            Some(key) => a.form_key(session, key, window, cx),
+            None => a.focus_conversation(session, window, cx),
+        });
+    }
+}
+
+impl gpui::Render for FormCard {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let Some(app) = self.app.upgrade() else { return div().into_any_element() };
+        let focused = self.focus.is_focused(window);
+        let card = app.read(cx).render_form_card(self.session, &self.app, &self.pressed, &self.focus, focused, cx);
+        match card {
+            Some(card) => div().track_focus(&self.focus).on_key_down(cx.listener(Self::on_key)).child(card).into_any_element(),
+            None => div().into_any_element(),
+        }
+    }
+}
+
+impl TerpApp {
     fn task_session(&self, task: &str, cx: &gpui::App) -> Option<u64> {
         self.sessions.iter().find(|s| s.view.read(cx).jarvis_task.as_deref() == Some(task)).map(|s| s.id)
     }
@@ -125,6 +261,12 @@ impl TerpApp {
                     if self.forms.drafts.get(task).map(|d| d.seq) != Some(entry.seq) {
                         let draft = self.new_draft(entry.seq, entry.form, window, cx);
                         self.forms.drafts.insert(task.clone(), draft);
+                        // 会話の入力欄が空のまま入力を持っていれば、届いた札へ移してキーで答えられるようにする。
+                        // 文を打っている途中や、別の枠にいるときは移さない
+                        let idle = self.conversations.get(session).is_some_and(|(c, _)| c.read(cx).input_idle(window, cx));
+                        if idle && self.forms.modes.get(task).copied().unwrap_or(true) {
+                            self.focus_card(*session, window, cx);
+                        }
                         cx.notify();
                     }
                     if self.forms.notified.get(task) != Some(&entry.seq) {
@@ -199,18 +341,33 @@ impl TerpApp {
         }
         let correction = text_input("方針の訂正や補足があれば書きます", "", 3, cx);
         let mut subs = Vec::new();
-        for input in texts.values().chain(others.values()) {
-            subs.push(cx.subscribe_in(input, window, |_, _, event, _, cx| {
-                if let InputEvent::Changed = event {
-                    cx.notify();
-                }
+        // 札の中の入力欄から、キーで札の操作へ戻れるようにする。戻らないと、↑↓ がその欄に留まり札が動かなくなる
+        let single: Vec<&Entity<TextInput>> = others.values().chain(form.questions.iter().filter(|q| q.kind != "longtext").filter_map(|q| texts.get(&q.id))).collect();
+        for input in texts.values().chain(others.values()).chain(std::iter::once(&correction)) {
+            let task = form.task.clone();
+            let one_line = single.iter().any(|s| s.entity_id() == input.entity_id());
+            subs.push(cx.subscribe_in(input, window, move |app, _, event, window, cx| {
+                use crate::conversation::FormKey;
+                let back = match event {
+                    InputEvent::Changed => {
+                        cx.notify();
+                        return;
+                    }
+                    InputEvent::Cancel => None,
+                    InputEvent::Tab { back: false } => Some(FormKey::Tab),
+                    InputEvent::Submit { .. } if one_line => Some(FormKey::Tab),
+                    InputEvent::Up if one_line => Some(FormKey::Up),
+                    InputEvent::Down if one_line => Some(FormKey::Down),
+                    _ => return,
+                };
+                app.leave_card_input(&task, back, window, cx);
             }));
         }
         // リポジトリのプルダウンに使う一覧を読んでおく
         if form.questions.iter().any(|q| q.kind == "repo") {
             let _ = self.repo_catalog(cx);
         }
-        Draft { seq, form, chosen, other_on: HashSet::new(), others, texts, correction, btw: None, error: None, _subs: subs }
+        Draft { seq, form, chosen, other_on: HashSet::new(), others, texts, correction, btw: None, error: None, cursor: 0, _subs: subs }
     }
 
     fn choose(&mut self, task: &str, qid: &str, option: Option<String>, multi: bool, cx: &mut Context<Self>) {
@@ -374,88 +531,237 @@ impl TerpApp {
         cx.notify();
     }
 
-    pub(crate) fn render_form_panel(&self, p: &Palette, cx: &mut Context<Self>) -> Option<AnyElement> {
+    pub(crate) fn close_form(&mut self, task: String, seq: u32, cx: &mut Context<Self>) {
+        self.forms.closed.insert(task, seq);
+        cx.notify();
+    }
+
+    pub(crate) fn reopen_form(&mut self, task: &str, cx: &mut Context<Self>) {
+        self.forms.closed.remove(task);
+        cx.notify();
+    }
+
+    /// 回答を待っているフォームの連番（フォームで進めていて、下書きがあるとき）。
+    fn pending_card_seq(&self, session: u64, cx: &gpui::App) -> Option<u32> {
         if !cx.global::<crate::appearance::Appearance>().config.form_workflow {
             return None;
         }
-        let (task, session) = self.active_task(cx)?;
-        let form_mode = self.forms.modes.get(&task).copied().unwrap_or(true);
-        let t = task.clone();
-        let toggle = div()
-            .id("form-mode")
-            .px_2()
-            .py(px(2.0))
-            .rounded_md()
-            .text_xs()
-            .border_1()
-            .border_color(p.border)
-            .hover(|s| s.bg(p.hover))
-            .on_click(cx.listener(move |app, _: &ClickEvent, _, cx| app.toggle_form_mode(t.clone(), cx)))
-            .child(if form_mode { "プロンプトで進める" } else { "フォームで進める" });
-        let frame = |width: f32| {
-            div().w(px(width)).flex_none().h_full().flex().flex_col().bg(p.bg).border_l_1().border_color(p.border).text_sm().text_color(p.text)
+        let task = self.session(session)?.view.read(cx).jarvis_task.clone()?;
+        if !self.forms.modes.get(&task).copied().unwrap_or(true) {
+            return None;
+        }
+        self.forms.drafts.get(&task).map(|d| d.seq)
+    }
+
+    /// 会話の入力欄へ入力を移す。
+    pub(crate) fn focus_conversation(&mut self, session: u64, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some((conv, _)) = self.conversations.get(&session) {
+            conv.clone().update(cx, |v, cx| v.focus(window, cx));
+        }
+    }
+
+    /// 札そのものへ入力を移す。
+    fn focus_card(&mut self, session: u64, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(card) = self.forms.cards.get(&session) {
+            let handle = card.read(cx).focus.clone();
+            window.focus(&handle, cx);
+        }
+    }
+
+    /// 札を押したとき、札の会話の枠とタブを選ぶ。select は会話の入力欄へ入力を移すため、
+    /// 札の書く欄を押していたときは、その欄へ入力を戻す
+    /// 札の書く欄を押していたら true を返す。
+    fn select_from_card(&mut self, session: u64, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let typing = self
+            .session(session)
+            .and_then(|s| s.view.read(cx).jarvis_task.clone())
+            .and_then(|task| self.forms.drafts.get(&task))
+            .and_then(|d| {
+                let inputs = d.others.values().chain(d.texts.values()).chain(std::iter::once(&d.correction)).chain(d.btw.as_ref().map(|(_, i)| i));
+                inputs.map(|i| gpui::Focusable::focus_handle(i.read(cx), cx)).find(|h| h.is_focused(window))
+            });
+        if self.active_id() != Some(session) {
+            self.select(session, window, cx);
+            if let Some(handle) = &typing {
+                window.focus(handle, cx);
+            }
+        }
+        typing.is_some()
+    }
+
+    /// 札の中の書く欄から、札そのものへ入力を戻し、続けて札のキーの操作をする。
+    fn leave_card_input(&mut self, task: &str, key: Option<crate::conversation::FormKey>, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(session) = self.task_session(task, cx) else { return };
+        self.focus_card(session, window, cx);
+        if let Some(key) = key {
+            self.form_key(session, key, window, cx);
+        }
+    }
+
+    /// 札にフォーカスがある間の ↑↓・Enter・Space・Tab・⇧Tab。↑↓ で札の行を動かし、Enter で選ぶ。
+    /// 1つ選ぶ問いは、選んだら次の問いの頭へ進む。提出するの行で Enter を押すと提出する
+    pub(crate) fn form_key(&mut self, session: u64, key: crate::conversation::FormKey, window: &mut Window, cx: &mut Context<Self>) {
+        use crate::conversation::FormKey;
+        let Some(task) = self.session(session).and_then(|s| s.view.read(cx).jarvis_task.clone()) else { return };
+        let Some(d) = self.forms.drafts.get_mut(&task) else { return };
+        let items = nav_items(&d.form);
+        let at = d.cursor.min(items.len() - 1);
+        match key {
+            FormKey::Up => d.cursor = at.saturating_sub(1),
+            FormKey::Down => d.cursor = (at + 1).min(items.len() - 1),
+            FormKey::Tab => d.cursor = next_question(&items, at),
+            FormKey::BackTab => d.cursor = previous_question(&items, at),
+            FormKey::Space | FormKey::Enter => match items[at].clone() {
+                Nav::Choice(qi, option) => {
+                    let q = &d.form.questions[qi];
+                    let (qid, multi) = (q.id.clone(), q.kind == "multi");
+                    if !multi && key == FormKey::Enter {
+                        d.cursor = next_question(&items, at);
+                    }
+                    self.choose(&task, &qid, Some(option), multi, cx);
+                }
+                Nav::Other(qi) => {
+                    let q = &d.form.questions[qi];
+                    let (qid, multi) = (q.id.clone(), q.kind == "multi");
+                    self.choose(&task, &qid, None, multi, cx);
+                    // 自分の答えを書く欄を開いたら、その欄へ入力を移して打てるようにする
+                    if let Some(input) = self.forms.drafts.get(&task).filter(|d| d.other_on.contains(&qid)).and_then(|d| d.others.get(&qid)).cloned() {
+                        window.focus(&gpui::Focusable::focus_handle(input.read(cx), cx), cx);
+                    }
+                }
+                Nav::Submit if key == FormKey::Enter => {
+                    self.submit_form(task, cx);
+                    // 札が消えると入力の行き先が無くなるため、会話の入力欄へ戻す
+                    self.focus_conversation(session, window, cx);
+                }
+                Nav::Submit => {}
+            },
+        }
+        cx.notify();
+    }
+
+    /// 札の描き直しが要るかを見るための印。下書きの選んだ答え・開閉・進め方が変わると変わる。
+    /// 入力欄の文は入力欄が自分で描き直すため含めない
+    fn form_signature(&self, session: u64, cx: &gpui::App) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        cx.global::<crate::appearance::Appearance>().config.form_workflow.hash(&mut h);
+        let task = self.session(session).and_then(|s| s.view.read(cx).jarvis_task.clone());
+        task.hash(&mut h);
+        if let Some(task) = &task {
+            self.forms.modes.get(task).hash(&mut h);
+            self.forms.closed.get(task).hash(&mut h);
+            if let Some(d) = self.forms.drafts.get(task) {
+                d.seq.hash(&mut h);
+                let mut chosen: Vec<_> = d.chosen.iter().collect();
+                chosen.sort();
+                chosen.hash(&mut h);
+                let mut other: Vec<_> = d.other_on.iter().collect();
+                other.sort();
+                other.hash(&mut h);
+                d.btw.as_ref().map(|(q, _)| q).hash(&mut h);
+                d.error.hash(&mut h);
+                d.cursor.hash(&mut h);
+                // リポジトリの問いの候補は、打った文で絞るため、その文も見る
+                for q in d.form.questions.iter().filter(|q| q.kind == "repo") {
+                    d.texts.get(&q.id).map(|i| i.read(cx).text().to_string()).hash(&mut h);
+                }
+            }
+        }
+        h.finish()
+    }
+
+    /// 読み物の中の、回答を待っているフォームの塊に差し替えて出す札。題・調べたこと・根拠もここに出す
+    fn render_form_card(&self, session: u64, app: &WeakEntity<TerpApp>, pressed: &Rc<Cell<bool>>, focus: &gpui::FocusHandle, focused: bool, cx: &gpui::App) -> Option<AnyElement> {
+        if !cx.global::<crate::appearance::Appearance>().config.form_workflow {
+            return None;
+        }
+        let task = self.session(session)?.view.read(cx).jarvis_task.clone()?;
+        if !self.forms.modes.get(&task).copied().unwrap_or(true) {
+            return None;
+        }
+        let d = self.forms.drafts.get(&task)?;
+        let p = crate::app::palette(cx);
+        let act = |f: Rc<dyn Fn(&mut TerpApp, &mut Window, &mut Context<TerpApp>)>| {
+            let app = app.clone();
+            move |_: &ClickEvent, window: &mut Window, cx: &mut gpui::App| {
+                let f = f.clone();
+                let _ = app.update(cx, |a, cx| f(a, window, cx));
+            }
         };
-        if !form_mode {
+        let small = |id: SharedString, label: &str| {
+            div().id(id).flex_none().px_2().py(px(1.0)).rounded_md().border_1().border_color(p.border).text_xs().text_color(p.text).hover(|s| s.bg(p.hover)).child(label.to_string())
+        };
+        let flag = pressed.clone();
+        let owner = app.clone();
+        let card_focus = focus.clone();
+        let frame = div()
+            .id(("form-card", session))
+            .w_full()
+            .flex()
+            .flex_col()
+            .rounded_xl()
+            .border_1()
+            .border_color(p.accent)
+            .when(focused, |d| d.border_2())
+            .when(!focused, |d| d.border_l_4())
+            .bg(p.bg)
+            .text_sm()
+            .text_color(p.text)
+            // 札の中で押したときは、会話の画面が入力を入力欄へ移さないようにする（札の入力欄に打てるように）
+            .on_mouse_down(gpui::MouseButton::Left, move |_, window, cx| {
+                flag.set(true);
+                cx.stop_propagation();
+                // 別の枠の札を押したときも、その枠とタブを選ぶ（会話の画面を押したときと同じ）
+                let typing = owner.update(cx, |a, cx| a.select_from_card(session, window, cx)).unwrap_or(false);
+                // 書く欄を押したときはその欄に打つ。それ以外を押したときは札そのものへ入力を移し、キーで操作できるようにする
+                if !typing {
+                    window.focus(&card_focus, cx);
+                }
+            });
+        let title = format!("フォーム {:03}：{}", d.seq, d.form.title);
+        if self.forms.closed.get(&task) == Some(&d.seq) {
+            let t = task.clone();
             return Some(
-                frame(220.0)
-                    .child(div().flex().flex_row().items_center().gap_2().h(px(38.0)).px_2().border_b_1().border_color(p.border).child(div().flex_1().child("プロンプトで進行中")).child(toggle))
+                frame
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap_2()
+                            .px_3()
+                            .py_1()
+                            .child(div().flex_1().min_w_0().overflow_hidden().text_ellipsis().whitespace_nowrap().text_color(p.muted).child(format!("{title}（回答を待っています）")))
+                            .child(small(SharedString::from(format!("form-open-{session}")), "開く").on_click(act(Rc::new(move |a, _, cx| a.reopen_form(&t, cx))))),
+                    )
                     .into_any_element(),
             );
         }
-        let Some(d) = self.forms.drafts.get(&task) else {
-            let working = self.session(session).is_some_and(|s| s.view.read(cx).agent_state() == AgentState::Working);
-            let waiting = self.forms.deliveries.iter().any(|x| x.task == task);
-            let message = if waiting {
-                "回答を送りました。AI の手番が空いたら会話に知らせます"
-            } else if working {
-                "AI が調べています。フォームが届くとここに出ます"
-            } else {
-                "回答を待っているフォームはありません。AI がフォームを出すとここに出ます"
-            };
-            return Some(
-                frame(380.0)
-                    .child(div().flex().flex_row().items_center().gap_2().h(px(38.0)).px_2().border_b_1().border_color(p.border).child(div().flex_1().font_weight(FontWeight::SEMIBOLD).child("フォーム")).child(toggle))
-                    .child(div().p_3().text_color(p.muted).child(message))
-                    .into_any_element(),
-            );
-        };
-        let t = task.clone();
+        let (t1, t2, seq) = (task.clone(), task.clone(), d.seq);
         let head = div()
             .flex()
             .flex_row()
-            .items_center()
+            .items_start()
             .gap_2()
-            .h(px(38.0))
-            .px_2()
+            .px_3()
+            .py_2()
             .border_b_1()
             .border_color(p.border)
-            .child(div().flex_1().min_w_0().overflow_hidden().text_ellipsis().whitespace_nowrap().font_weight(FontWeight::SEMIBOLD).child(format!("{:03} {}", d.seq, d.form.title)))
-            .child(toggle)
-            .child(
-                div()
-                    .id("form-submit")
-                    .px_3()
-                    .py(px(2.0))
-                    .rounded_md()
-                    .bg(p.accent)
-                    .text_color(p.on_accent)
-                    .hover(|s| s.opacity(0.9))
-                    .on_click(cx.listener(move |app, _: &ClickEvent, _, cx| app.submit_form(t.clone(), cx)))
-                    .child("提出する"),
-            );
-        let mut body = div()
-            .id("form-body")
-            .flex()
-            .flex_col()
-            .gap_4()
-            .p_3()
-            .flex_1()
-            .min_h_0()
-            .overflow_y_scroll()
-            .child(div().flex().flex_col().gap_1().child(div().font_weight(FontWeight::SEMIBOLD).child("調べたこと")).child(div().child(d.form.summary.clone())));
-        for (qi, q) in d.form.questions.iter().enumerate() {
-            body = body.child(self.render_question(&task, d, qi, q, p, cx));
+            .child(div().flex_1().min_w_0().font_weight(FontWeight::SEMIBOLD).child(title))
+            .child(small(SharedString::from(format!("form-mode-{session}")), "プロンプトで進める").on_click(act(Rc::new(move |a, _, cx| a.toggle_form_mode(t1.clone(), cx)))))
+            .child(small(SharedString::from(format!("form-fold-{session}")), "畳む").on_click(act(Rc::new(move |a, _, cx| a.close_form(t2.clone(), seq, cx)))));
+        // 送る面の中を縦の flex にすると、子が面の高さに縮んで見切れ、送る量も無くなる。中身は縮まない列に入れて、外の面で送る
+        let mut body = div().flex().flex_col().flex_none().gap_4().px_3().py_2();
+        if !d.form.summary.trim().is_empty() {
+            body = body.child(div().w_full().min_w_0().flex().flex_col().gap_1().children(d.form.summary.lines().filter(|l| !l.trim().is_empty()).map(|l| div().min_w_0().child(l.to_string()))));
         }
+        for (qi, q) in d.form.questions.iter().enumerate() {
+            body = body.child(self.render_question(&task, d, qi, q, &p, app, cx));
+        }
+        let items = nav_items(&d.form);
+        let cursor = items.get(d.cursor.min(items.len() - 1)).cloned();
+        let t = task.clone();
         body = body
             .child(
                 div()
@@ -465,32 +771,62 @@ impl TerpApp {
                     .child(div().font_weight(FontWeight::SEMIBOLD).child("訂正・補足（任意）"))
                     .child(div().px_2().py_1().rounded_md().border_1().border_color(p.border).bg(p.term_bg).child(d.correction.clone())),
             )
-            .children(d.error.clone().map(|e| div().text_color(p.warning).child(e)));
-        Some(frame(400.0).child(head).child(body).into_any_element())
+            .children(d.error.clone().map(|e| div().text_color(p.warning).child(e)))
+            .child(
+                div().flex().flex_row().items_center().justify_end().gap_3().child(div().flex_1().min_w_0().text_xs().text_color(p.muted).child("札を押すと、↑↓ で動かす · Space で選ぶ · Enter で選んで次へ · Tab / ⇧Tab で問いを移る · Esc で入力欄へ")).child(
+                    div()
+                        .id(("form-submit", session))
+                        .px_3()
+                        .py(px(4.0))
+                        .rounded_md()
+                        .border_2()
+                        .border_color(if cursor == Some(Nav::Submit) { p.text } else { p.accent })
+                        .bg(p.accent)
+                        .text_color(p.on_accent)
+                        .hover(|s| s.opacity(0.9))
+                        .on_click(act(Rc::new(move |a, window, cx| {
+                            a.submit_form(t.clone(), cx);
+                            a.focus_conversation(session, window, cx);
+                        })))
+                        .child("提出する"),
+                ),
+            );
+        Some(frame.child(head).child(body).into_any_element())
     }
 
-    fn render_question(&self, task: &str, d: &Draft, qi: usize, q: &Question, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
-        let mut block = div().flex().flex_col().gap_1();
+    #[allow(clippy::too_many_arguments)]
+    fn render_question(&self, task: &str, d: &Draft, qi: usize, q: &Question, p: &Palette, app: &WeakEntity<TerpApp>, cx: &gpui::App) -> AnyElement {
+        let act = |f: Rc<dyn Fn(&mut TerpApp, &mut Window, &mut Context<TerpApp>)>| {
+            let app = app.clone();
+            move |_: &ClickEvent, window: &mut Window, cx: &mut gpui::App| {
+                let f = f.clone();
+                let _ = app.update(cx, |a, cx| f(a, window, cx));
+            }
+        };
+        let mark = |multi: bool, on: bool| match (multi, on) {
+            (true, true) => "☑",
+            (true, false) => "☐",
+            (false, true) => "●",
+            (false, false) => "○",
+        };
+        // 問い・選択肢・推しの文は札の幅で折り返す。背景を聞くボタンは問いの次の行に置き、長い問いでも隠れないようにする
+        let mut block = div().flex().flex_col().gap_1().w_full().min_w_0();
         let (t, id) = (task.to_string(), q.id.clone());
-        block = block.child(
-            div()
-                .flex()
-                .flex_row()
-                .items_start()
-                .gap_2()
-                .child(div().flex_1().font_weight(FontWeight::SEMIBOLD).child(q.label.clone()))
-                .child(
-                    div()
-                        .id(("form-btw", qi))
-                        .flex_none()
-                        .text_xs()
-                        .px_1()
-                        .rounded_sm()
-                        .text_color(p.muted)
-                        .hover(|s| s.bg(p.hover).text_color(p.text))
-                        .on_click(cx.listener(move |app, _: &ClickEvent, window, cx| app.open_btw(&t, &id, window, cx)))
-                        .child("背景を聞く"),
-                ),
+        block = block.child(div().w_full().min_w_0().font_weight(FontWeight::SEMIBOLD).child(q.label.clone())).child(
+            div().flex().flex_row().child(
+                div()
+                    .id(("form-btw", qi))
+                    .text_xs()
+                    .px_2()
+                    .py(px(1.0))
+                    .rounded_sm()
+                    .border_1()
+                    .border_color(p.border)
+                    .text_color(p.muted)
+                    .hover(|s| s.bg(p.hover).text_color(p.text))
+                    .on_click(act(Rc::new(move |a, window, cx| a.open_btw(&t, &id, window, cx))))
+                    .child("背景を聞く"),
+            ),
         );
         let multi = q.kind == "multi";
         let options: Vec<String> = match q.kind.as_str() {
@@ -498,54 +834,42 @@ impl TerpApp {
             "single" | "multi" => q.options.clone(),
             _ => Vec::new(),
         };
+        let items = nav_items(&d.form);
+        let cursor = items.get(d.cursor.min(items.len() - 1)).cloned();
+        let option_row = |id: SharedString, on: bool, text: String, nav: Nav| {
+            let here = cursor.as_ref() == Some(&nav);
+            div()
+                .id(id)
+                .border_1()
+                .border_color(if here { p.accent } else { gpui::transparent_black() })
+                .w_full()
+                .min_w_0()
+                .flex()
+                .flex_row()
+                .items_start()
+                .gap_2()
+                .px_2()
+                .py(px(3.0))
+                .rounded_md()
+                .when(on, |d| d.bg(p.accent_fill))
+                .hover(|s| s.bg(p.hover))
+                .child(div().w(px(14.0)).flex_none().child(mark(multi, on)))
+                .child(div().flex_1().min_w_0().child(text))
+        };
         if !options.is_empty() {
             let picked = d.chosen.get(&q.id).cloned().unwrap_or_default();
             for (oi, option) in options.iter().enumerate() {
-                let on = picked.contains(option);
-                let mark = match (multi, on) {
-                    (true, true) => "☑",
-                    (true, false) => "☐",
-                    (false, true) => "●",
-                    (false, false) => "○",
-                };
                 let (t, id, o) = (task.to_string(), q.id.clone(), option.clone());
                 block = block.child(
-                    div()
-                        .id(SharedString::from(format!("form-opt-{qi}-{oi}")))
-                        .flex()
-                        .flex_row()
-                        .gap_2()
-                        .px_2()
-                        .py(px(3.0))
-                        .rounded_md()
-                        .when(on, |d| d.bg(p.accent_fill))
-                        .hover(|s| s.bg(p.hover))
-                        .on_click(cx.listener(move |app, _: &ClickEvent, _, cx| app.choose(&t, &id, Some(o.clone()), multi, cx)))
-                        .child(div().w(px(14.0)).flex_none().child(mark))
-                        .child(div().flex_1().child(option.clone())),
+                    option_row(SharedString::from(format!("form-opt-{qi}-{oi}")), picked.contains(option), option.clone(), Nav::Choice(qi, option.clone()))
+                        .on_click(act(Rc::new(move |a, _, cx| a.choose(&t, &id, Some(o.clone()), multi, cx)))),
                 );
             }
             let other_on = d.other_on.contains(&q.id);
             let (t, id) = (task.to_string(), q.id.clone());
             block = block.child(
-                div()
-                    .id(("form-other", qi))
-                    .flex()
-                    .flex_row()
-                    .gap_2()
-                    .px_2()
-                    .py(px(3.0))
-                    .rounded_md()
-                    .when(other_on, |d| d.bg(p.accent_fill))
-                    .hover(|s| s.bg(p.hover))
-                    .on_click(cx.listener(move |app, _: &ClickEvent, _, cx| app.choose(&t, &id, None, multi, cx)))
-                    .child(div().w(px(14.0)).flex_none().child(match (multi, other_on) {
-                        (true, true) => "☑",
-                        (true, false) => "☐",
-                        (false, true) => "●",
-                        (false, false) => "○",
-                    }))
-                    .child("自分の答えを書く"),
+                option_row(SharedString::from(format!("form-other-{qi}")), other_on, "自分の答えを書く".into(), Nav::Other(qi))
+                    .on_click(act(Rc::new(move |a, _, cx| a.choose(&t, &id, None, multi, cx)))),
             );
             if other_on && let Some(input) = d.others.get(&q.id) {
                 block = block.child(div().ml(px(22.0)).px_2().py_1().rounded_md().border_1().border_color(p.border).bg(p.term_bg).child(input.clone()));
@@ -569,10 +893,7 @@ impl TerpApp {
                                 .rounded_md()
                                 .text_color(p.muted)
                                 .hover(|s| s.bg(p.hover).text_color(p.text))
-                                .on_click(cx.listener(move |_, _: &ClickEvent, _, cx| {
-                                    input.update(cx, |i, cx| i.set_text(&value, cx));
-                                    cx.notify();
-                                }))
+                                .on_click(move |_, _, cx| input.update(cx, |i, cx| i.set_text(&value, cx)))
                                 .child(name),
                         );
                     }
@@ -583,13 +904,23 @@ impl TerpApp {
             }
         }
         let recommended = forms::answer_text(&q.recommended);
-        block = block.child(div().text_xs().text_color(p.muted).child(if recommended.is_empty() { format!("理由: {}", q.reason) } else { format!("推し: {recommended}　{}", q.reason) }));
+        let note = match (recommended.is_empty(), q.reason.trim().is_empty()) {
+            (false, false) => format!("推し: {recommended}　{}", q.reason.trim()),
+            (false, true) => format!("推し: {recommended}"),
+            (true, false) => format!("理由: {}", q.reason.trim()),
+            (true, true) => String::new(),
+        };
+        if !note.is_empty() {
+            block = block.child(div().w_full().min_w_0().text_xs().text_color(p.muted).child(note));
+        }
         for (ei, e) in q.evidence.iter().enumerate() {
             let url = e.clone();
             let link = url.starts_with("http://") || url.starts_with("https://");
             block = block.child(
                 div()
                     .id(SharedString::from(format!("form-ev-{qi}-{ei}")))
+                    .w_full()
+                    .min_w_0()
                     .text_xs()
                     .text_color(if link { p.accent } else { p.muted })
                     .when(link, |d| d.hover(|s| s.underline()).on_click(move |_, _, cx| cx.open_url(&url)))
@@ -641,6 +972,31 @@ mod tests {
         assert_eq!(a.answers["b"], json!(["詳細", {"other": "設定"}]));
         assert_eq!(a.answers["c"], json!("sample-web"));
         assert_eq!(a.correction, "補足");
+    }
+
+    #[test]
+    fn 札の行は選択肢と自分の答えと提出するの順に並び_文の問いは飛ばす() {
+        let f: Form = serde_json::from_value(json!({"title": "t", "kind": "decide", "summary": "s", "questions": [
+            {"id": "a", "type": "single", "label": "q", "options": ["A", "B"], "recommended": "A", "reason": "r"},
+            {"id": "t", "type": "longtext", "label": "q", "recommended": "", "reason": "r"},
+            {"id": "y", "type": "yesno", "label": "q", "recommended": "はい", "reason": "r"}
+        ]})).unwrap();
+        assert_eq!(nav_items(&f), vec![
+            Nav::Choice(0, "A".into()),
+            Nav::Choice(0, "B".into()),
+            Nav::Other(0),
+            Nav::Choice(2, "はい".into()),
+            Nav::Choice(2, "いいえ".into()),
+            Nav::Submit,
+        ]);
+        let items = nav_items(&f);
+        assert_eq!(next_question(&items, 1), 3);
+        assert_eq!(next_question(&items, 3), 5);
+        assert_eq!(next_question(&items, 5), 0);
+        assert_eq!(previous_question(&items, 4), 3);
+        assert_eq!(previous_question(&items, 3), 0);
+        assert_eq!(previous_question(&items, 5), 3);
+        assert_eq!(previous_question(&items, 0), 0);
     }
 
     #[test]

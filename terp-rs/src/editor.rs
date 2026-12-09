@@ -179,6 +179,8 @@ pub struct FileEditor {
     stick_bottom: bool,
     // 会話の読み物の塊（版ごとに分けて読んだもの）と、末尾から描く塊の数。上の端まで送ったら増やす
     conv_parts: Option<(u64, std::rc::Rc<Vec<(char, Vec<Block>)>>)>,
+    /// 会話の読み物で、回答を待っているフォームの塊に差し替える札と、その連番（Jarvis のフォーム）
+    pub form_slot: Option<(gpui::AnyView, std::rc::Rc<std::cell::Cell<Option<u32>>>)>,
     conv_limit: usize,
     // 前の塊を足した後、それまで先頭だった塊（塊の番号）を上の端に保つ
     conv_anchor: Option<usize>,
@@ -343,6 +345,7 @@ impl FileEditor {
             conversation: false,
             stick_bottom: false,
             conv_parts: None,
+            form_slot: None,
             conv_limit: CONV_PAGE,
             conv_anchor: None,
             conv_open: Default::default(),
@@ -1250,7 +1253,16 @@ impl FileEditor {
                         .into_any_element(),
                 );
             }
-            items.extend(conversation_items(&parts, start, &self.conv_open, &ctx, &mut counter, cx));
+            items.extend(conversation_items(&parts, start, &self.conv_open, self.form_slot.as_ref(), &ctx, &mut counter, cx));
+            // 回答を待っているフォームの塊が読み物に無い（記録にまだ載っていない・古くて読んでいない）ときは、最後に札を置く。
+            // 置かないと答える場所が無くなるため
+            if let Some((view, seq)) = &self.form_slot
+                && let Some(seq) = seq.get()
+                && !parts.iter().any(|(k, b)| *k == 'F' && form_seq(b) == Some(seq))
+            {
+                let width = crate::conversation::column_width(cx);
+                items.push(div().w_full().max_w(width).my_2().child(view.clone()).into_any_element());
+            }
             if let Some(anchor) = self.conv_anchor.take() {
                 // 足した後も、それまで先頭だった塊を上の端に置く（足した分だけ下へずれる）
                 self.preview_scroll.scroll_to_top_of_item(anchor.saturating_sub(start) + usize::from(start > 0));
@@ -1666,7 +1678,16 @@ fn conversation_parts(source: &str) -> Vec<(char, Vec<Block>)> {
 // 塊ごとに別のエディタにすると、吹き出しをまたいで範囲を選べなくなるため、1つのプレビューの中で描き分ける。
 // 紙は塊ごとの要素の上下の縁を合わせて1枚に見せる。返答ごとに1つの要素へまとめる案は、前の塊を読み足した後に
 // 塊の番号で送りの位置を戻す仕組み（conv_anchor）が使えなくなるため採らない
-fn conversation_items(parts: &[(char, Vec<Block>)], start: usize, open: &std::collections::HashSet<usize>, ctx: &PreviewCtx, counter: &mut usize, cx: &App) -> Vec<AnyElement> {
+type FormSlot = (gpui::AnyView, std::rc::Rc<std::cell::Cell<Option<u32>>>);
+
+// フォームの塊の連番。塊の頭の「フォーム 001：題」から読む
+fn form_seq(blocks: &[Block]) -> Option<u32> {
+    let Some(Block::Para(inline)) = blocks.first() else { return None };
+    let rest = inline.text.trim_start().strip_prefix("フォーム ")?;
+    rest.split('：').next()?.trim().parse().ok()
+}
+
+fn conversation_items(parts: &[(char, Vec<Block>)], start: usize, open: &std::collections::HashSet<usize>, slot: Option<&FormSlot>, ctx: &PreviewCtx, counter: &mut usize, cx: &App) -> Vec<AnyElement> {
     let a = cx.global::<Appearance>();
     let base = ctx.font_base.unwrap_or(14.0);
     let width = crate::conversation::column_width(cx);
@@ -1723,6 +1744,29 @@ fn conversation_items(parts: &[(char, Vec<Block>)], start: usize, open: &std::co
                     ctx.tools.set(false);
                 }
                 d.into_any_element()
+            }
+            // フォームは AI の返答と見分けられるよう、強調色の枠と薄い地で囲み、頭に「フォーム」と書く
+            // 回答を待っているフォームは、答えられる札に差し替える
+            'F' if slot.is_some_and(|(_, seq)| seq.get().is_some() && seq.get() == form_seq(blocks)) => {
+                div().my_2().child(slot.map(|(view, _)| view.clone()).unwrap()).into_any_element()
+            }
+            'F' => {
+                let accent = hsla(a.chrome.accent, 1.0);
+                div()
+                    .my_2()
+                    .px_3()
+                    .py_2()
+                    .rounded_lg()
+                    .border_1()
+                    .border_l_4()
+                    .border_color(accent)
+                    .bg(hsla(a.chrome.accent, 0.08))
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .child(div().text_size(px(base * 0.8)).font_weight(FontWeight::SEMIBOLD).text_color(accent).child("フォーム"))
+                    .children(blocks.iter().map(|b| render_block(b, ctx, counter, cx)).collect::<Vec<_>>())
+                    .into_any_element()
             }
             'N' => div().text_size(px(base * 0.86)).text_color(muted).italic().flex().flex_col().gap_2().children(blocks.iter().map(|b| render_block(b, ctx, counter, cx)).collect::<Vec<_>>()).into_any_element(),
             _ => div().flex().flex_col().gap_2().children(blocks.iter().map(|b| render_block(b, ctx, counter, cx)).collect::<Vec<_>>()).into_any_element(),
@@ -2478,6 +2522,13 @@ mod tests {
         assert_eq!(super::tool_summary(&parts[1].1), (3, vec![("実行".to_string(), 2), ("読む".to_string(), 1)]));
         assert_eq!(parts.iter().map(|(k, _)| *k).collect::<String>(), "UTA");
         assert_eq!(super::conversation_parts("\u{1}N\n\n").len(), 0);
+    }
+
+    #[test]
+    fn フォームの塊の連番を頭の行から読む() {
+        let parts = super::conversation_parts("\u{1}F\n**フォーム 019：置き場所**\n\n本文\n\n\u{1}F\n題の無い塊\n");
+        assert_eq!(super::form_seq(&parts[0].1), Some(19));
+        assert_eq!(super::form_seq(&parts[1].1), None);
     }
 
     use super::*;

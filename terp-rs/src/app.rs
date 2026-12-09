@@ -780,7 +780,6 @@ impl Render for TerpApp {
                         d.child(div().flex_none().px_3().py_1().text_xs().bg(p.active).text_color(p.warning).child(error))
                     }),
             )
-            .children(self.render_form_panel(&p, cx))
             .children(self.render_right_panel(&p, cx))
             .children(self.render_overview(&p, window, cx))
             .children(self.render_settings(&p, cx))

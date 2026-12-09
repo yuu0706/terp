@@ -316,6 +316,120 @@ pub fn answer_text(v: &Value) -> String {
     }
 }
 
+/// 回答を受け取ったことを会話へ知らせる文の頭。続けて回答のファイルの場所を書く。
+pub const ANSWER_NOTICE: &str = "フォームの回答を受け取りました: ";
+
+/// Jarvis が会話へ打ち込む知らせ（回答の受け取り・進め方の切り替え）か。
+pub fn is_notice(line: &str) -> bool {
+    let line = line.trim_start();
+    line.starts_with(ANSWER_NOTICE) || line.starts_with("進め方をフォームに切り替えました（タスク") || line.starts_with("進め方をプロンプトに切り替えました（タスク")
+}
+
+/// 回答のファイルの場所から、連番と、同じ連番のフォームと回答を読む。
+pub fn read_answered(answer: &Path) -> Option<(u32, Form, Answer)> {
+    let stem = answer.file_name()?.to_str()?.strip_suffix(ANSWER_EXT)?;
+    let seq = stem.parse().ok()?;
+    let form = read_json(&answer.with_file_name(format!("{stem}{FORM_EXT}"))).ok()?;
+    let ans = read_json(answer).ok()?;
+    Some((seq, form, ans))
+}
+
+/// 改行1つの区切りも段落として出るよう、空行で区切り直す。
+fn paragraphs(text: &str) -> String {
+    text.trim().lines().map(str::trim_end).filter(|l| !l.trim().is_empty()).collect::<Vec<_>>().join("\n\n")
+}
+
+/// `form new` の結果の文（「フォーム 001 を置きました（タスク t1）」）から、連番とタスクを読む。
+pub fn placed_in(result: &str) -> Option<(u32, String)> {
+    use std::sync::LazyLock;
+    static PLACED: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r"フォーム (\d+) を置きました（タスク (t\d+)）").unwrap());
+    let c = PLACED.captures(result)?;
+    Some((c[1].parse().ok()?, c[2].to_string()))
+}
+
+/// 置いたフォームの1件を読む。
+pub fn entry(root: &Path, task: &str, seq: u32) -> Option<Entry> {
+    let dir = task_dir(root, task);
+    let form = read_json(&form_path(&dir, seq)).ok()?;
+    let answer = read_json(&answer_path(&dir, seq)).ok();
+    Some(Entry { seq, form, answer })
+}
+
+/// 会話の読み物に、AI の返答として出すフォーム。回答があれば、選んだ答えに印を付けて同じ塊に出す。
+/// 回答を利用者の発言に置き換えず、フォームのまま会話の流れに残すため
+pub fn form_markdown(e: &Entry) -> String {
+    let form = &e.form;
+    let answer = e.answer.as_ref().filter(|a| !a.withdrawn);
+    let mut out = format!("**フォーム {:03}：{}**\n\n", e.seq, form.title.trim());
+    if !form.summary.trim().is_empty() {
+        out.push_str(&paragraphs(&form.summary));
+        out.push_str("\n\n");
+    }
+    for q in &form.questions {
+        out.push_str(&format!("**{}**\n\n", q.label.trim()));
+        let multi = q.kind == "multi";
+        let options: Vec<String> = match q.kind.as_str() {
+            "yesno" => vec![YES.into(), NO.into()],
+            _ => q.options.clone(),
+        };
+        let list = |v: &Value| -> Vec<Value> {
+            match v {
+                Value::Array(l) => l.clone(),
+                Value::Null => Vec::new(),
+                v => vec![v.clone()],
+            }
+        };
+        let recommended: Vec<String> = list(&q.recommended).iter().map(answer_text).collect();
+        let given: Option<Vec<Value>> = answer.map(|a| a.answers.get(&q.id).map(list).unwrap_or_default());
+        let chosen: Vec<String> = given.iter().flatten().filter(|v| v.is_string()).map(answer_text).collect();
+        let own: Vec<String> = given.iter().flatten().filter(|v| v.is_object()).map(answer_text).collect();
+        let mark = |on: bool| match (answer.is_some(), multi, on) {
+            (false, _, _) => "",
+            (true, true, true) => "☑ ",
+            (true, true, false) => "☐ ",
+            (true, false, true) => "● ",
+            (true, false, false) => "○ ",
+        };
+        for o in &options {
+            let on = chosen.contains(o);
+            let text = if on { format!("**{o}**") } else { o.clone() };
+            out.push_str(&format!("- {}{text}{}\n", mark(on), if recommended.contains(o) { "（推し）" } else { "" }));
+        }
+        for o in &own {
+            out.push_str(&format!("- {}**{o}**\n", mark(true)));
+        }
+        if !options.is_empty() || !own.is_empty() {
+            out.push('\n');
+        }
+        if options.is_empty() {
+            let rec = recommended.join("、");
+            if !rec.trim().is_empty() {
+                out.push_str(&format!("推し：{rec}\n\n"));
+            }
+            if let Some(a) = chosen.first().filter(|a| !a.trim().is_empty()) {
+                out.push_str(&format!("回答：**{a}**\n\n"));
+            }
+        }
+        if !q.reason.trim().is_empty() {
+            out.push_str(&format!("理由：{}\n\n", q.reason.trim()));
+        }
+        if !q.evidence.is_empty() {
+            out.push_str(&format!("根拠：{}\n\n", q.evidence.join("、")));
+        }
+    }
+    match &e.answer {
+        Some(a) if a.withdrawn => out.push_str("*取り下げました*\n"),
+        Some(a) => {
+            if !a.correction.trim().is_empty() {
+                out.push_str(&format!("訂正・補足：**{}**\n\n", a.correction.trim()));
+            }
+            out.push_str(&format!("*{} に回答しました*\n", a.submitted_at));
+        }
+        None => out.push_str("*回答を待っています*\n"),
+    }
+    out.trim_end().to_string()
+}
+
 /// フォームと回答を読みやすい形にする。会話の AI が `form show` で読む。
 pub fn render(e: &Entry) -> String {
     let f = &e.form;

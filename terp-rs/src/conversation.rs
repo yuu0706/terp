@@ -21,6 +21,20 @@ pub enum ConversationEvent {
     OpenLink(crate::links::Target, PathBuf, bool),
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum FormKey {
+    Up,
+    Down,
+    // 選んで次の問いへ進む
+    Enter,
+    // 選ぶだけで進まない
+    Space,
+    // 次の問いの頭へ
+    Tab,
+    // 前の問いの頭へ
+    BackTab,
+}
+
 pub struct ConversationView {
     pub terminal: Entity<TerminalView>,
     pub editor: Entity<FileEditor>,
@@ -61,6 +75,8 @@ pub struct ConversationView {
     // 送ったが、まだ記録に載っていない文と送った時刻。考え中に送った文は、CLI が次の区切りで受け取るまで記録に載らず、
     // 握りつぶされたように見えるため、載るまで入力欄の上に出しておく
     pending: Vec<(String, std::time::Instant)>,
+    /// 札の中で押したか。押したときは、指を離しても入力を入力欄へ移さない
+    pub card_pressed: std::rc::Rc<std::cell::Cell<bool>>,
     _subscriptions: Vec<Subscription>,
     _poll: Task<()>,
 }
@@ -146,6 +162,7 @@ impl ConversationView {
             one_million: false,
             history_loaded: false,
             pending: Vec::new(),
+            card_pressed: Default::default(),
             _subscriptions: subscriptions,
             _poll: poll,
         }
@@ -153,6 +170,11 @@ impl ConversationView {
 
     // 入力欄へ移す。読み物を押して選んでいる間（読み物に入力がある間）は移さない
     // いつでも入力欄へ移す。読み物で範囲を選んだときは、選び終えた時点で写してあるため、読み物に入力を残す必要は無い
+    /// 入力欄が空で、入力を持っているか。届いたフォームの札へ入力を移してよいかを見る
+    pub fn input_idle(&self, window: &Window, cx: &gpui::App) -> bool {
+        self.input.read(cx).text().trim().is_empty() && gpui::Focusable::focus_handle(self.input.read(cx), cx).is_focused(window)
+    }
+
     pub fn focus(&self, window: &mut Window, cx: &mut gpui::App) {
         let input = self.input.read(cx).focus_handle(cx);
         if !input.is_focused(window) {
@@ -873,7 +895,7 @@ impl Render for ConversationView {
             // 読み物の上で押した・範囲を選んだときも、指を離したら入力欄へ移す。押した所に関わらず、すぐ打てるように。
             // 読み物は押したときに自分へ入力を移し、親へ伝えないため、離したときに先回りして（capture）受ける
             .capture_any_mouse_up(cx.listener(|view, event: &gpui::MouseUpEvent, window, cx| {
-                if event.button == gpui::MouseButton::Left {
+                if event.button == gpui::MouseButton::Left && !view.card_pressed.replace(false) {
                     view.focus(window, cx);
                 }
             }))
@@ -1039,7 +1061,8 @@ fn cli_history(file: &std::path::Path, cwd: &std::path::Path) -> Vec<String> {
         if row.get("project").and_then(Value::as_str) != Some(cwd.as_ref()) {
             continue;
         }
-        if let Some(d) = row.get("display").and_then(Value::as_str).filter(|d| !d.trim().is_empty()) {
+        // Jarvis が打ち込んだフォームの知らせは、利用者が打った文ではないため履歴に出さない
+        if let Some(d) = row.get("display").and_then(Value::as_str).filter(|d| !d.trim().is_empty() && !crate::forms::is_notice(d)) {
             out.retain(|x| x != d);
             out.push(d.to_string());
         }
@@ -1142,6 +1165,14 @@ impl crate::app::TerpApp {
                         app.select(id, window, cx);
                     }));
                 }
+                // Jarvis のフォームに答える札を、会話の画面の入力欄の上に置く
+                let app = cx.entity();
+                let (pressed, editor) = (conv.read(cx).card_pressed.clone(), conv.read(cx).editor.clone());
+                let card = cx.new(|cx| crate::formpanel::FormCard::new(&app, id, pressed, &editor, window, cx));
+                // 読み物の中のフォームの塊を、この札に差し替えさせる
+                let slot = (gpui::AnyView::from(card.clone()), card.read(cx).pending.clone());
+                editor.update(cx, |e, _| e.form_slot = Some(slot));
+                self.forms.cards.insert(id, card);
                 self.conversations.insert(id, (conv, subs));
             }
         }
@@ -1239,7 +1270,8 @@ fn wanted(row: &Value, kind: Kind) -> bool {
             Some("system") => matches!(row.get("subtype").and_then(Value::as_str), Some("local_command" | "informational" | "away_summary")),
             // 道具の結果は読まない。ただし、利用者の答え（質問・計画・許可の拒否）は端末に出るため読む
             Some("user") => match row.pointer("/message/content") {
-                Some(Value::Array(blocks)) => blocks.iter().any(|b| b.get("type").and_then(Value::as_str) != Some("tool_result") || user_answer(b).is_some()),
+                // フォームを置いた結果は、読み物にフォームを出すため読む
+                Some(Value::Array(blocks)) => blocks.iter().any(|b| b.get("type").and_then(Value::as_str) != Some("tool_result") || user_answer(b).is_some() || result_text(b).is_some_and(|t| crate::forms::placed_in(&t).is_some())),
                 _ => true,
             },
             _ => false,
@@ -1294,6 +1326,8 @@ enum Part {
     Agent,
     Tools,
     Note,
+    // Jarvis のフォーム。AI の返答と見分けられるよう、枠で囲んで描く
+    Form,
 }
 
 impl Part {
@@ -1303,6 +1337,7 @@ impl Part {
             Part::Agent => 'A',
             Part::Tools => 'T',
             Part::Note => 'N',
+            Part::Form => 'F',
         }
     }
 }
@@ -1345,6 +1380,14 @@ impl Doc {
         self.flush_tools();
         self.open(if self.speaker == Some(Speaker::User) { Part::User } else { Part::Agent });
         self.out.push_str(text);
+        self.out.push_str("\n\n");
+    }
+
+    // フォームの塊。前後の返答とは別の塊にする
+    fn form(&mut self, text: &str) {
+        self.flush_tools();
+        self.open(Part::Form);
+        self.out.push_str(text.trim());
         self.out.push_str("\n\n");
     }
 
@@ -1502,8 +1545,33 @@ fn claude_user_text(doc: &mut Doc, text: &str, time: &str) {
         doc.note("中断しました");
         return;
     }
+    // フォームの回答の知らせは出さない。回答はフォームの塊に印を付けて出している
+    if let Some(path) = text.strip_prefix(crate::forms::ANSWER_NOTICE)
+        && crate::forms::read_answered(std::path::Path::new(path.lines().next().unwrap_or("").trim())).is_some()
+    {
+        return;
+    }
     doc.speak(Speaker::User, "あなた", time);
     doc.text(text);
+}
+
+
+// 道具の結果の文
+fn result_text(block: &Value) -> Option<String> {
+    if block.get("type").and_then(Value::as_str) != Some("tool_result") {
+        return None;
+    }
+    match block.get("content") {
+        Some(Value::String(s)) => Some(s.clone()),
+        Some(Value::Array(items)) => Some(items.iter().filter_map(|i| i.get("text").and_then(Value::as_str)).collect::<Vec<_>>().join("\n")),
+        _ => None,
+    }
+}
+
+// 道具の結果が `form new` の「フォーム 001 を置きました」なら、そのフォームを読み物の塊にする
+fn form_placed(block: &Value, root: &std::path::Path) -> Option<String> {
+    let (seq, task) = crate::forms::placed_in(&result_text(block)?)?;
+    crate::forms::entry(root, &task, seq).map(|e| crate::forms::form_markdown(&e))
 }
 
 // 道具の結果のうち、利用者の答え（質問への答え・計画の承認・許可の拒否）。端末に出る形の文にする
@@ -1655,6 +1723,12 @@ fn claude_row(doc: &mut Doc, row: &Value) {
                 Some(Value::String(t)) => claude_user_text(doc, t, &time),
                 Some(Value::Array(blocks)) => {
                     for b in blocks {
+                        // AI が書き出したフォームは、返答と同じく読み物の中に出す。回答があれば同じ塊に印を付ける
+                        if let Some(text) = form_placed(b, &crate::forms::root()) {
+                            doc.speak(Speaker::Agent, agent_label(Kind::Claude), &time);
+                            doc.form(&text);
+                            continue;
+                        }
                         if let Some(answer) = user_answer(b) {
                             match answer {
                                 Answer::Said(text) => {
@@ -1822,6 +1896,59 @@ mod tests {
 
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn 書き出したフォームは回答の印を付けて流れに残し_回答の知らせは出さない() {
+        let root = crate::tasks::inbox::tests::temp_dir("conv-form");
+        let seq = crate::forms::put_form(&root, "t1", serde_json::from_value(json!({"title": "置き場所", "kind": "decide", "summary": "調べた", "questions": [
+            {"id": "way", "type": "single", "label": "どこに出しますか", "options": ["A", "B"], "recommended": "A", "reason": "近い"}
+        ]})).unwrap(), "2026-01-01 00:00").unwrap();
+        let placed = json!({"type": "tool_result", "content": format!("フォーム {seq:03} を置きました（タスク t1）。手番を終えて、回答の知らせを待ってください。")});
+        let waiting = super::form_placed(&placed, &root).unwrap();
+        assert!(waiting.starts_with("**フォーム 001：置き場所**\n\n調べた\n\n**どこに出しますか**\n\n- A（推し）\n- B\n\n理由：近い"), "{waiting}");
+        assert!(waiting.ends_with("*回答を待っています*"), "{waiting}");
+
+        let answer = crate::forms::Answer { answers: [("way".to_string(), json!("B"))].into_iter().collect(), correction: "文も直す".into(), ..Default::default() };
+        let path = crate::forms::put_answer(&root, "t1", seq, answer, "2026-01-01 00:01").unwrap();
+        let answered = super::form_placed(&placed, &root).unwrap();
+        assert!(answered.contains("- ○ A（推し）\n- ● **B**\n"), "{answered}");
+        assert!(answered.contains("訂正・補足：**文も直す**"), "{answered}");
+
+        let rows = vec![json!({"type": "user", "message": {"content": format!("{}{}", crate::forms::ANSWER_NOTICE, path.display())}})];
+        assert_eq!(to_markdown(&rows, Kind::Claude, false).trim(), "");
+    }
+
+    #[test]
+    fn フォームは返答と別の塊の印で出す() {
+        let mut doc = super::Doc::default();
+        doc.speak(super::Speaker::Agent, "Claude", "");
+        doc.text("調べます");
+        doc.form("**フォーム 001：t**");
+        doc.text("出しました");
+        assert_eq!(doc.finish(), "\u{1}A\n調べます\n\n\u{1}F\n**フォーム 001：t**\n\n\u{1}A\n出しました\n");
+    }
+
+    #[test]
+    fn 読めない回答の知らせとフォームでない結果はそのまま出す() {
+        let root = crate::tasks::inbox::tests::temp_dir("conv-form-none");
+        assert!(super::form_placed(&json!({"type": "tool_result", "content": "ok"}), &root).is_none());
+        assert!(super::form_placed(&json!({"type": "tool_result", "content": "フォーム 009 を置きました（タスク t1）"}), &root).is_none());
+        let rows = vec![json!({"type": "user", "message": {"content": format!("{}/nowhere/001.answer.json", crate::forms::ANSWER_NOTICE)}})];
+        assert!(to_markdown(&rows, Kind::Claude, false).contains("フォームの回答を受け取りました: /nowhere/001.answer.json"));
+    }
+
+    #[test]
+    fn 打ち込んだフォームの知らせは入力の履歴に出さない() {
+        let dir = crate::tasks::inbox::tests::temp_dir("conv-history");
+        let file = dir.join("history.jsonl");
+        let rows = [
+            json!({"project": "/w", "display": "テストを直して"}),
+            json!({"project": "/w", "display": format!("{}/s/001.answer.json", crate::forms::ANSWER_NOTICE)}),
+            json!({"project": "/w", "display": "進め方をフォームに切り替えました（タスク t1）。Skill jarvis-form を読み"}),
+        ];
+        std::fs::write(&file, rows.iter().map(|r| r.to_string()).collect::<Vec<_>>().join("\n")).unwrap();
+        assert_eq!(super::cli_history(&file, std::path::Path::new("/w")), vec!["テストを直して"]);
+    }
 
     #[test]
     fn claude_の発言と返答と道具を読み物にする() {
