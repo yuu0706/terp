@@ -920,6 +920,27 @@ impl TerpApp {
             .child("一覧")
             .child(div().flex_1())
             .child("⌘M");
+        let start_task = cx.global::<crate::appearance::Appearance>().config.form_workflow.then(|| {
+            div()
+                .id("kanban-open")
+                .mx_2()
+                .px_2()
+                .py(px(3.0))
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap_1()
+                .rounded_md()
+                .text_xs()
+                .text_color(p.muted)
+                .hover(|s| s.bg(p.hover).text_color(p.text))
+                .on_click(cx.listener(|app, _: &ClickEvent, window, cx| {
+                    app.open_kanban(window, cx);
+                    app.focus_kanban(window, cx);
+                }))
+                .child(icon("play", 13.0, p.muted))
+                .child("タスクから始める")
+        });
 
         let all = self.ui.sidebar_view == "all";
         let view_tab = |id: &'static str, label: &'static str, selected: bool| {
@@ -987,6 +1008,7 @@ impl TerpApp {
             .child(head)
             .child(switcher)
             .child(overview)
+            .children(start_task)
             .child(views)
             .child(list)
             .child(foot)
