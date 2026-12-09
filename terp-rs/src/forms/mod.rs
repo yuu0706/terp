@@ -300,7 +300,8 @@ pub fn withdraw(root: &Path, task: &str, now: &str) -> Result<u32, String> {
     Ok(entry.seq)
 }
 
-/// 推しの答えをそのまま答えにした回答。画面の初期値に使う。
+/// 推しの答えをそのまま答えにした回答。
+#[cfg(test)]
 pub fn recommended_answer(form: &Form) -> Answer {
     Answer { answers: form.questions.iter().map(|q| (q.id.clone(), q.recommended.clone())).collect(), ..Default::default() }
 }

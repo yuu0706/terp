@@ -168,6 +168,26 @@ pub fn manual_key(title: &str) -> String {
     format!("manual:{}", &hex[..16])
 }
 
+/// manual.md の末尾に `- [ ] <件名>` の1行を足す。ファイルが改行で終わっていなければ改行を補う。
+/// 同じ件名の行がすでにあれば足さない（鍵が同じになり、同じタスクを指すため）。
+pub fn append_manual(path: &std::path::Path, title: &str) -> Result<(), String> {
+    use std::io::Write;
+    let body = match std::fs::read_to_string(path) {
+        Ok(b) => b,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(e) => return Err(format!("手動のタスクを読めません: {}", e.kind())),
+    };
+    if parse_manual(&body).iter().any(|e| e.title == title) {
+        return Ok(());
+    }
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir).map_err(|e| format!("手動のタスクの置き場所を作れません: {}", e.kind()))?;
+    }
+    let lead = if body.is_empty() || body.ends_with('\n') { "" } else { "\n" };
+    let mut f = std::fs::OpenOptions::new().append(true).create(true).open(path).map_err(|e| format!("手動のタスクを書けません: {}", e.kind()))?;
+    f.write_all(format!("{lead}- [ ] {title}\n").as_bytes()).map_err(|e| format!("手動のタスクを書けません: {}", e.kind()))
+}
+
 /// manual.md の `- [ ]`・`- [x]` の行を読む。それ以外の行は読み飛ばす。
 pub fn parse_manual(body: &str) -> Vec<ManualEntry> {
     body.lines()
@@ -194,6 +214,19 @@ pub mod tests {
     use serde_json::json;
 
     pub const NOW: &str = "2026-12-03T10:00:00+09:00";
+
+    #[test]
+    fn 手動のタスクは既存の行を変えずに末尾へ1行のみ足す() {
+        let dir = crate::tasks::inbox::tests::temp_dir("append-manual");
+        let path = dir.join("manual.md");
+        std::fs::write(&path, "# 手動\n- [ ] 見積もりの返事を送る（期限 2026-12-25）\n- [x] 終わったこと").unwrap();
+        append_manual(&path, "資料を直す").unwrap();
+        append_manual(&path, "資料を直す").unwrap();
+        let body = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(body, "# 手動\n- [ ] 見積もりの返事を送る（期限 2026-12-25）\n- [x] 終わったこと\n- [ ] 資料を直す\n");
+        append_manual(&dir.join("new/manual.md"), "新しいファイル").unwrap();
+        assert_eq!(std::fs::read_to_string(dir.join("new/manual.md")).unwrap(), "- [ ] 新しいファイル\n");
+    }
 
     pub fn item(v: Value) -> Item {
         v.as_object().expect("項目は object").clone()

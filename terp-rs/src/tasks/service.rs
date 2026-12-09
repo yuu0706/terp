@@ -325,6 +325,36 @@ impl Service {
         }
     }
 
+    /// 画面から足した手動のタスクを manual.md の末尾に1行足し、すぐに状態へ反映する。足したタスクを返す。
+    /// manual.md の書き手は利用者・Skill tasks・このアプリの3つになるため、書く直前に読み直し、末尾への追記のみ行う。
+    pub fn add_manual(&self, title: &str) -> Result<Task, ServiceError> {
+        let title = title.replace(['\n', '\r'], " ").trim().to_string();
+        if title.is_empty() {
+            return Err(ServiceError::Store("件名が空です".into()));
+        }
+        let mut guard = self.inner.lock().unwrap();
+        let inner = &mut *guard;
+        if inner.status.read_only.is_some() {
+            return Err(ServiceError::ReadOnly);
+        }
+        rules::append_manual(&self.cfg.manual_file, &title).map_err(ServiceError::Store)?;
+        let Some(state) = inner.state.as_mut() else {
+            return Err(ServiceError::Store(inner.status.store_error.clone().unwrap_or_default()));
+        };
+        let body = std::fs::read_to_string(&self.cfg.manual_file).map_err(|e| ServiceError::Store(format!("手動のタスクを読めません: {}", e.kind())))?;
+        engine::apply_manual(state, &rules::parse_manual(&body), &now_iso());
+        let key = rules::manual_key(&title);
+        let task = state.tasks.iter().find(|t| t.key == key).cloned();
+        self.save(inner);
+        task.ok_or_else(|| ServiceError::Store("足したタスクが見つかりません".into()))
+    }
+
+    /// 指定した状態のタスク。カンバンに並べるのに使う。
+    pub fn tasks_in(&self, states: &[&str]) -> Vec<Task> {
+        let inner = self.inner.lock().unwrap();
+        inner.state.as_ref().map(|s| engine::sorted(s, states).into_iter().cloned().collect()).unwrap_or_default()
+    }
+
     /// 受け口の常駐の起動の結果を、画面に出す状態へ写す。
     pub fn set_host_state(&self, state: &super::host::HostState) {
         self.inner.lock().unwrap().status.host_error = match state {
@@ -472,6 +502,17 @@ mod tests {
         assert_eq!(b.service.decide(&id, "done", Some(engine::ACTIVE)), Err(ServiceError::Decide(DecideError::Stale)));
         assert_eq!(saved(&b).tasks.iter().filter(|t| t.state == engine::ACTIVE).count(), 1);
         let _ = std::fs::remove_dir_all(&b.root);
+    }
+
+    #[test]
+    fn 画面から足した手動のタスクはすぐ稼働中になり_manual_mdにも残る() {
+        let b = bench("add-manual", None);
+        b.service.poll_once(&no_ai);
+        let task = b.service.add_manual("資料を直す\n").unwrap();
+        assert_eq!((task.title.as_str(), task.state.as_str()), ("資料を直す", "active"));
+        assert_eq!(std::fs::read_to_string(b.root.join("manual.md")).unwrap(), "- [ ] 資料を直す\n");
+        assert!(b.service.tasks_in(&["active"]).iter().any(|t| t.id == task.id));
+        assert!(b.service.add_manual("  ").is_err());
     }
 
     #[test]

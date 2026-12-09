@@ -82,6 +82,15 @@ impl TerpApp {
     pub(crate) fn new_tab_menu(&mut self, position: Point<Pixels>, cx: &mut Context<Self>) {
         use crate::overlay::{MenuItem, action};
         let mut items = vec![MenuItem::new("ターミナル", action(|app, window, cx| app.new_terminal(&NewTerminal, window, cx))).hint("⌘T")];
+        if cx.global::<Appearance>().config.form_workflow {
+            items.push(MenuItem::new(
+                "タスクから始める…",
+                action(|app, window, cx| {
+                    app.open_kanban(window, cx);
+                    app.focus_kanban(window, cx);
+                }),
+            ));
+        }
         let agents = self.found_agents();
         if !agents.is_empty() {
             items.push(MenuItem::separator());

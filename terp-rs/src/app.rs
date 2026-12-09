@@ -203,6 +203,9 @@ pub struct TerpApp {
     // 端末ごとの会話の画面と、その出し分け（conversation.rs）
     pub(crate) conversations: HashMap<u64, (Entity<crate::conversation::ConversationView>, Vec<Subscription>)>,
     pub(crate) conversation_state: crate::conversation::ConversationState,
+    // タスクから始める作業（workstart.rs）と、フォーム（formpanel.rs）
+    pub(crate) work: crate::workstart::WorkStart,
+    pub(crate) forms: crate::formpanel::FormState,
     pub(crate) _poll: Task<()>,
 }
 
@@ -490,6 +493,8 @@ impl TerpApp {
             dialog: None,
             conversations: HashMap::new(),
             conversation_state: Default::default(),
+            work: Default::default(),
+            forms: Default::default(),
             repos: HashMap::new(),
             repos_loading: false,
             agents: Vec::new(),
@@ -775,6 +780,7 @@ impl Render for TerpApp {
                         d.child(div().flex_none().px_3().py_1().text_xs().bg(p.active).text_color(p.warning).child(error))
                     }),
             )
+            .children(self.render_form_panel(&p, cx))
             .children(self.render_right_panel(&p, cx))
             .children(self.render_overview(&p, window, cx))
             .children(self.render_settings(&p, cx))
@@ -787,5 +793,7 @@ impl Render for TerpApp {
             .children(self.render_toast(&p))
             .children(self.render_menu(&p, cx))
             .children(self.render_dialog(&p, cx))
+            .children(self.render_kanban(&p, cx))
+            .children(self.render_picker(&p, cx))
     }
 }

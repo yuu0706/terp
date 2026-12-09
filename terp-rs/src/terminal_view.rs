@@ -115,6 +115,8 @@ pub struct TerminalView {
     pub agent_title: Option<String>,
     // ダブルクリックで付けた名前
     pub custom_name: Option<String>,
+    // Jarvis のタスクから始めた会話のタスクの番号（t42 など）。フォームとカンバンが会話を探すのに使う
+    pub jarvis_task: Option<String>,
     // 一覧でまとめた作業の場所（シェルの作業場所は変えない）
     pub work_path: Option<PathBuf>,
     // エージェントを確認なしで起動した
@@ -197,6 +199,7 @@ impl TerminalView {
                 agent: AgentStatus::default(),
                 agent_title: None,
                 custom_name: None,
+                jarvis_task: None,
                 work_path: None,
                 bypass: false,
                 quick: false,
@@ -556,6 +559,9 @@ impl TerminalView {
         }
         if self.bypass {
             meta["bypass"] = serde_json::Value::Bool(true);
+        }
+        if let Some(task) = &self.jarvis_task {
+            meta["jarvisTask"] = serde_json::Value::String(task.clone());
         }
         if self.quick {
             meta["quick"] = serde_json::Value::Bool(true);

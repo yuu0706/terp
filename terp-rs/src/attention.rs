@@ -26,6 +26,7 @@ impl TerpApp {
         }
         // プロセスを読み直した後に出し分けを決める。前に決めると、起動したての端末が1回分遅れて会話の画面になる
         self.scan_conversations(window, cx);
+        self.poll_forms(window, cx);
         let current = mtime(&config_path());
         if current != self.config_mtime {
             self.config_mtime = current;

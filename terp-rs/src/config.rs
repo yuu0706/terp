@@ -98,6 +98,10 @@ pub struct Config {
     pub ui: BTreeMap<String, f32>,
     // 新しい版が入ったとき、操作の無い時間がこの分数を超えたら自動で入れ替える。0 で切る
     pub quiet_restart_idle_minutes: u32,
+    // タスクから始める作業（カンバン・フォーム）を使うか
+    pub form_workflow: bool,
+    // リポジトリの一覧に出すリポジトリを探すフォルダ。~ はホームに置き換える
+    pub repo_roots: Vec<String>,
 }
 
 impl Default for Config {
@@ -153,6 +157,8 @@ impl Default for Config {
             quick_terminal_app: "terp".into(),
             ui: BTreeMap::new(),
             quiet_restart_idle_minutes: 5,
+            form_workflow: true,
+            repo_roots: vec!["~/Documents/git".into(), "~/claude-tools".into()],
         }
     }
 }
@@ -246,6 +252,8 @@ impl Config {
             "quickTerminalApp" => self.quick_terminal_app = parsed.quick_terminal_app,
             "ui" => self.ui = parsed.ui,
             "quietRestartIdleMinutes" => self.quiet_restart_idle_minutes = parsed.quiet_restart_idle_minutes,
+            "formWorkflow" => self.form_workflow = parsed.form_workflow,
+            "repoRoots" => self.repo_roots = parsed.repo_roots,
             _ => {}
         }
     }

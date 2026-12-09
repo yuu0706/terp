@@ -162,7 +162,7 @@ pub fn detect(configured: &[Value], path_var: &str) -> Vec<Agent> {
         .collect()
 }
 
-fn quote(value: &str) -> String {
+pub(crate) fn quote(value: &str) -> String {
     format!("'{}'", value.replace('\'', "'\\''"))
 }
 

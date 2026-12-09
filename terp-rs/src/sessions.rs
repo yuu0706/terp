@@ -206,6 +206,7 @@ impl TerpApp {
             let work_path = summary.meta.get("workPath").and_then(|n| n.as_str()).map(PathBuf::from);
             let bypass = summary.meta.get("bypass").and_then(|n| n.as_bool()).unwrap_or(false);
             let quick = summary.meta.get("quick").and_then(|n| n.as_bool()).unwrap_or(false);
+            let jarvis_task = summary.meta.get("jarvisTask").and_then(|n| n.as_str()).map(String::from);
             let ai_title = summary.meta.get("aiTitle").and_then(|n| n.as_str()).filter(|t| !t.is_empty()).map(String::from);
             view.update(cx, |view, _| {
                 view.custom_name = name;
@@ -213,6 +214,7 @@ impl TerpApp {
                 view.work_path = work_path;
                 view.bypass = bypass;
                 view.quick = quick;
+                view.jarvis_task = jarvis_task;
                 view.opening = Some((std::time::Instant::now() + OPENING_ATTACH, false));
             });
             let id = self.add_session(view, workspace.clone(), window, cx);
