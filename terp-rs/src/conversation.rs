@@ -952,7 +952,8 @@ pub fn menu_of(screen: &str) -> Option<Menu> {
     use regex::Regex;
     use std::sync::LazyLock;
     static NUMBERED: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^[\s│┃]*([❯›>])?\s*(\d+)[.)]\s+(.*\S)").unwrap());
-    static RULE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^\s*[╭┌└╰]?[─━]{3,}").unwrap());
+    // ▔ は /login などで claude が入力欄の代わりに出す画面の上端の線。含めないと、問いの始まりが見つからず、前の返答の行まで問いに入る
+    static RULE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^\s*[╭┌└╰]?[─━▔]{3,}").unwrap());
     if !shows_menu(screen) {
         return None;
     }
@@ -1869,6 +1870,15 @@ mod tests {
         assert!(shows_menu(permission));
         let codex = "› 1. Approve and run now\n  2. Cancel\n\nPress enter to confirm or esc to cancel";
         assert!(shows_menu(codex));
+    }
+
+    #[test]
+    fn 上端の線より上の返答の行は問いに入れない() {
+        let rule = "▔".repeat(40);
+        let screen = format!("✻ Brewed for 24s\n❯ OK\n  ⎿  1 skill available\n\n{rule}\n Login\n\n Select login method:\n\n ❯ 1. Claude account with subscription\n   2. Anthropic Console account\n   3. 3rd-party platform\n\n Esc to cancel");
+        let menu = menu_of(&screen).expect("選択肢");
+        assert_eq!(menu.question, vec!["Login", "Select login method:"]);
+        assert_eq!(menu.options.len(), 3);
     }
 
     #[test]
