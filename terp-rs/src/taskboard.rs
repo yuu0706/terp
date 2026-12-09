@@ -98,11 +98,13 @@ pub struct BoardWindow {
     // 手動のタスクを足す欄
     add: Entity<TextInput>,
     _add_sub: Subscription,
+    // 作業の始め方の表示。端末の窓の側が値を渡す（描く間に端末の窓を読むと、端末の窓の処理の中で開いたときに二重に借りて落ちるため）
+    start: StartView,
 }
 
 /// 端末の窓の側の、作業の始め方の状態。行のボタンと上の帯の表示に使う。
-#[derive(Default)]
-struct StartView {
+#[derive(Default, Clone)]
+pub(crate) struct StartView {
     form_mode: bool,
     /// 結び付ける会話を選んでいるときの、その会話の名前
     assigning: Option<String>,
@@ -280,7 +282,7 @@ fn ordered_links(task: &Task) -> Vec<&Link> {
 }
 
 impl BoardWindow {
-    pub fn new(service: Arc<Service>, app: WeakEntity<TerpApp>, main: gpui::AnyWindowHandle, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub fn new(service: Arc<Service>, app: WeakEntity<TerpApp>, main: gpui::AnyWindowHandle, start: StartView, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let add = cx.new(|cx| TextInput::new("タスクの件名（課題キーやリポジトリ名を書くと、始めるときの候補に使います）", cx));
         let _add_sub = cx.subscribe_in(&add, window, |board, input, event: &InputEvent, window, cx| match event {
             InputEvent::Submit { .. } => board.add_task(cx),
@@ -303,16 +305,7 @@ impl BoardWindow {
             main,
             add,
             _add_sub,
-        }
-    }
-
-    fn start_view(&self, cx: &gpui::App) -> StartView {
-        let Some(app) = self.app.upgrade() else { return StartView::default() };
-        let app = app.read(cx);
-        StartView {
-            form_mode: app.work.form_mode,
-            assigning: app.work.assign.and_then(|id| app.session(id)).map(|s| s.view.read(cx).display_name()),
-            open: app.sessions.iter().filter_map(|s| s.view.read(cx).jarvis_task.clone()).collect(),
+            start,
         }
     }
 
@@ -324,6 +317,10 @@ impl BoardWindow {
                 app.update(cx, |app, cx| f(app, window, cx));
             }
         });
+        // 端末の窓の処理は終わっているため、ここでは読める
+        if let Some(app) = self.app.upgrade() {
+            self.start = app.read(cx).start_view(cx);
+        }
         self.snapshot = self.service.snapshot();
         cx.notify();
     }
@@ -1045,7 +1042,7 @@ impl Render for BoardWindow {
         // 理由の列と右の欄の幅は設定の "ui" から読む。見出し・行・最小幅に同じ値を渡し、縦にそろえる
         let reason_w = f32::from(crate::ui::size("taskReasonWidth", REASON_W, cx));
         let side_w = f32::from(crate::ui::size("taskSideWidth", SIDE_W, cx));
-        let view = cx.global::<crate::appearance::Appearance>().config.form_workflow.then(|| self.start_view(cx));
+        let view = cx.global::<crate::appearance::Appearance>().config.form_workflow.then(|| self.start.clone());
         let active: Vec<AnyElement> = snap.active.iter().map(|t| self.wide_row(t, view.as_ref(), reason_w, &today, &p, cx)).collect();
         let strip = view.as_ref().map(|v| self.start_strip(v, &p, cx));
         let terms: Vec<AnyElement> = snap.terms.iter().map(|t| self.term_row(t, &p, cx)).collect();
@@ -1173,6 +1170,7 @@ impl TerpApp {
         };
         let app = cx.entity().downgrade();
         let main = window.window_handle();
+        let start = self.start_view(cx);
         let service = self.board.service.clone();
         let opened = cx.open_window(options, |w, cx| {
             // 閉じるボタンは、隠すのと同じにする。取得は裏で続く
@@ -1188,7 +1186,7 @@ impl TerpApp {
             cx.new(|cx| {
                 let back = app.clone();
                 cx.observe_window_bounds(w, move |_: &mut BoardWindow, w, cx| remember(&back, w, cx, false)).detach();
-                BoardWindow::new(service, app, main, w, cx)
+                BoardWindow::new(service, app, main, start.clone(), w, cx)
             })
         });
         match opened {
@@ -1216,7 +1214,20 @@ impl TerpApp {
     // 取得が1回済むたびに、出している窓の表示を新しくする
     pub(crate) fn refresh_board(&mut self, cx: &mut Context<Self>) {
         if let Some(handle) = &self.board.window {
-            let _ = handle.update(cx, |board, _, cx| board.refresh(cx));
+            let start = self.start_view(cx);
+            let _ = handle.update(cx, |board, _, cx| {
+                board.start = start;
+                board.refresh(cx);
+            });
+        }
+    }
+
+    /// タスクの画面に渡す、作業の始め方の状態。
+    pub(crate) fn start_view(&self, cx: &gpui::App) -> StartView {
+        StartView {
+            form_mode: self.work.form_mode,
+            assigning: self.work.assign.and_then(|id| self.session(id)).map(|s| s.view.read(cx).display_name()),
+            open: self.sessions.iter().filter_map(|s| s.view.read(cx).jarvis_task.clone()).collect(),
         }
     }
 }
