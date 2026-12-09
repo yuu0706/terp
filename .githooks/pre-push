@@ -24,31 +24,30 @@ zero=0000000000000000000000000000000000000000
 found=0
 while read -r local_ref local_sha remote_ref remote_sha; do
   [ "$local_sha" = "$zero" ] && continue # ブランチの削除は点検しない
+  # 新しいブランチは、どのリモートにも無いコミットだけを見る。
+  # 起点から数えると、合流させた送り済みのブランチのコミットまで範囲に入り、公開済みの物で止まるため。
   if [ "$remote_sha" = "$zero" ]; then
-    range=$(git rev-list "$local_sha" --not --remotes | tail -n 1)
-    [ -z "$range" ] && continue
-    range="$range^..$local_sha"
-    git rev-parse -q --verify "${range%%..*}" >/dev/null || range=$local_sha
+    range=("$local_sha" --not --remotes)
   else
-    range="$remote_sha..$local_sha"
+    range=("$remote_sha..$local_sha")
   fi
-  [ -z "$(git rev-list "$range")" ] && continue
+  [ -z "$(git rev-list "${range[@]}")" ] && continue
 
   # 説明文と、差分の追加行（消した行は公開しても新たには漏れない）
-  text=$(git log --format='%H%n%B' "$range"; git log -p --format='%H' "$range" | grep '^+' | grep -v '^+++')
+  text=$(git log --format='%H%n%B' "${range[@]}"; git log -p --format='%H' "${range[@]}" | grep '^+' | grep -v '^+++')
   while IFS= read -r word || [ -n "$word" ]; do
     word=${word%%#*}
     word=$(printf '%s' "$word" | sed 's/[[:space:]]*$//; s/^[[:space:]]*//')
     [ -z "$word" ] && continue
     if printf '%s' "$text" | grep -qiF -- "$word"; then
-      commits=$(git log --format='%h %s' "$range" -i -F --grep="$word"; git log --format='%h %s' "$range" -i -F -G"$word")
+      commits=$(git log --format='%h %s' "${range[@]}" -i -F --grep="$word"; git log --format='%h %s' "${range[@]}" -i -F -G"$word")
       echo "pre-push: 一覧の語（先頭: ${word:0:2}…）が、$remote_ref へ送るコミットに含まれます。" >&2
       printf '%s\n' "$commits" | sort -u | sed 's/^/  /' >&2
       found=1
     fi
   done <"$words_file"
 
-  report=$(gitleaks git --log-opts="$range" --no-banner --redact . 2>&1)
+  report=$(gitleaks git --log-opts="${range[*]}" --no-banner --redact . 2>&1)
   if printf '%s' "$report" | grep -Eq 'leaks found: [1-9]'; then
     echo "pre-push: gitleaks が、$remote_ref へ送るコミットに秘密を見つけました。" >&2
     printf '%s\n' "$report" >&2
