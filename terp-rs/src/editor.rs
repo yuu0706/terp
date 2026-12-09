@@ -1261,7 +1261,7 @@ impl FileEditor {
                 && !parts.iter().any(|(k, b)| *k == 'F' && form_seq(b) == Some(seq))
             {
                 let width = crate::conversation::column_width(cx);
-                items.push(div().w_full().max_w(width).my_2().child(view.clone()).into_any_element());
+                items.push(div().w_full().max_w(width).mt_3().child(view.clone()).into_any_element());
             }
             if let Some(anchor) = self.conv_anchor.take() {
                 // 足した後も、それまで先頭だった塊を上の端に置く（足した分だけ下へずれる）
@@ -1694,16 +1694,42 @@ fn conversation_items(parts: &[(char, Vec<Block>)], start: usize, open: &std::co
     let (muted, bubble, border) = (hsla(a.chrome.text_muted, 1.0), hsla(a.chrome.bg_hover, 1.0), hsla(a.chrome.border, 1.0));
     let paper = hsla(a.chrome.bg_hover, 0.35);
     let (green, blue) = (hsla(a.theme.palette[2], 1.0), hsla(a.theme.palette[4], 1.0));
-    let is_user = |i: usize| parts.get(i).is_none_or(|(k, _)| *k == 'U');
+    // 利用者の発言とフォームは1枚ずつのカードにし、その間の AI の返答と作業を1枚の紙に繋げる
+    let is_break = |i: usize| parts.get(i).is_none_or(|(k, _)| *k == 'U' || *k == 'F');
+    // 1枚で完結するカード。利用者の発言は端末の配色の青、フォームは強調色で、灰色の返答の紙と色で見分ける
+    let card = |tint: gpui::Hsla, body: AnyElement| {
+        div()
+            .w_full()
+            .max_w(width)
+            .mt_3()
+            .px_4()
+            .py_3()
+            .rounded_xl()
+            .border_1()
+            .border_color(gpui::Hsla { a: 0.6, ..tint })
+            .bg(gpui::Hsla { a: 0.10, ..tint })
+            .child(body)
+            .into_any_element()
+    };
     let mut out = Vec::new();
     for (i, (kind, blocks)) in parts.iter().enumerate().skip(start) {
         if *kind == 'U' {
             let body = div().flex().flex_col().gap_2().children(blocks.iter().map(|b| render_block(b, ctx, counter, cx)).collect::<Vec<_>>());
-            out.push(div().w_full().max_w(width).flex().flex_row().justify_end().pt_4().pb_3().child(div().max_w(relative(0.85)).px_4().py_2().rounded_xl().bg(bubble).child(body)).into_any_element());
+            out.push(card(blue, body.into_any_element()));
             continue;
         }
-        // 紙の上の端と下の端（前後が利用者の発言か、読み物の端）
-        let (first, last) = (i == start || is_user(i - 1), is_user(i + 1));
+        if *kind == 'F' {
+            // 回答を待っているフォームは、答えられる札に差し替える（札が自分の枠を持つ）
+            if let Some((view, _)) = slot.filter(|(_, seq)| seq.get().is_some() && seq.get() == form_seq(blocks)) {
+                out.push(div().w_full().max_w(width).mt_3().child(view.clone()).into_any_element());
+            } else {
+                let body = div().flex().flex_col().gap_2().children(blocks.iter().map(|b| render_block(b, ctx, counter, cx)).collect::<Vec<_>>());
+                out.push(card(hsla(a.chrome.accent, 1.0), body.into_any_element()));
+            }
+            continue;
+        }
+        // 紙の上の端と下の端（前後が利用者の発言・フォームか、読み物の端）
+        let (first, last) = (i == start || is_break(i - 1), is_break(i + 1));
         let body: AnyElement = match kind {
             'T' => {
                 // 最後の塊（いま進んでいる作業）は開いて出す
@@ -1745,29 +1771,6 @@ fn conversation_items(parts: &[(char, Vec<Block>)], start: usize, open: &std::co
                 }
                 d.into_any_element()
             }
-            // フォームは AI の返答と見分けられるよう、強調色の枠と薄い地で囲み、頭に「フォーム」と書く
-            // 回答を待っているフォームは、答えられる札に差し替える
-            'F' if slot.is_some_and(|(_, seq)| seq.get().is_some() && seq.get() == form_seq(blocks)) => {
-                div().my_2().child(slot.map(|(view, _)| view.clone()).unwrap()).into_any_element()
-            }
-            'F' => {
-                let accent = hsla(a.chrome.accent, 1.0);
-                div()
-                    .my_2()
-                    .px_3()
-                    .py_2()
-                    .rounded_lg()
-                    .border_1()
-                    .border_l_4()
-                    .border_color(accent)
-                    .bg(hsla(a.chrome.accent, 0.08))
-                    .flex()
-                    .flex_col()
-                    .gap_2()
-                    .child(div().text_size(px(base * 0.8)).font_weight(FontWeight::SEMIBOLD).text_color(accent).child("フォーム"))
-                    .children(blocks.iter().map(|b| render_block(b, ctx, counter, cx)).collect::<Vec<_>>())
-                    .into_any_element()
-            }
             'N' => div().text_size(px(base * 0.86)).text_color(muted).italic().flex().flex_col().gap_2().children(blocks.iter().map(|b| render_block(b, ctx, counter, cx)).collect::<Vec<_>>()).into_any_element(),
             _ => div().flex().flex_col().gap_2().children(blocks.iter().map(|b| render_block(b, ctx, counter, cx)).collect::<Vec<_>>()).into_any_element(),
         };
@@ -1779,7 +1782,7 @@ fn conversation_items(parts: &[(char, Vec<Block>)], start: usize, open: &std::co
             .border_color(border)
             .border_l_1()
             .border_r_1()
-            .when(first, |d| d.border_t_1().rounded_t_xl().pt_3())
+            .when(first, |d| d.mt_3().border_t_1().rounded_t_xl().pt_3())
             .when(!first, |d| d.pt_1())
             .when(last, |d| d.border_b_1().rounded_b_xl().pb_3())
             .when(!last, |d| d.pb_1())

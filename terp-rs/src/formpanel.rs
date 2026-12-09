@@ -703,7 +703,8 @@ impl TerpApp {
             .border_color(p.accent)
             .when(focused, |d| d.border_2())
             .when(!focused, |d| d.border_l_4())
-            .bg(p.bg)
+            // 答え終えたフォームのカードと同じ、強調色の薄い地
+            .bg(gpui::Hsla { a: 0.10, ..p.accent })
             .text_sm()
             .text_color(p.text)
             // 札の中で押したときは、会話の画面が入力を入力欄へ移さないようにする（札の入力欄に打てるように）
