@@ -786,8 +786,31 @@ impl Render for ConversationView {
                         })),
                 );
             }
+            // 選択肢の無い札（Enter で先へ進むだけの画面）は、「続ける」のボタンで Enter を送る
+            let card = card.when(menu.options.is_empty(), |card| {
+                card.child(
+                    div()
+                        .id("conv-menu-continue")
+                        .flex_none()
+                        .self_start()
+                        .px_3()
+                        .py_1()
+                        .rounded_md()
+                        .border_1()
+                        .border_color(accent)
+                        .text_color(accent)
+                        .hover(move |s| s.bg(hover))
+                        .cursor_pointer()
+                        .child("続ける")
+                        .on_click(cx.listener(|view, _: &ClickEvent, window, cx| {
+                            view.terminal.update(cx, |t, cx| t.press(b"\r", cx));
+                            view.focus(window, cx);
+                        })),
+                )
+            });
+            let how = if menu.options.is_empty() { "続ける・Enter で先へ進む" } else { "数字・クリック・↑↓ と Enter で選ぶ · Esc で取り消す" };
             card.child(div().text_size(px(base * 0.86)).text_color(muted).child(
-                std::iter::once("数字・クリック・↑↓ と Enter で選ぶ · Esc で取り消す".to_string()).chain(menu.hint.iter().cloned()).collect::<Vec<_>>().join(" · "),
+                std::iter::once(how.to_string()).chain(menu.hint.iter().cloned()).collect::<Vec<_>>().join(" · "),
             ))
         });
         // 添えた画像の見本。入力欄の印（[画像 #1]）と同じ名前を下に添える
@@ -962,7 +985,9 @@ pub fn menu_of(screen: &str) -> Option<Menu> {
     let end = lines.iter().rposition(|l| !clean(l).is_empty())?;
     let from = end.saturating_sub(40);
     // 最後に出てくる「1.」から、番号が1つずつ増える行を選択肢とする
-    let first = (from..=end).rev().find(|&i| NUMBERED.captures(lines[i]).is_some_and(|c| &c[2] == "1"))?;
+    let Some(first) = (from..=end).rev().find(|&i| NUMBERED.captures(lines[i]).is_some_and(|c| &c[2] == "1")) else {
+        return continue_of(&lines, from, end, &RULE, &clean);
+    };
     let mut options: Vec<MenuOption> = Vec::new();
     let mut last = first;
     let mut details: Vec<String> = Vec::new();
@@ -990,6 +1015,18 @@ pub fn menu_of(screen: &str) -> Option<Menu> {
     let question = lines[top..first].iter().map(|l| clean(l)).filter(|l| !l.is_empty()).collect();
     let hint = lines[last + 1..=end].iter().filter(|l| !RULE.is_match(l)).map(|l| clean(l)).filter(|l| !l.is_empty()).collect();
     Some(Menu { question, options, hint })
+}
+
+/// 選択肢が無く、Enter で先へ進むだけの画面（/login の「Login successful. Press Enter to continue」など）。
+/// 選択肢の無い札にして、会話の画面の中で「続ける」を押させる。端末の表示に戻す案は、
+/// 会話の画面から急に端末へ切り替わり、どこにいるか分からなくなるため採らない
+fn continue_of(lines: &[&str], from: usize, end: usize, rule: &regex::Regex, clean: &dyn Fn(&str) -> String) -> Option<Menu> {
+    use std::sync::LazyLock;
+    static CONTINUE: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r"(?i)(press )?enter to continue").unwrap());
+    let at = (from..=end).rev().find(|&i| CONTINUE.is_match(lines[i]))?;
+    let top = (at.saturating_sub(15)..at).rev().find(|&i| rule.is_match(lines[i])).map(|i| i + 1).unwrap_or(at.saturating_sub(15));
+    let question = lines[top..at].iter().map(|l| clean(l)).filter(|l| !l.is_empty() && !rule.is_match(l)).collect();
+    Some(Menu { question, options: Vec::new(), hint: vec![clean(lines[at])] })
 }
 
 /// CLI の入力の履歴（history.jsonl）のうち、作業場所が cwd のもの。古い順
@@ -1870,6 +1907,17 @@ mod tests {
         assert!(shows_menu(permission));
         let codex = "› 1. Approve and run now\n  2. Cancel\n\nPress enter to confirm or esc to cancel";
         assert!(shows_menu(codex));
+    }
+
+    #[test]
+    fn enter_で進むだけの画面は選択肢の無い札にする() {
+        let rule = "▔".repeat(40);
+        let screen = format!("❯ OK\n{rule}\n Login\n\n Logged in as test_user_01@example.com\n ✓ Login successful. Press Enter to continue\n");
+        assert!(shows_menu(&screen));
+        let menu = menu_of(&screen).expect("札");
+        assert!(menu.options.is_empty());
+        assert_eq!(menu.question, vec!["Login", "Logged in as test_user_01@example.com"]);
+        assert_eq!(menu.hint, vec!["✓ Login successful. Press Enter to continue"]);
     }
 
     #[test]
