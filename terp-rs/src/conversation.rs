@@ -13,7 +13,11 @@ use std::collections::HashSet;
 use std::path::PathBuf;
 use std::time::{Duration, SystemTime};
 
-const POLL: Duration = Duration::from_millis(700);
+// 記録を見に行く間隔。見るのは大きさと時刻だけで、伸びたときだけ読み足すため、短くしても軽い。
+// 返答が記録に載ってから画面に出るまでの遅れを縮めるため、700ms から縮めた
+const POLL: Duration = Duration::from_millis(200);
+// 考え中の印の点滅の間隔（記録を見る間隔とは別に保つ）
+const PULSE: Duration = Duration::from_millis(700);
 
 pub enum ConversationEvent {
     // 端末の表示に固定する（利用者が選んだとき）
@@ -52,6 +56,7 @@ pub struct ConversationView {
     shown_state: Option<(String, Option<String>, Option<String>, bool)>,
     // 考え中の印の濃淡（見回りごとに替える）
     pulse: bool,
+    pulse_at: std::time::Instant,
     // CLI が出している選択肢（許可の確認など）。会話の画面の中に出して選ばせる
     menu: Option<Menu>,
     // 選択肢が消えた時刻。消えた直後の ↑↓ は、選択肢を動かしていた手の続きなので、入力欄の履歴をたどらない
@@ -150,6 +155,7 @@ impl ConversationView {
             sent_at: None,
             shown_state: None,
             pulse: true,
+            pulse_at: std::time::Instant::now(),
             menu: None,
             menu_closed_at: None,
             mode: None,
@@ -193,6 +199,12 @@ impl ConversationView {
         self.input.update(cx, |input, cx| input.add_paths(paths, cx));
     }
 
+    /// 記録が伸びていなくても、次の見回りで読み物を作り直す。フォームの回答を書いた直後に、
+    /// 読み物のフォームへ答えの印を付けるため（印は回答のファイルから読む）
+    pub fn reload(&mut self) {
+        self.seen = None;
+    }
+
     // 記録の場所が変わったか、記録が伸びたら、前に読んだ所から後ろを読み足して読み物を作り直す
     fn check(&mut self, cx: &mut Context<Self>) {
         let session = self.terminal.read(cx).agent_session.clone();
@@ -209,8 +221,9 @@ impl ConversationView {
         }
         // 考え中の経過の時間を進める。端末は黙って考えている間は描き直しを知らせないため
         let working = self.terminal.read(cx).agent_state() == crate::agent::AgentState::Working;
-        if working {
+        if working && self.pulse_at.elapsed() >= PULSE {
             self.pulse = !self.pulse;
+            self.pulse_at = std::time::Instant::now();
             cx.notify();
         }
         // 記録に載らないまま考え中でなくなった文は、CLI が受け取り済み（コマンドなど記録の形が違うもの）とみなして下げる。

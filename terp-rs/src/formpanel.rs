@@ -301,7 +301,12 @@ impl TerpApp {
                 }
             }
         }
-        // 知らせの打ち込み。手番が空くまで待つ。会話が無くなったものは捨てる（次に始めるとき AI が未読の回答を読む）
+        self.deliver_notices(cx);
+    }
+
+    // 知らせの打ち込み。手番が空くまで待つ。会話が無くなったものは捨てる（次に始めるとき AI が未読の回答を読む）
+    fn deliver_notices(&mut self, cx: &mut Context<Self>) {
+        let root = forms::root();
         let mut keep = Vec::new();
         for d in std::mem::take(&mut self.forms.deliveries) {
             let Some(id) = self.task_session(&d.task, cx) else { continue };
@@ -422,8 +427,18 @@ impl TerpApp {
         match result {
             Ok(path) => {
                 self.forms.drafts.remove(&task);
+                // 読み物のフォームに、すぐ答えの印を付ける
+                if let Some(id) = self.task_session(&task, cx)
+                    && let Some((conv, _)) = self.conversations.get(&id)
+                {
+                    conv.update(cx, |c, _| c.reload());
+                }
                 self.forms.deliveries.push(Delivery { task, line: format!("{ANSWER_NOTICE}{}", path.display()), seq: Some(seq) });
-                self.show_toast("回答を送りました。AI の手番が空いたら会話に知らせます".into(), cx);
+                // 手番が空いていれば、1秒ごとの見回りを待たずに知らせる
+                self.deliver_notices(cx);
+                if !self.forms.deliveries.is_empty() {
+                    self.show_toast("回答を送りました。AI の手番が空いたら会話に知らせます".into(), cx);
+                }
             }
             Err(e) => {
                 if let Some(d) = self.forms.drafts.get_mut(&task) {
