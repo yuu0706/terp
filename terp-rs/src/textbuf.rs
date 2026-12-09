@@ -15,6 +15,55 @@ struct Edit {
     group: u64,
 }
 
+/// ダブルクリックで選ぶ語の範囲（バイトの位置）。同じ種類の文字（漢字・ひらがな・カタカナ・英数字・空白）が続く所を1語とし、
+/// 記号は1文字で1語とする。Unicode の語の境目（UAX #29）は漢字とひらがなを1文字ずつに切り、日本語の語を選べないため使わない
+pub fn word_span(text: &str, at: usize) -> Range<usize> {
+    #[derive(PartialEq, Clone, Copy)]
+    enum Class {
+        Kanji,
+        Hiragana,
+        Katakana,
+        Word,
+        Space,
+        Other,
+    }
+    fn class(c: char) -> Class {
+        match c {
+            '々' | '〆' | '\u{4E00}'..='\u{9FFF}' | '\u{3400}'..='\u{4DBF}' | '\u{F900}'..='\u{FAFF}' => Class::Kanji,
+            '\u{3041}'..='\u{309F}' => Class::Hiragana,
+            'ー' | '\u{30A0}'..='\u{30FF}' | '\u{FF66}'..='\u{FF9F}' => Class::Katakana,
+            c if c.is_alphanumeric() || c == '_' => Class::Word,
+            c if c.is_whitespace() => Class::Space,
+            _ => Class::Other,
+        }
+    }
+    let at = at.min(text.len());
+    let at = (0..=at).rev().find(|i| text.is_char_boundary(*i)).unwrap_or(0);
+    // 行の終わり（文字の後ろ）を押したときは、直前の文字の語を選ぶ
+    let (pos, c) = match text[at..].chars().next().filter(|c| *c != '\n') {
+        Some(c) => (at, c),
+        None => match text[..at].char_indices().next_back() {
+            Some((i, c)) if c != '\n' => (i, c),
+            _ => return at..at,
+        },
+    };
+    let k = class(c);
+    if k == Class::Other {
+        return pos..pos + c.len_utf8();
+    }
+    let start = text[..pos].char_indices().rev().take_while(|(_, c)| class(*c) == k).last().map(|(i, _)| i).unwrap_or(pos);
+    let end = text[pos..].char_indices().find(|(_, c)| class(*c) != k).map(|(i, _)| pos + i).unwrap_or(text.len());
+    start..end
+}
+
+/// トリプルクリックで選ぶ行の範囲（改行は含めない）。
+pub fn line_span(text: &str, at: usize) -> Range<usize> {
+    let at = at.min(text.len());
+    let start = text[..at].rfind('\n').map(|i| i + 1).unwrap_or(0);
+    let end = text[at..].find('\n').map(|i| at + i).unwrap_or(text.len());
+    start..end
+}
+
 // 2つ目以降のカーソル
 #[derive(Clone, Debug, PartialEq)]
 pub struct Cursor {
@@ -279,13 +328,8 @@ impl TextBuffer {
     pub fn word_range(&self, offset: usize) -> Range<usize> {
         let line = self.line_of(offset);
         let start = self.line_start(line);
-        for (i, w) in self.line(line).split_word_bound_indices() {
-            let (a, b) = (start + i, start + i + w.len());
-            if offset >= a && offset < b || (offset == b && b == self.line_end(line)) {
-                return a..b;
-            }
-        }
-        offset..offset
+        let r = word_span(self.line(line), offset - start);
+        start + r.start..start + r.end
     }
 
     pub fn line_range(&self, offset: usize) -> Range<usize> {
@@ -774,5 +818,18 @@ mod tests {
         let b = TextBuffer::new("let foo_bar = 1;\nx");
         assert_eq!(b.word_range(5), 4..11);
         assert_eq!(b.line_range(3), 0..17);
+    }
+
+    #[test]
+    fn ダブルクリックは同じ種類の文字の続きを1語として選ぶ() {
+        let t = "フォームの選択で、範囲選択 form_card を直す\n次の行";
+        let at = |w: &str| t.find(w).unwrap();
+        assert_eq!(&t[word_span(t, at("ォーム"))], "フォーム");
+        assert_eq!(&t[word_span(t, at("択で"))], "選択");
+        assert_eq!(&t[word_span(t, at("の選"))], "の");
+        assert_eq!(&t[word_span(t, at("card"))], "form_card");
+        assert_eq!(&t[word_span(t, at("、"))], "、");
+        assert_eq!(&t[line_span(t, at("次"))], "次の行");
+        assert_eq!(&t[line_span(t, at("範囲"))], "フォームの選択で、範囲選択 form_card を直す");
     }
 }

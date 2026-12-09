@@ -1629,13 +1629,21 @@ fn inline_element(inline: &Inline, id: usize, ctx: &PreviewCtx, cx: &App) -> Any
         .on_mouse_down(MouseButton::Left, move |event: &MouseDownEvent, window, cx| {
             let at = index_of(&down_layout, event.position);
             let shift = event.modifiers.shift;
+            let count = event.click_count;
             let _ = down_editor.update(cx, |e, cx| {
                 window.focus(&e.focus, cx);
-                e.preview_sel = Some(match (shift, e.preview_sel) {
-                    (true, Some((anchor, _))) => (anchor, at),
+                // 2回で語、3回でこの文の塊を選ぶ。選んだ後に指を動かしても、選んだ範囲は崩さない
+                let piece = start..(start + len).min(e.preview_text.len());
+                e.preview_sel = Some(match (count, shift, e.preview_sel) {
+                    (2, _, _) => {
+                        let local = e.preview_text.get(piece.clone()).map(|t| crate::textbuf::word_span(t, at - piece.start)).unwrap_or(0..0);
+                        (piece.start + local.start, piece.start + local.end)
+                    }
+                    (n, _, _) if n >= 3 => (piece.start, piece.end),
+                    (_, true, Some((anchor, _))) => (anchor, at),
                     _ => (at, at),
                 });
-                e.preview_selecting = true;
+                e.preview_selecting = count < 2;
                 cx.notify();
             });
             cx.stop_propagation();

@@ -312,8 +312,13 @@ impl TextInput {
         window.focus(&self.focus, cx);
         self.selecting = true;
         let index = self.index_for_position(event.position);
-        if event.click_count >= 2 {
-            self.selected = 0..self.content.len();
+        if event.click_count == 2 {
+            self.selected = crate::textbuf::word_span(&self.content, index);
+            self.selecting = false;
+            cx.notify();
+        } else if event.click_count >= 3 {
+            self.selected = crate::textbuf::line_span(&self.content, index);
+            self.selecting = false;
             cx.notify();
         } else if event.modifiers.shift {
             self.select_to(index, cx);
