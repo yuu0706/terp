@@ -251,8 +251,9 @@ mod tests {
         serde_json::from_value(serde_json::json!({"id": "t1", "key": key, "state": "active", "title": title})).unwrap()
     }
 
-    fn sample_root() -> PathBuf {
-        let root = crate::tasks::inbox::tests::temp_dir("workrepos");
+    // 試験は並んで動くため、試験ごとに別のフォルダを使う（同じ名前だと互いに消し合う）
+    fn sample_root(test: &str) -> PathBuf {
+        let root = crate::tasks::inbox::tests::temp_dir(&format!("workrepos-{test}"));
         git_repo(&root, "sample-api", "git@github.com:example-org/sample-api.git", &["main", "feature/PROJ-12"]);
         git_repo(&root, "sample-api-12", "https://github.com/example-org/sample-api.git", &["feature/PROJ-12"]);
         git_repo(&root, "sample-web", "https://github.com/example-org/sample-web", &["main"]);
@@ -265,7 +266,7 @@ mod tests {
 
     #[test]
     fn 同じリモートの写しは名前がリモートと同じものだけを残す() {
-        let root = sample_root();
+        let root = sample_root("s1");
         let list = catalog(&[root.clone()]);
         let names: Vec<&str> = list.iter().map(|r| r.name.as_str()).collect();
         assert_eq!(names, ["sample-api", "sample-web", "tool"]);
@@ -275,7 +276,7 @@ mod tests {
 
     #[test]
     fn 情報源ごとに理由が付き_理由の多い順に並ぶ() {
-        let root = sample_root();
+        let root = sample_root("s2");
         let list = catalog(&[root]);
         let mut t = task("backlog:PROJ-12", "sample-web の画面を直す");
         t.links.push(Link { url: "https://github.com/example-org/tool/pull/3".into(), label: "PR".into(), kind: "pr".into() });
@@ -312,7 +313,7 @@ mod tests {
 
     #[test]
     fn aiの推測は一覧にある名前だけを_規則の候補と重ねずに受ける() {
-        let root = sample_root();
+        let root = sample_root("s3");
         let list = catalog(&[root]);
         let known = vec![Candidate { repo: list[0].clone(), reasons: vec!["x".into()], guessed: false }];
         let body = "結果です\n[{\"repo\":\"sample-api\",\"reason\":\"a\"},{\"repo\":\"SAMPLE-WEB\",\"reason\":\"画面の改修\"},{\"repo\":\"none\",\"reason\":\"b\"}]";
