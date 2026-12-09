@@ -12,6 +12,18 @@ pub const KINDS: [&str; 3] = ["start", "decide", "review"];
 pub const TYPES: [&str; 6] = ["single", "multi", "yesno", "text", "longtext", "repo"];
 pub const YES: &str = "はい";
 pub const NO: &str = "いいえ";
+/// はい・いいえの問いに画面が足す、曖昧な答え。strict の問い（本番・push・削除の確認）には足さない
+pub const VAGUE: [&str; 3] = ["たぶんそう", "たぶん違う", "分からない"];
+
+/// はい・いいえの問いの選択肢。
+pub fn yesno_options(q: &Question) -> Vec<String> {
+    let mut out = vec![YES.to_string()];
+    if !q.strict {
+        out.extend(VAGUE.iter().map(|v| v.to_string()));
+    }
+    out.push(NO.to_string());
+    out
+}
 /// review のフォームに命令が足す問い
 pub const RESULT_ID: &str = "result";
 pub const RESULT_OPTIONS: [&str; 3] = ["完了", "差し戻し", "続きがある"];
@@ -32,6 +44,9 @@ pub struct Question {
     pub reason: String,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub evidence: Vec<String>,
+    /// はい・いいえの問いで、曖昧な答えを出さない（取り返しのつかない操作の確認）
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub strict: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -209,6 +224,7 @@ pub fn normalize(mut form: Form, task: &str, now: &str) -> Result<Form, String> 
                 recommended: Value::String(RESULT_OPTIONS[0].into()),
                 reason: "作業の区切りに達したため".into(),
                 evidence: Vec::new(),
+                strict: false,
             },
         );
     }
@@ -286,7 +302,7 @@ fn check_answer(q: &Question, v: &Value) -> bool {
     match q.kind.as_str() {
         "single" => option(v),
         "multi" => v.as_array().is_some_and(|list| list.iter().all(option)),
-        "yesno" => matches!(v.as_str(), Some(YES) | Some(NO)) || other(v),
+        "yesno" => v.as_str().is_some_and(|s| yesno_options(q).iter().any(|o| o == s)) || other(v),
         _ => v.is_string(),
     }
 }
@@ -407,7 +423,7 @@ pub fn form_markdown(e: &Entry) -> String {
         out.push_str(&format!("**{}**\n\n", q.label.trim()));
         let multi = q.kind == "multi";
         let options: Vec<String> = match q.kind.as_str() {
-            "yesno" => vec![YES.into(), NO.into()],
+            "yesno" => yesno_options(q),
             _ => q.options.clone(),
         };
         let list = |v: &Value| -> Vec<Value> {
@@ -594,5 +610,16 @@ mod tests {
         let root = temp_root("task");
         assert!(put_form(&root, "../x", sample(), "now").is_err());
         assert!(put_form(&root, "", sample(), "now").is_err());
+    }
+
+    #[test]
+    fn はい_いいえの問いには曖昧な答えを足し_厳密な問いには足さない() {
+        let q = |strict: bool| Question { id: "ok".into(), kind: "yesno".into(), label: "進めてよいか".into(), options: Vec::new(), recommended: Value::String(YES.into()), reason: String::new(), evidence: Vec::new(), strict };
+        assert_eq!(yesno_options(&q(false)), vec!["はい", "たぶんそう", "たぶん違う", "分からない", "いいえ"]);
+        assert_eq!(yesno_options(&q(true)), vec!["はい", "いいえ"]);
+        assert!(check_answer(&q(false), &Value::String("たぶんそう".into())));
+        assert!(!check_answer(&q(true), &Value::String("たぶんそう".into())));
+        let f: Form = serde_json::from_str(r#"{"title":"t","kind":"decide","questions":[{"id":"push","type":"yesno","label":"push してよいか","recommended":"いいえ","reason":"r","strict":true}]}"#).unwrap();
+        assert!(f.questions[0].strict);
     }
 }

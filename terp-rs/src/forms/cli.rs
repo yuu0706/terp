@@ -30,6 +30,8 @@ const HELP: &str = "AI が利用者に判断を求めるフォームを書き出
    \"questions\": [{\"id\": \"way\", \"type\": \"single|multi|yesno|text|longtext|repo\", \"label\": \"問い\",
                     \"options\": [\"A\", \"B\"], \"recommended\": \"A\", \"reason\": \"推しの理由\", \"evidence\": [\"根拠のリンクかパスと行\"]}]}
   - single・multi は options が要ります。multi の recommended は並びにします。yesno の recommended は「はい」か「いいえ」です。
+  - yesno には画面が「たぶんそう」「たぶん違う」「分からない」を足します。本番への書き込み・push・削除・外部への投稿の確認は
+    \"strict\": true を付け、「はい」「いいえ」だけにします。
   - 選ぶ問いには、利用者が自分の答えを書く欄を画面が足します。訂正・補足の欄も画面が足します。
   - review のフォームには「完了・差し戻し・続きがある」の問い（id: result）を命令が足します。";
 

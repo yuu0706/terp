@@ -89,7 +89,7 @@ fn nav_items(form: &Form) -> Vec<Nav> {
     let mut out = Vec::new();
     for (qi, q) in form.questions.iter().enumerate() {
         let options: Vec<String> = match q.kind.as_str() {
-            "yesno" => vec![forms::YES.into(), forms::NO.into()],
+            "yesno" => forms::yesno_options(q),
             "single" | "multi" => q.options.clone(),
             _ => continue,
         };
@@ -882,7 +882,7 @@ impl TerpApp {
         );
         let multi = q.kind == "multi";
         let options: Vec<String> = match q.kind.as_str() {
-            "yesno" => vec![forms::YES.into(), forms::NO.into()],
+            "yesno" => forms::yesno_options(q),
             "single" | "multi" => q.options.clone(),
             _ => Vec::new(),
         };
@@ -1031,7 +1031,7 @@ mod tests {
         let f: Form = serde_json::from_value(json!({"title": "t", "kind": "decide", "summary": "s", "questions": [
             {"id": "a", "type": "single", "label": "q", "options": ["A", "B"], "recommended": "A", "reason": "r"},
             {"id": "t", "type": "longtext", "label": "q", "recommended": "", "reason": "r"},
-            {"id": "y", "type": "yesno", "label": "q", "recommended": "はい", "reason": "r"}
+            {"id": "y", "type": "yesno", "label": "q", "recommended": "はい", "reason": "r", "strict": true}
         ]})).unwrap();
         assert_eq!(nav_items(&f), vec![
             Nav::Choice(0, "A".into()),
