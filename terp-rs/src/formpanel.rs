@@ -334,8 +334,9 @@ impl TerpApp {
             None if view.runs_claude() => Some(crate::overlay::MenuItem::new(
                 "フォームで進める…",
                 crate::overlay::action(move |app, window, cx| {
-                    app.open_kanban_for(Some(id), window, cx);
-                    app.focus_kanban(window, cx);
+                    app.work.assign = Some(id);
+                    app.show_board(window, cx);
+                    app.refresh_board(cx);
                 }),
             )),
             None => None,
@@ -344,7 +345,7 @@ impl TerpApp {
 
     /// 既にある会話をタスクに結び付け、フォームで進める指示を会話へ送る。
     pub(crate) fn link_session(&mut self, session: u64, task: crate::tasks::store::Task, _window: &mut Window, cx: &mut Context<Self>) {
-        self.work.kanban = None;
+        self.work.assign = None;
         if let Some(other) = self.task_session(&task.id, cx)
             && other != session
         {

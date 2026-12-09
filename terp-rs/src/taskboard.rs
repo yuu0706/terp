@@ -22,7 +22,7 @@ const TOAST_SECS: u64 = 5;
 const SOURCE_W: f32 = 72.0;
 const DUE_W: f32 = 112.0;
 // 操作の列は、ボタン2つ（完了にする・戻す、または完了にする・外す）に合わせる
-const ACTIONS_W: f32 = 200.0;
+const ACTIONS_W: f32 = 300.0;
 // リンクの種類の字の幅（最も長い「本文に出てくる課題」に合わせる）
 const LINK_KIND_W: f32 = 112.0;
 const SIDE_W: f32 = 380.0;
@@ -52,7 +52,7 @@ pub struct Board {
 impl Board {
     /// 用語の意味を入力している途中か。開き直すと入力が消えるため、その間は入れ替えない。
     pub fn editing(&self, cx: &gpui::App) -> bool {
-        self.window.as_ref().is_some_and(|w| w.read(cx).is_ok_and(|b| b.term_dialog.is_some()))
+        self.window.as_ref().is_some_and(|w| w.read(cx).is_ok_and(|b| b.term_dialog.is_some() || !b.add.read(cx).text().trim().is_empty()))
     }
 
     pub fn restored(saved: Option<&crate::state::SavedQuick>) -> Self {
@@ -92,6 +92,22 @@ pub struct BoardWindow {
     backdrop: crate::app::Backdrop,
     // 文字の範囲の選択。1つの欄の中で選ぶ
     selection: Option<Selection>,
+    // 端末の窓。「作業を開始」で会話を始める先
+    app: WeakEntity<TerpApp>,
+    main: gpui::AnyWindowHandle,
+    // 手動のタスクを足す欄
+    add: Entity<TextInput>,
+    _add_sub: Subscription,
+}
+
+/// 端末の窓の側の、作業の始め方の状態。行のボタンと上の帯の表示に使う。
+#[derive(Default)]
+struct StartView {
+    form_mode: bool,
+    /// 結び付ける会話を選んでいるときの、その会話の名前
+    assigning: Option<String>,
+    /// 会話が開いているタスクの番号
+    open: std::collections::HashSet<String>,
 }
 
 /// 選んでいる範囲。cell は欄の名前、anchor と head は文字列のバイト位置。
@@ -264,8 +280,178 @@ fn ordered_links(task: &Task) -> Vec<&Link> {
 }
 
 impl BoardWindow {
-    pub fn new(service: Arc<Service>, cx: &mut Context<Self>) -> Self {
-        BoardWindow { snapshot: service.snapshot(), service, toast: None, term_dialog: None, focus: cx.focus_handle(), background: None, backdrop: Default::default(), selection: None }
+    pub fn new(service: Arc<Service>, app: WeakEntity<TerpApp>, main: gpui::AnyWindowHandle, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let add = cx.new(|cx| TextInput::new("タスクの件名（課題キーやリポジトリ名を書くと、始めるときの候補に使います）", cx));
+        let _add_sub = cx.subscribe_in(&add, window, |board, input, event: &InputEvent, window, cx| match event {
+            InputEvent::Submit { .. } => board.add_task(cx),
+            InputEvent::Cancel => {
+                input.update(cx, |i, cx| i.set_text("", cx));
+                window.focus(&board.focus, cx);
+            }
+            _ => {}
+        });
+        BoardWindow {
+            snapshot: service.snapshot(),
+            service,
+            toast: None,
+            term_dialog: None,
+            focus: cx.focus_handle(),
+            background: None,
+            backdrop: Default::default(),
+            selection: None,
+            app,
+            main,
+            add,
+            _add_sub,
+        }
+    }
+
+    fn start_view(&self, cx: &gpui::App) -> StartView {
+        let Some(app) = self.app.upgrade() else { return StartView::default() };
+        let app = app.read(cx);
+        StartView {
+            form_mode: app.work.form_mode,
+            assigning: app.work.assign.and_then(|id| app.session(id)).map(|s| s.view.read(cx).display_name()),
+            open: app.sessions.iter().filter_map(|s| s.view.read(cx).jarvis_task.clone()).collect(),
+        }
+    }
+
+    /// 端末の窓の側で処理する。終えたら、この窓の表示を新しくする
+    fn with_app(&mut self, cx: &mut Context<Self>, f: impl FnOnce(&mut TerpApp, &mut Window, &mut Context<TerpApp>) + 'static) {
+        let app = self.app.clone();
+        let _ = self.main.update(cx, move |_, window, cx| {
+            if let Some(app) = app.upgrade() {
+                app.update(cx, |app, cx| f(app, window, cx));
+            }
+        });
+        self.snapshot = self.service.snapshot();
+        cx.notify();
+    }
+
+    fn add_task(&mut self, cx: &mut Context<Self>) {
+        let title = self.add.read(cx).text().trim().to_string();
+        if title.is_empty() {
+            return self.show_toast("件名を入力してください。".into(), Tone::Warning, cx);
+        }
+        let (text, tone) = match self.service.add_manual(&title) {
+            Ok(_) => {
+                self.add.update(cx, |i, cx| i.set_text("", cx));
+                (format!("今動かすものに足しました：{title}"), Tone::Success)
+            }
+            Err(ServiceError::ReadOnly) => ("この画面は表示のみのため、足せません。".into(), Tone::Warning),
+            Err(e) => (format!("足せませんでした。（{e:?}）"), Tone::Danger),
+        };
+        self.snapshot = self.service.snapshot();
+        self.show_toast(text, tone, cx);
+    }
+
+    /// 行の「作業を開始」。結び付ける会話を選んでいる間は、その会話に結び付ける。
+    fn start_button(&self, task: &Task, view: &StartView, p: &Palette, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if task.state != engine::ACTIVE || !self.can_act() {
+            return None;
+        }
+        let open = view.open.contains(&task.id);
+        let (label, icon, tip) = match (&view.assigning, open) {
+            (Some(_), true) => return None,
+            (Some(_), false) => ("結び付ける", "check", "選んでいる会話をこのタスクに結び付け、フォームで進める"),
+            (None, true) => ("会話へ移る", "terminal", "このタスクの会話を表示する"),
+            (None, false) => ("作業を開始", "play", "作業するリポジトリを探して会話を始める"),
+        };
+        let assigning = view.assigning.is_some();
+        let t = task.clone();
+        Some(
+            div()
+                .id(SharedString::from(format!("task-{}-start", task.id)))
+                .flex()
+                .flex_none()
+                .items_center()
+                .gap_1()
+                .h(px(26.0))
+                .px_2()
+                .rounded_md()
+                .border_1()
+                .border_color(p.accent)
+                .text_xs()
+                .hover(|s| s.bg(p.accent_fill))
+                .tooltip(move |_, cx| crate::tooltip::text(tip, cx))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_click(cx.listener(move |board, _: &ClickEvent, _, cx| {
+                    cx.stop_propagation();
+                    let t = t.clone();
+                    board.with_app(cx, move |app, window, cx| {
+                        match app.work.assign.filter(|_| assigning) {
+                            Some(session) => app.link_session(session, t, window, cx),
+                            None => app.start_task(t, window, cx),
+                        }
+                        window.activate_window();
+                    });
+                }))
+                .child(crate::ui::icon(icon, 12.0, p.accent))
+                .child(label)
+                .into_any_element(),
+        )
+    }
+
+    /// 上の帯の下の、手動のタスクを足す欄と、作業の始め方。
+    fn start_strip(&self, view: &StartView, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
+        let form_mode = view.form_mode;
+        let strip = div().flex().flex_none().items_center().gap_3().px_4().py_2().border_b_1().border_color(p.border).bg(p.bg).text_sm();
+        if let Some(name) = &view.assigning {
+            return strip
+                .child(div().text_color(p.warning).child(format!("「{name}」の会話を結び付けるタスクを選んでいます。行の「結び付ける」を押してください")))
+                .child(div().flex_1())
+                .child(
+                    div()
+                        .id("assign-cancel")
+                        .px_2()
+                        .py(px(2.0))
+                        .rounded_md()
+                        .border_1()
+                        .border_color(p.border)
+                        .hover(|s| s.bg(p.hover))
+                        .on_click(cx.listener(|board, _: &ClickEvent, _, cx| board.with_app(cx, |app, _, cx| {
+                            app.work.assign = None;
+                            cx.notify();
+                        })))
+                        .child("やめる"),
+                )
+                .into_any_element();
+        }
+        strip
+            .child(div().flex_none().text_color(p.muted).child("タスクを足す"))
+            .child(div().w(px(420.0)).px_2().py_1().rounded_md().border_1().border_color(p.border).bg(p.term_bg).child(self.add.clone()))
+            .child(
+                div()
+                    .id("task-add")
+                    .px_3()
+                    .py(px(2.0))
+                    .rounded_md()
+                    .border_1()
+                    .border_color(p.border)
+                    .hover(|s| s.bg(p.hover))
+                    .when(self.can_act(), |d| d.on_click(cx.listener(|board, _: &ClickEvent, _, cx| board.add_task(cx))))
+                    .child("足す"),
+            )
+            .child(div().flex_1())
+            .child(
+                div()
+                    .id("start-mode")
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .px_2()
+                    .py(px(2.0))
+                    .rounded_md()
+                    .hover(|s| s.bg(p.hover))
+                    .tooltip(|_, cx| crate::tooltip::text("「作業を開始」で始める会話を、フォームで進めるか", cx))
+                    .on_click(cx.listener(|board, _: &ClickEvent, _, cx| board.with_app(cx, |app, _, cx| {
+                        app.work.form_mode = !app.work.form_mode;
+                        cx.notify();
+                    })))
+                    .child(if form_mode { "☑" } else { "☐" })
+                    .child("フォームで進める"),
+            )
+            .into_any_element()
     }
 
     pub fn refresh(&mut self, cx: &mut Context<Self>) {
@@ -467,8 +653,17 @@ impl BoardWindow {
             .into_any_element()
     }
 
-    fn actions_cell(&self, task: &Task, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
-        div().flex().flex_none().items_center().justify_end().gap_2().w(px(ACTIONS_W)).children(acts(task).iter().map(|act| self.act_button(task, act, p, cx))).into_any_element()
+    fn actions_cell(&self, task: &Task, view: Option<&StartView>, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
+        div()
+            .flex()
+            .flex_none()
+            .items_center()
+            .justify_end()
+            .gap_2()
+            .w(px(ACTIONS_W))
+            .children(view.and_then(|v| self.start_button(task, v, p, cx)))
+            .children(acts(task).iter().map(|act| self.act_button(task, act, p, cx)))
+            .into_any_element()
     }
 
     fn reason_cell(&self, task: &Task, width: f32, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
@@ -487,7 +682,7 @@ impl BoardWindow {
     }
 
     /// 一覧の行。完了の候補は件名の前の印で示す。
-    fn wide_row(&self, task: &Task, reason_w: f32, today: &str, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
+    fn wide_row(&self, task: &Task, view: Option<&StartView>, reason_w: f32, today: &str, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
         let summary = row(p)
             .child(
                 div()
@@ -506,7 +701,7 @@ impl BoardWindow {
             .child(div().flex_none().w(px(SOURCE_W)).text_sm().child(source_label(&task.key)))
             .child(self.due_cell(task, today, p))
             .child(self.reason_cell(task, reason_w, p, cx))
-            .child(self.actions_cell(task, p, cx));
+            .child(self.actions_cell(task, view, p, cx));
         self.with_links(task, summary, 12.0, p)
     }
 
@@ -850,7 +1045,9 @@ impl Render for BoardWindow {
         // 理由の列と右の欄の幅は設定の "ui" から読む。見出し・行・最小幅に同じ値を渡し、縦にそろえる
         let reason_w = f32::from(crate::ui::size("taskReasonWidth", REASON_W, cx));
         let side_w = f32::from(crate::ui::size("taskSideWidth", SIDE_W, cx));
-        let active: Vec<AnyElement> = snap.active.iter().map(|t| self.wide_row(t, reason_w, &today, &p, cx)).collect();
+        let view = cx.global::<crate::appearance::Appearance>().config.form_workflow.then(|| self.start_view(cx));
+        let active: Vec<AnyElement> = snap.active.iter().map(|t| self.wide_row(t, view.as_ref(), reason_w, &today, &p, cx)).collect();
+        let strip = view.as_ref().map(|v| self.start_strip(v, &p, cx));
         let terms: Vec<AnyElement> = snap.terms.iter().map(|t| self.term_row(t, &p, cx)).collect();
         let auto_done: Vec<AnyElement> = snap.auto_done.iter().map(|t| self.auto_done_row(t, &p, cx)).collect();
         let active_header = header_row(&[
@@ -903,6 +1100,7 @@ impl Render for BoardWindow {
                             .on_click(cx.listener(|board, _: &ClickEvent, _, cx| board.refresh(cx))),
                     ),
             )
+            .children(strip)
             .when_some(banner_text(&snap), |d, (text, tone)| {
                 d.child(div().flex_none().px_4().py_2().border_b_1().border_color(p.border).bg(p.term_bg).text_sm().text_color(tone_color(tone, &p)).child(text))
             })
@@ -974,6 +1172,7 @@ impl TerpApp {
             ..Default::default()
         };
         let app = cx.entity().downgrade();
+        let main = window.window_handle();
         let service = self.board.service.clone();
         let opened = cx.open_window(options, |w, cx| {
             // 閉じるボタンは、隠すのと同じにする。取得は裏で続く
@@ -989,7 +1188,7 @@ impl TerpApp {
             cx.new(|cx| {
                 let back = app.clone();
                 cx.observe_window_bounds(w, move |_: &mut BoardWindow, w, cx| remember(&back, w, cx, false)).detach();
-                BoardWindow::new(service, cx)
+                BoardWindow::new(service, app, main, w, cx)
             })
         });
         match opened {

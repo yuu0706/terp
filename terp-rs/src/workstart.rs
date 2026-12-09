@@ -6,47 +6,12 @@ use crate::tasks::engine;
 use crate::tasks::store::Task;
 use crate::workrepos::{Candidate, Repo};
 use gpui::{
-    AnyElement, ClickEvent, Context, Entity, Focusable, FontWeight, MouseButton, SharedString, Subscription, Window, deferred, div,
+    AnyElement, ClickEvent, Context, Entity, FontWeight, MouseButton, Subscription, Window, deferred, div,
     prelude::*, px,
 };
 use std::collections::HashSet;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
-
-/// カンバンの列。並びは画面の左からの順。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Column {
-    Proposed,
-    NotStarted,
-    Working,
-    Waiting,
-}
-
-impl Column {
-    pub const ALL: [Column; 4] = [Column::Proposed, Column::NotStarted, Column::Working, Column::Waiting];
-
-    pub fn label(self) -> &'static str {
-        match self {
-            Column::Proposed => "承認を待つもの",
-            Column::NotStarted => "未着手",
-            Column::Working => "作業中",
-            Column::Waiting => "待ち",
-        }
-    }
-}
-
-/// タスクを並べる列。今動かすタスクは、つながる引き継ぎ資料が無ければ未着手、あれば資料の状態で分ける。
-pub fn column_of(task: &Task, docs: &[crate::handoff::Found]) -> Option<Column> {
-    match task.state.as_str() {
-        engine::PROPOSED => Some(Column::Proposed),
-        engine::ACTIVE => Some(match crate::tasks::handoff_link::doc_for(task, docs).map(|f| f.status()) {
-            None => Column::NotStarted,
-            Some("待ち") => Column::Waiting,
-            Some(_) => Column::Working,
-        }),
-        _ => None,
-    }
-}
 
 /// シェルの1語として渡すための引用。
 fn shell_quote(s: &str) -> String {
@@ -122,17 +87,6 @@ pub fn launch_line(agent_line: &str, extras: &[PathBuf], prompt: &str) -> String
     line
 }
 
-pub struct Kanban {
-    pub form_mode: bool,
-    /// 既にある会話をタスクに結び付けるために開いたときの、その会話の端末の番号
-    assign: Option<u64>,
-    title: Entity<TextInput>,
-    tasks: Vec<Task>,
-    docs: Vec<crate::handoff::Found>,
-    error: Option<String>,
-    _subs: Vec<Subscription>,
-}
-
 pub struct Picker {
     task: Task,
     form_mode: bool,
@@ -146,11 +100,19 @@ pub struct Picker {
     _subs: Vec<Subscription>,
 }
 
-#[derive(Default)]
 pub struct WorkStart {
-    pub kanban: Option<Kanban>,
+    /// タスクの画面の「フォームで進める」。新しく始める会話の進め方
+    pub form_mode: bool,
+    /// 既にある会話をタスクに結び付けるために選んでいる、その会話の端末の番号
+    pub assign: Option<u64>,
     pub picker: Option<Picker>,
     catalog: Option<(Instant, Vec<Repo>)>,
+}
+
+impl Default for WorkStart {
+    fn default() -> Self {
+        WorkStart { form_mode: true, assign: None, picker: None, catalog: None }
+    }
 }
 
 const CATALOG_TTL: Duration = Duration::from_secs(60);
@@ -176,83 +138,10 @@ impl TerpApp {
         list
     }
 
-    fn kanban_tasks(&self) -> (Vec<Task>, Vec<crate::handoff::Found>) {
-        let tasks = self.board.service.tasks_in(&[engine::PROPOSED, engine::ACTIVE]);
-        (tasks, crate::handoff::scan(&crate::handoff::root(), false))
-    }
-
-    pub(crate) fn open_kanban(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.open_kanban_for(None, window, cx);
-    }
-
-    /// assign があれば、押したタスクにその会話を結び付ける（新しい会話は始めない）。
-    pub(crate) fn open_kanban_for(&mut self, assign: Option<u64>, window: &mut Window, cx: &mut Context<Self>) {
-        if !cx.global::<crate::appearance::Appearance>().config.form_workflow {
-            self.show_toast("タスクから始める作業は、設定の formWorkflow で切っています".into(), cx);
-            return;
-        }
-        self.menu = None;
-        let title = cx.new(|cx| TextInput::new("例）見積もりの返事を送る", cx));
-        let subs = vec![cx.subscribe_in(&title, window, |app, _, event, window, cx| match event {
-            InputEvent::Submit { .. } => app.add_kanban_task(window, cx),
-            InputEvent::Cancel => app.close_kanban(cx),
-            InputEvent::Changed => {
-                if let Some(k) = app.work.kanban.as_mut() {
-                    k.error = None;
-                }
-                cx.notify();
-            }
-            _ => {}
-        })];
-        let (tasks, docs) = self.kanban_tasks();
-        let form_mode = self.work.kanban.as_ref().map(|k| k.form_mode).unwrap_or(true);
-        if let Some(name) = assign.and_then(|id| self.session(id)).map(|s| s.view.read(cx).display_name()) {
-            title.update(cx, |i, cx| i.set_text(&name, cx));
-        }
-        self.work.kanban = Some(Kanban { form_mode, assign, title, tasks, docs, error: None, _subs: subs });
-        cx.notify();
-    }
-
-    pub(crate) fn close_kanban(&mut self, cx: &mut Context<Self>) {
-        self.work.kanban = None;
-        cx.notify();
-    }
-
-    fn add_kanban_task(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(k) = self.work.kanban.as_ref() else { return };
-        let title = k.title.read(cx).text().trim().to_string();
-        if title.is_empty() {
-            if let Some(k) = self.work.kanban.as_mut() {
-                k.error = Some("件名を入力してください".into());
-            }
-            cx.notify();
-            return;
-        }
-        match self.board.service.add_manual(&title) {
-            Ok(_) => {
-                let (tasks, docs) = self.kanban_tasks();
-                if let Some(k) = self.work.kanban.as_mut() {
-                    k.tasks = tasks;
-                    k.docs = docs;
-                    k.title.update(cx, |i, cx| i.set_text("", cx));
-                }
-                self.show_toast(format!("「{title}」を未着手に足しました"), cx);
-            }
-            Err(e) => {
-                if let Some(k) = self.work.kanban.as_mut() {
-                    k.error = Some(service_error(&e));
-                }
-            }
-        }
-        let _ = window;
-        cx.notify();
-    }
-
-    /// カンバンのタスクを押した。承認を待つものは承認してから始める。会話が開いていればそこへ移る。
-    fn start_task(&mut self, task: Task, window: &mut Window, cx: &mut Context<Self>) {
-        let form_mode = self.work.kanban.as_ref().map(|k| k.form_mode).unwrap_or(true);
+    /// タスクの画面で「作業を開始」を押した。承認を待つものは承認してから始める。会話が開いていればそこへ移る。
+    pub(crate) fn start_task(&mut self, task: Task, window: &mut Window, cx: &mut Context<Self>) {
+        let form_mode = self.work.form_mode;
         let Some(task) = self.approve_if_proposed(task, cx) else { return };
-        self.work.kanban = None;
         if let Some(id) = self.sessions.iter().find(|s| s.view.read(cx).jarvis_task.as_deref() == Some(task.id.as_str())).map(|s| s.id) {
             self.select(id, window, cx);
             self.show_toast("このタスクの会話へ移りました".into(), cx);
@@ -407,183 +296,6 @@ impl TerpApp {
             });
         }
         cx.notify();
-    }
-
-    pub(crate) fn render_kanban(&self, p: &Palette, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let k = self.work.kanban.as_ref()?;
-        let mode = k.form_mode;
-        let assigning = k.assign.is_some();
-        let head = div()
-            .flex()
-            .flex_row()
-            .items_center()
-            .gap_3()
-            .child(div().text_base().font_weight(FontWeight::SEMIBOLD).child(if assigning { "フォームで進めるタスクを選ぶ" } else { "タスクから始める" }))
-            .child(div().flex_1())
-            .when(!assigning, |d| d.child(
-                div()
-                    .id("kanban-mode")
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap_1()
-                    .px_2()
-                    .py_1()
-                    .rounded_md()
-                    .border_1()
-                    .border_color(p.border)
-                    .hover(|s| s.bg(p.hover))
-                    .on_click(cx.listener(|app, _: &ClickEvent, _, cx| {
-                        if let Some(k) = app.work.kanban.as_mut() {
-                            k.form_mode = !k.form_mode;
-                        }
-                        cx.notify();
-                    }))
-                    .child(if mode { "☑" } else { "☐" })
-                    .child("フォームで進める"),
-            ))
-            .child(crate::ui::icon_button("kanban-close", "close", "閉じる", p.muted, p.hover, p.text).on_click(cx.listener(|app, _: &ClickEvent, _, cx| app.close_kanban(cx))));
-        let add = div()
-            .flex()
-            .flex_col()
-            .gap_1()
-            .child(div().child("タスクを足す"))
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .gap_2()
-                    .child(div().flex_1().px_2().py_1().rounded_md().border_1().border_color(p.border).bg(p.term_bg).child(k.title.clone()))
-                    .child(
-                        div()
-                            .id("kanban-add")
-                            .px_3()
-                            .py_1()
-                            .rounded_md()
-                            .border_1()
-                            .border_color(p.border)
-                            .hover(|s| s.bg(p.hover))
-                            .on_click(cx.listener(|app, _: &ClickEvent, window, cx| app.add_kanban_task(window, cx)))
-                            .child("足す"),
-                    ),
-            )
-            .child(div().text_xs().text_color(p.muted).child("件名に課題キーやリポジトリ名を書くと、始めるときのリポジトリの候補に使います"))
-            .children(k.error.clone().map(|e| div().text_color(p.warning).child(e)));
-        let mut columns = div().flex().flex_row().gap_3().flex_1().min_h_0();
-        for column in Column::ALL {
-            let tasks: Vec<&Task> = k.tasks.iter().filter(|t| column_of(t, &k.docs) == Some(column)).collect();
-            if column == Column::Proposed && tasks.is_empty() {
-                continue;
-            }
-            let mut list = div().id(SharedString::from(format!("kanban-col-{column:?}"))).flex().flex_col().gap_2().flex_1().min_h_0().overflow_y_scroll();
-            if tasks.is_empty() {
-                list = list.child(div().text_color(p.muted).child(match column {
-                    Column::NotStarted => "未着手のタスクはありません。上の欄から足すことができます",
-                    _ => "ありません",
-                }));
-            }
-            for task in tasks {
-                list = list.child(self.render_kanban_card(task, &k.docs, p, cx));
-            }
-            columns = columns.child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap_2()
-                    .flex_1()
-                    .min_w_0()
-                    .p_2()
-                    .rounded_lg()
-                    .bg(p.bg)
-                    .border_1()
-                    .border_color(p.border)
-                    .child(div().font_weight(FontWeight::SEMIBOLD).child(format!("{}　{}", column.label(), k.tasks.iter().filter(|t| column_of(t, &k.docs) == Some(column)).count())))
-                    .child(list),
-            );
-        }
-        let card = div()
-            .id("kanban")
-            .occlude()
-            .w(gpui::relative(0.92))
-            .h(gpui::relative(0.88))
-            .flex()
-            .flex_col()
-            .gap_3()
-            .p_4()
-            .rounded_xl()
-            .border_1()
-            .border_color(p.border)
-            .bg(p.solid_bg)
-            .shadow_lg()
-            .text_sm()
-            .text_color(p.text)
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .child(head)
-            .child(add)
-            .child(columns);
-        Some(
-            deferred(
-                div()
-                    .id("kanban-backdrop")
-                    .absolute()
-                    .inset_0()
-                    .size_full()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .bg(gpui::black().opacity(0.35))
-                    .on_mouse_down(MouseButton::Left, cx.listener(|app, _, _, cx| app.close_kanban(cx)))
-                    .child(card),
-            )
-            .with_priority(2)
-            .into_any_element(),
-        )
-    }
-
-    fn render_kanban_card(&self, task: &Task, docs: &[crate::handoff::Found], p: &Palette, cx: &mut Context<Self>) -> AnyElement {
-        let doc = crate::tasks::handoff_link::doc_for(task, docs);
-        let remaining = doc.and_then(|f| f.doc.as_ref()).map(|d| d.open_remaining().count());
-        let open = self.sessions.iter().any(|s| s.view.read(cx).jarvis_task.as_deref() == Some(task.id.as_str()));
-        let kind = task.key.split(':').next().unwrap_or_default();
-        let source = match kind {
-            "backlog" => "Backlog",
-            "github" => "GitHub",
-            "manual" => "手動",
-            _ => "会話",
-        };
-        let key = task.key.strip_prefix("backlog:").or_else(|| task.key.strip_prefix("github:")).filter(|_| kind != "manual");
-        let mut meta: Vec<String> = vec![source.into()];
-        if let Some(key) = key {
-            meta.push(key.to_string());
-        }
-        if let Some(due) = &task.due {
-            meta.push(format!("期限 {due}"));
-        }
-        if let Some(n) = remaining {
-            meta.push(format!("残り {n} 件"));
-        }
-        if open {
-            meta.push("会話あり".into());
-        }
-        let t = task.clone();
-        div()
-            .id(SharedString::from(format!("kanban-task-{}", task.id)))
-            .flex()
-            .flex_col()
-            .gap_1()
-            .p_2()
-            .rounded_md()
-            .border_1()
-            .border_color(p.border)
-            .bg(p.card)
-            .hover(|s| s.border_color(p.accent))
-            .on_click(cx.listener(move |app, _: &ClickEvent, window, cx| match app.work.kanban.as_ref().and_then(|k| k.assign) {
-                Some(session) => app.link_session(session, t.clone(), window, cx),
-                None => app.start_task(t.clone(), window, cx),
-            }))
-            .child(div().child(task.title.clone()))
-            .child(div().text_xs().text_color(p.muted).child(meta.join("・")))
-            .into_any_element()
     }
 
     pub(crate) fn render_picker(&self, p: &Palette, cx: &mut Context<Self>) -> Option<AnyElement> {
@@ -766,11 +478,6 @@ impl TerpApp {
         )
     }
 
-    pub(crate) fn focus_kanban(&self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(k) = &self.work.kanban {
-            window.focus(&k.title.focus_handle(cx), cx);
-        }
-    }
 }
 
 /// 引き継ぎ資料の進め方を書き換える。読めない・書けないときは何もしない（会話の指示文で進め方を伝えるため）。
@@ -814,25 +521,9 @@ fn service_error(e: &crate::tasks::service::ServiceError) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::handoff::{Doc, Found};
 
     fn task(id: &str, state: &str, key: &str) -> Task {
         serde_json::from_value(serde_json::json!({"id": id, "key": key, "state": state, "title": "画面を直す"})).unwrap()
-    }
-
-    fn found(status: &str, keys: &[&str]) -> Found {
-        let doc = Doc { status: status.into(), keys: keys.iter().map(|k| k.to_string()).collect(), ..Default::default() };
-        Found { name: "proj/x".into(), path: PathBuf::from("/x"), doc: Some(doc), mtime: 0, archived: false }
-    }
-
-    #[test]
-    fn 列は資料の有無と状態で決まる() {
-        let docs = vec![found("待ち", &["PROJ-1"]), found("作業中", &["PROJ-2"])];
-        assert_eq!(column_of(&task("t1", "proposed", "backlog:PROJ-9"), &docs), Some(Column::Proposed));
-        assert_eq!(column_of(&task("t2", "active", "backlog:PROJ-9"), &docs), Some(Column::NotStarted));
-        assert_eq!(column_of(&task("t3", "active", "backlog:PROJ-1"), &docs), Some(Column::Waiting));
-        assert_eq!(column_of(&task("t4", "active", "backlog:PROJ-2"), &docs), Some(Column::Working));
-        assert_eq!(column_of(&task("t5", "done_suggested", "backlog:PROJ-2"), &docs), None);
     }
 
     #[test]

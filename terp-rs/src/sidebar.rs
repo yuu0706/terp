@@ -935,8 +935,9 @@ impl TerpApp {
                 .text_color(p.muted)
                 .hover(|s| s.bg(p.hover).text_color(p.text))
                 .on_click(cx.listener(|app, _: &ClickEvent, window, cx| {
-                    app.open_kanban(window, cx);
-                    app.focus_kanban(window, cx);
+                    app.work.assign = None;
+                    app.show_board(window, cx);
+                    app.refresh_board(cx);
                 }))
                 .child(icon("play", 13.0, p.muted))
                 .child("タスクから始める")

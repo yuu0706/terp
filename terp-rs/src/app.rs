@@ -793,7 +793,6 @@ impl Render for TerpApp {
             .children(self.render_toast(&p))
             .children(self.render_menu(&p, cx))
             .children(self.render_dialog(&p, cx))
-            .children(self.render_kanban(&p, cx))
             .children(self.render_picker(&p, cx))
     }
 }
