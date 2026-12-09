@@ -12,7 +12,7 @@ use std::rc::Rc;
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 
-gpui::actions!(form_card, [CardUp, CardDown, CardEnter, CardSpace, CardTab, CardBackTab, CardEscape]);
+gpui::actions!(form_card, [CardUp, CardDown, CardEnter, CardSpace, CardTab, CardBackTab, CardEscape, CardCopy]);
 
 /// 札にフォーカスがある間のキー。札は会話の読み物（FileEditor）の中にあり、読み物の割り当て（↑↓・Enter・Tab）は
 /// キーを押した時の on_key_down より先に効くため、札の文脈の割り当てとして、読み物より深い所で受ける
@@ -26,6 +26,7 @@ pub fn key_bindings() -> Vec<gpui::KeyBinding> {
         gpui::KeyBinding::new("tab", CardTab, c),
         gpui::KeyBinding::new("shift-tab", CardBackTab, c),
         gpui::KeyBinding::new("escape", CardEscape, c),
+        gpui::KeyBinding::new("cmd-c", CardCopy, c),
     ]
 }
 
@@ -52,6 +53,11 @@ struct Draft {
     error: Option<String>,
     /// ↑↓ で動かす札の位置（nav_items の番号）
     cursor: usize,
+    /// 札の文の選択（札の文をつないだ文の中の位置）と、引いている途中か
+    sel: Option<(usize, usize)>,
+    selecting: bool,
+    /// 最後に描いた札の文をつないだもの（⌘C で写す元）
+    sel_text: std::cell::RefCell<String>,
     _subs: Vec<Subscription>,
 }
 
@@ -244,6 +250,13 @@ impl gpui::Render for FormCard {
                     .on_action(cx.listener(|c, _: &CardTab, w, cx| c.key(Some(K::Tab), w, cx)))
                     .on_action(cx.listener(|c, _: &CardBackTab, w, cx| c.key(Some(K::BackTab), w, cx)))
                     .on_action(cx.listener(|c, _: &CardEscape, w, cx| c.key(None, w, cx)))
+                    .on_action(cx.listener(|c, _: &CardCopy, _, cx| {
+                        let session = c.session;
+                        let text = c.app.upgrade().and_then(|a| a.read(cx).card_selection(session, cx));
+                        if let Some(text) = text.filter(|t| !t.is_empty()) {
+                            cx.write_to_clipboard(gpui::ClipboardItem::new_string(text));
+                        }
+                    }))
                     .child(card)
                     .into_any_element()
             }
@@ -392,7 +405,7 @@ impl TerpApp {
         if form.questions.iter().any(|q| q.kind == "repo") {
             let _ = self.repo_catalog(cx);
         }
-        Draft { seq, form, chosen, other_on: HashSet::new(), others, texts, correction, btw: None, error: None, cursor: 0, _subs: subs }
+        Draft { seq, form, chosen, other_on: HashSet::new(), others, texts, correction, btw: None, error: None, cursor: 0, sel: None, selecting: false, sel_text: Default::default(), _subs: subs }
     }
 
     fn choose(&mut self, task: &str, qid: &str, option: Option<String>, multi: bool, cx: &mut Context<Self>) {
@@ -604,6 +617,24 @@ impl TerpApp {
         cx.notify();
     }
 
+    /// 札で選んでいる文。
+    fn card_selection(&self, session: u64, cx: &gpui::App) -> Option<String> {
+        let task = self.session(session)?.view.read(cx).jarvis_task.clone()?;
+        let d = self.forms.drafts.get(&task)?;
+        let (a, b) = d.sel?;
+        let text = d.sel_text.borrow();
+        text.get(a.min(b)..a.max(b).min(text.len())).map(str::to_string)
+    }
+
+    /// 札の文の選択を変える。
+    fn set_card_selection(&mut self, task: &str, sel: Option<(usize, usize)>, selecting: bool, cx: &mut Context<Self>) {
+        if let Some(d) = self.forms.drafts.get_mut(task) {
+            d.sel = sel;
+            d.selecting = selecting;
+            cx.notify();
+        }
+    }
+
     /// 回答を待っているフォームの連番（フォームで進めていて、下書きがあるとき）。
     pub(crate) fn pending_card_seq(&self, session: u64, cx: &gpui::App) -> Option<u32> {
         if !cx.global::<crate::appearance::Appearance>().config.form_workflow {
@@ -711,6 +742,7 @@ impl TerpApp {
                 d.btw.as_ref().map(|(q, _)| q).hash(&mut h);
                 d.error.hash(&mut h);
                 d.cursor.hash(&mut h);
+                d.sel.hash(&mut h);
                 // リポジトリの問いの候補は、打った文で絞るため、その文も見る
                 for q in d.form.questions.iter().filter(|q| q.kind == "repo") {
                     d.texts.get(&q.id).map(|i| i.read(cx).text().to_string()).hash(&mut h);
@@ -731,6 +763,17 @@ impl TerpApp {
         }
         let d = self.forms.drafts.get(&task)?;
         let p = crate::app::palette(cx);
+        let appearance = cx.global::<crate::appearance::Appearance>();
+        // 字は会話の文と同じ大きさにする（会話の文は端末の文字の大きさ）
+        let base = f32::from(appearance.font_size);
+        let sel = SelCtx {
+            task: task.clone(),
+            app: app.clone(),
+            acc: Default::default(),
+            sel: d.sel.map(|(a, b)| a.min(b)..a.max(b)).filter(|r| !r.is_empty()),
+            color: gpui::Hsla { a: 0.35, ..p.accent },
+            bold: crate::appearance::hsla(appearance.theme.palette[3], 1.0),
+        };
         let act = |f: Rc<dyn Fn(&mut TerpApp, &mut Window, &mut Context<TerpApp>)>| {
             let app = app.clone();
             move |_: &ClickEvent, window: &mut Window, cx: &mut gpui::App| {
@@ -756,7 +799,7 @@ impl TerpApp {
             .when(!focused, |d| d.border_l_4())
             // 答え終えたフォームのカードと同じ、強調色の薄い地
             .bg(gpui::Hsla { a: 0.10, ..p.accent })
-            .text_sm()
+            .text_size(px(base))
             .text_color(p.text)
             // 札の中で押したときは、会話の画面が入力を入力欄へ移さないようにする（札の入力欄に打てるように）
             // 子より先（capture）に札そのものへ入力を移す。書く欄を押したときは、その欄が後から自分へ移す。
@@ -766,11 +809,27 @@ impl TerpApp {
                     return;
                 }
                 flag.set(true);
-                // 別の枠の札を押したときも、その枠とタブを選ぶ（会話の画面を押したときと同じ）
-                let _ = owner.update(cx, |a, cx| a.select_from_card(session, window, cx));
+                // 別の枠の札を押したときも、その枠とタブを選ぶ（会話の画面を押したときと同じ）。
+                // 前に選んだ文は外す（押した所が文なら、その文が後から選び直す）
+                let _ = owner.update(cx, |a, cx| {
+                    a.select_from_card(session, window, cx);
+                    if let Some(task) = a.session(session).and_then(|s| s.view.read(cx).jarvis_task.clone()) {
+                        a.set_card_selection(&task, None, false, cx);
+                    }
+                });
                 window.focus(&card_focus, cx);
             })
-            .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation());
+            .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_mouse_up(gpui::MouseButton::Left, {
+                let (owner, task) = (app.clone(), task.clone());
+                move |_, _, cx| {
+                    let _ = owner.update(cx, |a, _| {
+                        if let Some(d) = a.forms.drafts.get_mut(&task) {
+                            d.selecting = false;
+                        }
+                    });
+                }
+            });
         let title = format!("フォーム {:03}：{}", d.seq, d.form.title);
         if self.forms.closed.get(&task) == Some(&d.seq) {
             let t = task.clone();
@@ -800,16 +859,16 @@ impl TerpApp {
             .py_2()
             .border_b_1()
             .border_color(p.border)
-            .child(div().flex_1().min_w_0().font_weight(FontWeight::SEMIBOLD).child(title))
+            .child(div().flex_1().min_w_0().font_weight(FontWeight::SEMIBOLD).child(sel_text(&sel, title, &[])))
             .child(small(SharedString::from(format!("form-mode-{session}")), "プロンプトで進める").on_click(act(Rc::new(move |a, _, cx| a.toggle_form_mode(t1.clone(), cx)))))
             .child(small(SharedString::from(format!("form-fold-{session}")), "畳む").on_click(act(Rc::new(move |a, _, cx| a.close_form(t2.clone(), seq, cx)))));
         // 送る面の中を縦の flex にすると、子が面の高さに縮んで見切れ、送る量も無くなる。中身は縮まない列に入れて、外の面で送る
         let mut body = div().flex().flex_col().flex_none().gap_4().px_3().py_2();
         if !d.form.summary.trim().is_empty() {
-            body = body.child(div().w_full().min_w_0().flex().flex_col().gap_1().children(d.form.summary.lines().filter(|l| !l.trim().is_empty()).map(|l| div().min_w_0().child(l.to_string()))));
+            body = body.child(div().w_full().min_w_0().flex().flex_col().gap_2().children(sel_markdown(&sel, &d.form.summary)));
         }
         for (qi, q) in d.form.questions.iter().enumerate() {
-            body = body.child(self.render_question(&task, d, qi, q, &p, app, cx));
+            body = body.child(self.render_question(&task, d, qi, q, &p, app, &sel, base, cx));
         }
         let items = nav_items(&d.form);
         let cursor = items.get(d.cursor.min(items.len() - 1)).cloned();
@@ -843,11 +902,12 @@ impl TerpApp {
                         .child("提出する"),
                 ),
             );
+        *d.sel_text.borrow_mut() = sel.acc.into_inner();
         Some(frame.child(head).child(body).into_any_element())
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn render_question(&self, task: &str, d: &Draft, qi: usize, q: &Question, p: &Palette, app: &WeakEntity<TerpApp>, cx: &gpui::App) -> AnyElement {
+    fn render_question(&self, task: &str, d: &Draft, qi: usize, q: &Question, p: &Palette, app: &WeakEntity<TerpApp>, sel: &SelCtx, base: f32, cx: &gpui::App) -> AnyElement {
         let act = |f: Rc<dyn Fn(&mut TerpApp, &mut Window, &mut Context<TerpApp>)>| {
             let app = app.clone();
             move |_: &ClickEvent, window: &mut Window, cx: &mut gpui::App| {
@@ -864,7 +924,7 @@ impl TerpApp {
         // 問い・選択肢・推しの文は札の幅で折り返す。背景を聞くボタンは問いの次の行に置き、長い問いでも隠れないようにする
         let mut block = div().flex().flex_col().gap_1().w_full().min_w_0();
         let (t, id) = (task.to_string(), q.id.clone());
-        block = block.child(div().w_full().min_w_0().font_weight(FontWeight::SEMIBOLD).child(q.label.clone())).child(
+        block = block.child(div().w_full().min_w_0().font_weight(FontWeight::SEMIBOLD).child(sel_text(sel, q.label.clone(), &[]))).child(
             div().flex().flex_row().child(
                 div()
                     .id(("form-btw", qi))
@@ -888,7 +948,7 @@ impl TerpApp {
         };
         let items = nav_items(&d.form);
         let cursor = items.get(d.cursor.min(items.len() - 1)).cloned();
-        let option_row = |id: SharedString, on: bool, text: String, nav: Nav| {
+        let option_row = |id: SharedString, on: bool, text: AnyElement, nav: Nav| {
             let here = cursor.as_ref() == Some(&nav);
             div()
                 .id(id)
@@ -913,14 +973,19 @@ impl TerpApp {
             for (oi, option) in options.iter().enumerate() {
                 let (t, id, o) = (task.to_string(), q.id.clone(), option.clone());
                 block = block.child(
-                    option_row(SharedString::from(format!("form-opt-{qi}-{oi}")), picked.contains(option), option.clone(), Nav::Choice(qi, option.clone()))
-                        .on_click(act(Rc::new(move |a, _, cx| a.choose(&t, &id, Some(o.clone()), multi, cx)))),
+                    option_row(SharedString::from(format!("form-opt-{qi}-{oi}")), picked.contains(option), sel_text(sel, option.clone(), &[]), Nav::Choice(qi, option.clone()))
+                        // 選択肢の文を引いて選んだときは、選択肢を選ばない
+                        .on_click(act(Rc::new(move |a, _, cx| {
+                            if a.forms.drafts.get(&t).and_then(|d| d.sel).is_none_or(|(x, y)| x == y) {
+                                a.choose(&t, &id, Some(o.clone()), multi, cx);
+                            }
+                        }))),
                 );
             }
             let other_on = d.other_on.contains(&q.id);
             let (t, id) = (task.to_string(), q.id.clone());
             block = block.child(
-                option_row(SharedString::from(format!("form-other-{qi}")), other_on, "自分の答えを書く".into(), Nav::Other(qi))
+                option_row(SharedString::from(format!("form-other-{qi}")), other_on, div().child("自分の答えを書く").into_any_element(), Nav::Other(qi))
                     .on_click(act(Rc::new(move |a, _, cx| a.choose(&t, &id, None, multi, cx)))),
             );
             if other_on && let Some(input) = d.others.get(&q.id) {
@@ -955,15 +1020,16 @@ impl TerpApp {
                 }
             }
         }
+        // 推し・理由・根拠は、会話の文より一回り小さくするが、地の文と同じ濃さで読めるようにする
+        let note_size = px(base * 0.93);
         let recommended = forms::answer_text(&q.recommended);
-        let note = match (recommended.is_empty(), q.reason.trim().is_empty()) {
-            (false, false) => format!("推し: {recommended}　{}", q.reason.trim()),
-            (false, true) => format!("推し: {recommended}"),
-            (true, false) => format!("理由: {}", q.reason.trim()),
-            (true, true) => String::new(),
-        };
-        if !note.is_empty() {
-            block = block.child(div().w_full().min_w_0().text_xs().text_color(p.muted).child(note));
+        if !recommended.is_empty() {
+            let label = format!("推し：{recommended}");
+            let head = "推し：".len();
+            block = block.child(div().w_full().min_w_0().text_size(note_size).child(sel_text(sel, label, &[0..head])));
+        }
+        if !q.reason.trim().is_empty() {
+            block = block.child(div().w_full().min_w_0().text_size(note_size).flex().flex_col().gap_1().children(sel_markdown(sel, q.reason.trim())));
         }
         for (ei, e) in q.evidence.iter().enumerate() {
             let url = e.clone();
@@ -973,10 +1039,10 @@ impl TerpApp {
                     .id(SharedString::from(format!("form-ev-{qi}-{ei}")))
                     .w_full()
                     .min_w_0()
-                    .text_xs()
-                    .text_color(if link { p.accent } else { p.muted })
+                    .text_size(note_size)
+                    .text_color(if link { p.accent } else { p.text })
                     .when(link, |d| d.hover(|s| s.underline()).on_click(move |_, _, cx| cx.open_url(&url)))
-                    .child(format!("根拠: {e}")),
+                    .child(sel_text(sel, format!("根拠：{e}"), &[0.."根拠：".len()])),
             );
         }
         if let Some((qid, input)) = &d.btw
@@ -997,6 +1063,111 @@ impl TerpApp {
     fn work_catalog(&self) -> Vec<String> {
         self.work.catalog_names()
     }
+}
+
+/// 札の中の選べる文を描くときの道具。描いた順に文をつなぎ、⌘C で写す元にする
+struct SelCtx {
+    task: String,
+    app: WeakEntity<TerpApp>,
+    acc: std::cell::RefCell<String>,
+    sel: Option<std::ops::Range<usize>>,
+    color: gpui::Hsla,
+    bold: gpui::Hsla,
+}
+
+/// 選べる文の1かたまり。押して引くと選び、2回で語、3回でこのかたまりを選ぶ。
+/// 押しても伝わりを止めない（選択肢の行を押して選ぶ動きを残すため）
+fn sel_text(c: &SelCtx, text: String, bold: &[std::ops::Range<usize>]) -> AnyElement {
+    use gpui::{HighlightStyle, StyledText};
+    let start = {
+        let mut acc = c.acc.borrow_mut();
+        let start = acc.len();
+        acc.push_str(&text);
+        acc.push('\n');
+        start
+    };
+    let len = text.len();
+    // 選んでいる所は塗り、その所に重なる太字は外す（with_highlights は重なりを受けないため）
+    let picked = c.sel.as_ref().filter(|sel| sel.start < start + len && sel.end > start).map(|sel| sel.start.max(start) - start..sel.end.min(start + len) - start);
+    let mut merged: Vec<(std::ops::Range<usize>, HighlightStyle)> = bold
+        .iter()
+        .filter(|r| r.end <= len && picked.as_ref().is_none_or(|p| r.end <= p.start || r.start >= p.end))
+        .map(|r| (r.clone(), HighlightStyle { font_weight: Some(FontWeight::BOLD), color: Some(c.bold), ..Default::default() }))
+        .collect();
+    if let Some(p) = picked {
+        merged.push((p, HighlightStyle { background_color: Some(c.color), ..Default::default() }));
+    }
+    merged.sort_by_key(|(r, _)| r.start);
+    let styled = StyledText::new(text.clone()).with_highlights(merged);
+    let layout = styled.layout().clone();
+    let move_layout = layout.clone();
+    let index_of = move |layout: &gpui::TextLayout, position: gpui::Point<gpui::Pixels>| match layout.index_for_position(position) {
+        Ok(i) | Err(i) => start + i.min(len),
+    };
+    let (down_app, move_app) = (c.app.clone(), c.app.clone());
+    let (down_task, move_task) = (c.task.clone(), c.task.clone());
+    div()
+        .min_w_0()
+        .cursor(gpui::CursorStyle::IBeam)
+        .on_mouse_down(gpui::MouseButton::Left, move |event: &gpui::MouseDownEvent, _, cx| {
+            let at = index_of(&layout, event.position);
+            let sel = match event.click_count {
+                2 => {
+                    let w = crate::textbuf::word_span(&text, at - start);
+                    (start + w.start, start + w.end)
+                }
+                n if n >= 3 => (start, start + len),
+                _ => (at, at),
+            };
+            let _ = down_app.update(cx, |a, cx| a.set_card_selection(&down_task, Some(sel), event.click_count < 2, cx));
+        })
+        .on_mouse_move(move |event: &gpui::MouseMoveEvent, _, cx| {
+            if event.pressed_button != Some(gpui::MouseButton::Left) {
+                return;
+            }
+            let at = index_of(&move_layout, event.position);
+            let _ = move_app.update(cx, |a, cx| {
+                let Some(d) = a.forms.drafts.get(&move_task) else { return };
+                if d.selecting
+                    && let Some((anchor, head)) = d.sel
+                    && head != at
+                {
+                    a.set_card_selection(&move_task, Some((anchor, at)), true, cx);
+                }
+            });
+        })
+        .child(styled)
+        .into_any_element()
+}
+
+/// 要約と理由を、会話の文と同じく段落・箇条書き・太字で描く。
+fn sel_markdown(c: &SelCtx, source: &str) -> Vec<AnyElement> {
+    use crate::markdown::{Block, Mark};
+    fn bold(inline: &crate::markdown::Inline) -> Vec<std::ops::Range<usize>> {
+        inline.spans.iter().filter(|(_, m)| matches!(m, Mark::Bold)).map(|(r, _)| r.clone()).collect()
+    }
+    fn walk(c: &SelCtx, blocks: &[Block], out: &mut Vec<AnyElement>) {
+        for b in blocks {
+            match b {
+                Block::Para(i) => out.push(sel_text(c, i.text.clone(), &bold(i))),
+                Block::Heading(_, i) => out.push(div().font_weight(FontWeight::BOLD).child(sel_text(c, i.text.clone(), &[])).into_any_element()),
+                Block::List { start, items } => {
+                    for (n, item) in items.iter().enumerate() {
+                        let mark = start.map(|s| format!("{}.", s + n as u64)).unwrap_or_else(|| "・".into());
+                        let mut inner = Vec::new();
+                        walk(c, item, &mut inner);
+                        out.push(div().flex().flex_row().gap_1().w_full().min_w_0().child(div().flex_none().child(mark)).child(div().flex_1().min_w_0().flex().flex_col().gap_1().children(inner)).into_any_element());
+                    }
+                }
+                Block::Quote(inner) => walk(c, inner, out),
+                Block::Code(code) => out.push(sel_text(c, code.trim_end().to_string(), &[])),
+                _ => {}
+            }
+        }
+    }
+    let mut out = Vec::new();
+    walk(c, &crate::markdown::parse(source), &mut out);
+    out
 }
 
 #[cfg(test)]
