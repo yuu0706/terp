@@ -59,6 +59,12 @@ pub const START_FORM_PROMPT: &str = "Jarvis のタスク {task}「{title}」の�
 作業の場所: {place}（{reasons}）
 追加のリポジトリ: {extras}";
 
+pub const LINK_FORM_PROMPT: &str = "この会話を Jarvis のタスク {task}「{title}」に結び付け、ここからフォームで進めます。Skill jarvis-form を読んでください。
+この会話には環境変数 JARVIS_TASK が無いため、form の命令には必ず --task {task} を付けてください。
+元のリンク: {links}
+引き継ぎ資料: {handoff}
+これまでの会話を踏まえ、次に判断が要ることをフォームで出してください。判断が要らなければ、作業を進めてください。";
+
 pub const START_PROMPT_PROMPT: &str = "Jarvis のタスク {task}「{title}」の作業を始めてください。進め方はプロンプトです。会話の文で進めます。
 元のリンク: {links}
 引き継ぎ資料: {handoff}
@@ -118,6 +124,8 @@ pub fn launch_line(agent_line: &str, extras: &[PathBuf], prompt: &str) -> String
 
 pub struct Kanban {
     pub form_mode: bool,
+    /// 既にある会話をタスクに結び付けるために開いたときの、その会話の端末の番号
+    assign: Option<u64>,
     title: Entity<TextInput>,
     tasks: Vec<Task>,
     docs: Vec<crate::handoff::Found>,
@@ -174,6 +182,11 @@ impl TerpApp {
     }
 
     pub(crate) fn open_kanban(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_kanban_for(None, window, cx);
+    }
+
+    /// assign があれば、押したタスクにその会話を結び付ける（新しい会話は始めない）。
+    pub(crate) fn open_kanban_for(&mut self, assign: Option<u64>, window: &mut Window, cx: &mut Context<Self>) {
         if !cx.global::<crate::appearance::Appearance>().config.form_workflow {
             self.show_toast("タスクから始める作業は、設定の formWorkflow で切っています".into(), cx);
             return;
@@ -193,7 +206,10 @@ impl TerpApp {
         })];
         let (tasks, docs) = self.kanban_tasks();
         let form_mode = self.work.kanban.as_ref().map(|k| k.form_mode).unwrap_or(true);
-        self.work.kanban = Some(Kanban { form_mode, title, tasks, docs, error: None, _subs: subs });
+        if let Some(name) = assign.and_then(|id| self.session(id)).map(|s| s.view.read(cx).display_name()) {
+            title.update(cx, |i, cx| i.set_text(&name, cx));
+        }
+        self.work.kanban = Some(Kanban { form_mode, assign, title, tasks, docs, error: None, _subs: subs });
         cx.notify();
     }
 
@@ -235,17 +251,7 @@ impl TerpApp {
     /// カンバンのタスクを押した。承認を待つものは承認してから始める。会話が開いていればそこへ移る。
     fn start_task(&mut self, task: Task, window: &mut Window, cx: &mut Context<Self>) {
         let form_mode = self.work.kanban.as_ref().map(|k| k.form_mode).unwrap_or(true);
-        let task = if task.state == engine::PROPOSED {
-            match self.board.service.decide(&task.id, "approve", Some(engine::PROPOSED)) {
-                Ok(t) => t,
-                Err(e) => {
-                    self.show_toast(format!("承認できませんでした: {}", service_error(&e)), cx);
-                    return;
-                }
-            }
-        } else {
-            task
-        };
+        let Some(task) = self.approve_if_proposed(task, cx) else { return };
         self.work.kanban = None;
         if let Some(id) = self.sessions.iter().find(|s| s.view.read(cx).jarvis_task.as_deref() == Some(task.id.as_str())).map(|s| s.id) {
             self.select(id, window, cx);
@@ -406,14 +412,15 @@ impl TerpApp {
     pub(crate) fn render_kanban(&self, p: &Palette, cx: &mut Context<Self>) -> Option<AnyElement> {
         let k = self.work.kanban.as_ref()?;
         let mode = k.form_mode;
+        let assigning = k.assign.is_some();
         let head = div()
             .flex()
             .flex_row()
             .items_center()
             .gap_3()
-            .child(div().text_base().font_weight(FontWeight::SEMIBOLD).child("タスクから始める"))
+            .child(div().text_base().font_weight(FontWeight::SEMIBOLD).child(if assigning { "フォームで進めるタスクを選ぶ" } else { "タスクから始める" }))
             .child(div().flex_1())
-            .child(
+            .when(!assigning, |d| d.child(
                 div()
                     .id("kanban-mode")
                     .flex()
@@ -434,7 +441,7 @@ impl TerpApp {
                     }))
                     .child(if mode { "☑" } else { "☐" })
                     .child("フォームで進める"),
-            )
+            ))
             .child(crate::ui::icon_button("kanban-close", "close", "閉じる", p.muted, p.hover, p.text).on_click(cx.listener(|app, _: &ClickEvent, _, cx| app.close_kanban(cx))));
         let add = div()
             .flex()
@@ -570,7 +577,10 @@ impl TerpApp {
             .border_color(p.border)
             .bg(p.card)
             .hover(|s| s.border_color(p.accent))
-            .on_click(cx.listener(move |app, _: &ClickEvent, window, cx| app.start_task(t.clone(), window, cx)))
+            .on_click(cx.listener(move |app, _: &ClickEvent, window, cx| match app.work.kanban.as_ref().and_then(|k| k.assign) {
+                Some(session) => app.link_session(session, t.clone(), window, cx),
+                None => app.start_task(t.clone(), window, cx),
+            }))
             .child(div().child(task.title.clone()))
             .child(div().text_xs().text_color(p.muted).child(meta.join("・")))
             .into_any_element()
@@ -776,6 +786,22 @@ pub fn set_handoff_mode(name: &str, form: bool) {
     }
 }
 
+impl TerpApp {
+    /// 承認を待つタスクは承認してから使う。承認できなければ知らせて None。
+    pub(crate) fn approve_if_proposed(&mut self, task: Task, cx: &mut Context<Self>) -> Option<Task> {
+        if task.state != engine::PROPOSED {
+            return Some(task);
+        }
+        match self.board.service.decide(&task.id, "approve", Some(engine::PROPOSED)) {
+            Ok(t) => Some(t),
+            Err(e) => {
+                self.show_toast(format!("承認できませんでした: {}", service_error(&e)), cx);
+                None
+            }
+        }
+    }
+}
+
 fn service_error(e: &crate::tasks::service::ServiceError) -> String {
     use crate::tasks::service::ServiceError;
     match e {
@@ -816,6 +842,8 @@ mod tests {
         let s = start_prompt(&info, START_FORM_PROMPT);
         assert!(!s.contains('\n'));
         assert!(s.contains("t42「画面を直す」") && s.contains("--jarvis 42") && s.contains("mode form") && s.contains("/w/app（理由A）") && s.contains("/w/lib"));
+        let link = start_prompt(&info, LINK_FORM_PROMPT);
+        assert!(!link.contains('\n') && link.contains("--task t42"), "既にある会話には環境変数が無いため、番号を指示に書く");
         let line = launch_line("env JARVIS_TASK=t42 claude", &[PathBuf::from("/w/it's")], "a'b");
         assert_eq!(line, "env JARVIS_TASK=t42 claude --add-dir '/w/it'\\''s' 'a'\\''b'");
     }

@@ -377,6 +377,11 @@ impl TerminalView {
         self.process.as_ref().and_then(|p| p.cwd.clone()).unwrap_or_else(|| self.start_cwd.clone())
     }
 
+    /// 前面で claude が動いているか。フォームの知らせを打ち込んでよい相手かを見分ける
+    pub fn runs_claude(&self) -> bool {
+        self.process.as_ref().is_some_and(|p| p.name == "claude")
+    }
+
     pub fn is_agent(&self) -> bool {
         agent::is_agent(self.process.as_ref().map(|p| p.name.as_str()))
     }

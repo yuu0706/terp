@@ -44,8 +44,8 @@ pub struct FormState {
 }
 
 const ANSWER_NOTICE: &str = "フォームの回答を受け取りました: ";
-const TO_PROMPT: &str = "進め方をプロンプトに切り替えました。以降の問いは会話の文で出してください。回答を待っているフォームがあれば form withdraw で取り下げてください。";
-const TO_FORM: &str = "進め方をフォームに切り替えました。Skill jarvis-form を読み、以降の問いはフォームで出してください。";
+const TO_PROMPT: &str = "進め方をプロンプトに切り替えました（タスク {task}）。以降の問いは会話の文で出してください。回答を待っているフォームがあれば form withdraw --task {task} で取り下げてください。";
+const TO_FORM: &str = "進め方をフォームに切り替えました（タスク {task}）。Skill jarvis-form を読み、以降の問いはフォームで出してください。この会話に環境変数 JARVIS_TASK が無ければ、form の命令に --task {task} を付けてください。";
 
 fn text_input(placeholder: &str, value: &str, rows: usize, cx: &mut Context<TerpApp>) -> Entity<TextInput> {
     let placeholder = placeholder.to_string();
@@ -152,7 +152,7 @@ impl TerpApp {
         for d in std::mem::take(&mut self.forms.deliveries) {
             let Some(id) = self.task_session(&d.task, cx) else { continue };
             let Some(view) = self.session(id).map(|s| s.view.clone()) else { continue };
-            if view.read(cx).agent_state() == AgentState::Working {
+            if view.read(cx).agent_state() == AgentState::Working || !view.read(cx).runs_claude() {
                 keep.push(d);
                 continue;
             }
@@ -314,7 +314,62 @@ impl TerpApp {
         if let Some(found) = all.iter().find(|t| t.id == task).and_then(|t| crate::tasks::handoff_link::doc_for(t, &docs)) {
             crate::workstart::set_handoff_mode(&found.name, form);
         }
-        self.forms.deliveries.push(Delivery { task, line: if form { TO_FORM } else { TO_PROMPT }.into(), seq: None });
+        let line = if form { TO_FORM } else { TO_PROMPT }.replace("{task}", &task);
+        self.forms.deliveries.push(Delivery { task, line, seq: None });
+        cx.notify();
+    }
+
+    /// 端末の右クリックのメニューに出す、進め方の切り替え。claude の会話にだけ出す。
+    pub(crate) fn mode_menu_item(&self, id: u64, cx: &gpui::App) -> Option<crate::overlay::MenuItem> {
+        if !cx.global::<crate::appearance::Appearance>().config.form_workflow {
+            return None;
+        }
+        let view = self.session(id)?.view.read(cx);
+        match view.jarvis_task.clone() {
+            Some(task) => {
+                let form = self.forms.modes.get(&task).copied().unwrap_or(true);
+                let label = if form { "プロンプトで進める" } else { "フォームで進める" };
+                Some(crate::overlay::MenuItem::new(label, crate::overlay::action(move |app, _, cx| app.toggle_form_mode(task.clone(), cx))))
+            }
+            None if view.runs_claude() => Some(crate::overlay::MenuItem::new(
+                "フォームで進める…",
+                crate::overlay::action(move |app, window, cx| {
+                    app.open_kanban_for(Some(id), window, cx);
+                    app.focus_kanban(window, cx);
+                }),
+            )),
+            None => None,
+        }
+    }
+
+    /// 既にある会話をタスクに結び付け、フォームで進める指示を会話へ送る。
+    pub(crate) fn link_session(&mut self, session: u64, task: crate::tasks::store::Task, _window: &mut Window, cx: &mut Context<Self>) {
+        self.work.kanban = None;
+        if let Some(other) = self.task_session(&task.id, cx)
+            && other != session
+        {
+            self.show_toast(format!("「{}」は別の会話で進めています。その会話で切り替えてください", task.title), cx);
+            cx.notify();
+            return;
+        }
+        let Some(task) = self.approve_if_proposed(task, cx) else { return };
+        let Some(s) = self.session(session) else { return };
+        let (view, workspace) = (s.view.clone(), s.workspace.clone());
+        let place = view.read(cx).cwd();
+        view.update(cx, |v, _| {
+            v.jarvis_task = Some(task.id.clone());
+            v.save_meta(&workspace);
+        });
+        let docs = crate::handoff::scan(&crate::handoff::root(), false);
+        let handoff = crate::tasks::handoff_link::doc_for(&task, &docs).map(|f| f.name.clone());
+        if let Some(name) = &handoff {
+            crate::workstart::set_handoff_mode(name, true);
+        }
+        self.forms.modes.insert(task.id.clone(), true);
+        let info = crate::workstart::StartInfo { task: &task, handoff, place, reasons: Vec::new(), extras: Vec::new(), form: true };
+        let line = crate::workstart::start_prompt(&info, &crate::prompts::system("work-link-form", crate::workstart::LINK_FORM_PROMPT));
+        self.forms.deliveries.push(Delivery { task: task.id.clone(), line, seq: None });
+        self.show_toast(format!("「{}」に結び付けました。AI の手番が空いたらフォームで進める指示を送ります", task.title), cx);
         cx.notify();
     }
 

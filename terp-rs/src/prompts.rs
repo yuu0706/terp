@@ -12,6 +12,7 @@ pub fn builtins() -> Vec<(&'static str, &'static str)> {
         ("self-edit", crate::selfedit::SELF_EDIT_PROMPT),
         ("work-start-form", crate::workstart::START_FORM_PROMPT),
         ("work-start-prompt", crate::workstart::START_PROMPT_PROMPT),
+        ("work-link-form", crate::workstart::LINK_FORM_PROMPT),
         ("work-repos", crate::workrepos::GUESS_PROMPT),
     ]
 }

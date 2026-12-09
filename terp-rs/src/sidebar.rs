@@ -755,6 +755,9 @@ impl TerpApp {
         if config.ai_assist && config.ai_name_terminal {
             items.push(MenuItem::new("AI で名前を付ける", action(move |app, _, cx| app.name_with_ai(id, cx))));
         }
+        if let Some(item) = self.mode_menu_item(id, cx) {
+            items.push(item);
+        }
         let current = self.session(id).map(|s| s.workspace.clone()).unwrap_or_default();
         if self.projects.workspaces.len() > 1 {
             items.push(MenuItem::separator());
