@@ -16,6 +16,9 @@ pub struct Usage {
     pub context: Option<(u64, u64)>,
     pub five_hour: Option<Limit>,
     pub week: Option<Limit>,
+    // 最後の返答のモデルと推論の強さ（effort）
+    pub model: Option<String>,
+    pub effort: Option<String>,
 }
 
 /// 会話の記録を読み足しながら、使用量の手がかりを拾う
@@ -29,6 +32,8 @@ pub struct Tracker {
     window: Option<u64>,
     five_hour: Option<Limit>,
     week: Option<Limit>,
+    model: Option<String>,
+    effort: Option<String>,
 }
 
 impl Tracker {
@@ -36,12 +41,29 @@ impl Tracker {
         match row.get("type").and_then(Value::as_str) {
             // claude: 返答ごとの使用量。読み込んだ量（キャッシュを含む）と書いた量の和が、次の文脈の量になる
             Some("assistant") if row.get("isSidechain").and_then(Value::as_bool) != Some(true) => {
+                // CLI が自分で書く返答（エラーの知らせなど）は "<synthetic>" で、モデルではない
+                if let Some(m) = row.pointer("/message/model").and_then(Value::as_str).filter(|m| !m.starts_with('<')) {
+                    self.model = Some(m.to_string());
+                }
+                if let Some(e) = row.get("effort").and_then(Value::as_str) {
+                    self.effort = Some(e.to_string());
+                }
                 let Some(u) = row.pointer("/message/usage") else { return };
                 let n = |k: &str| u.get(k).and_then(Value::as_u64).unwrap_or(0);
                 let used = n("input_tokens") + n("cache_creation_input_tokens") + n("cache_read_input_tokens") + n("output_tokens");
                 if used > 0 {
                     self.last = Some(used);
                     self.max = self.max.max(used);
+                }
+            }
+            // codex: 手番ごとの設定にモデルと推論の強さが入る
+            Some("turn_context") => {
+                let p = &row["payload"];
+                if let Some(m) = p.get("model").and_then(Value::as_str) {
+                    self.model = Some(m.to_string());
+                }
+                if let Some(e) = p.get("effort").and_then(Value::as_str) {
+                    self.effort = Some(e.to_string());
                 }
             }
             // codex: token_count に、直前の使用量・文脈の大きさ・利用の枠が入る
@@ -73,6 +95,11 @@ impl Tracker {
         let used = self.last?;
         let window = self.window.unwrap_or(if one_million || self.max > 200_000 { 1_000_000 } else { 200_000 });
         Some((used, window))
+    }
+
+    /// 最後の返答のモデルと推論の強さ
+    pub fn model(&self) -> (Option<String>, Option<String>) {
+        (self.model.clone(), self.effort.clone())
     }
 
     pub fn limits(&self) -> (Option<Limit>, Option<Limit>) {
@@ -202,5 +229,17 @@ mod tests {
         assert_eq!(c.context(false), Some((167782, 475000)));
         assert_eq!(c.limits().0.map(|l| l.percent), Some(19.0));
         assert_eq!(c.limits().1.map(|l| l.percent), Some(21.0));
+    }
+
+    #[test]
+    fn 記録から最後の返答のモデルと推論の強さを読む() {
+        let mut t = Tracker::default();
+        t.observe(&json!({"type": "assistant", "effort": "high", "message": {"model": "claude-opus-5-5"}}));
+        t.observe(&json!({"type": "assistant", "effort": "medium", "message": {"model": "<synthetic>"}}));
+        t.observe(&json!({"type": "assistant", "isSidechain": true, "effort": "low", "message": {"model": "claude-haiku-5-5"}}));
+        assert_eq!(t.model(), (Some("claude-opus-5-5".into()), Some("medium".into())));
+        let mut c = Tracker::default();
+        c.observe(&json!({"type": "turn_context", "payload": {"model": "gpt-6.1-sol", "effort": "high"}}));
+        assert_eq!(c.model(), (Some("gpt-6.1-sol".into()), Some("high".into())));
     }
 }

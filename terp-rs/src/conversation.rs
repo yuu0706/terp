@@ -412,7 +412,8 @@ impl ConversationView {
             five = crate::usage::with_resets(five, file_five);
             week = crate::usage::with_resets(week, file_week);
         }
-        crate::usage::Usage { context: self.log.usage.context(self.one_million), five_hour: five, week }
+        let (model, effort) = self.log.usage.model();
+        crate::usage::Usage { context: self.log.usage.context(self.one_million), five_hour: five, week, model, effort }
     }
 
     // 候補を読む。スキルを足しても拾えるように、/ を打ち始めるたびに読み直す
@@ -675,7 +676,16 @@ impl Render for ConversationView {
             .text_size(px(base * 0.86))
             .child(div().flex_1().min_w_0().overflow_hidden().text_ellipsis().whitespace_nowrap().text_color(muted).child(
                 // 考え中は入力欄の上の帯に出すため、ここには繰り返さない
-                [program, if working { String::new() } else { state.clone() }].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" · "),
+                [
+                    program,
+                    usage.model.clone().map(|m| m.strip_prefix("claude-").map(str::to_string).unwrap_or(m)).unwrap_or_default(),
+                    usage.effort.clone().map(|e| format!("effort {e}")).unwrap_or_default(),
+                    if working { String::new() } else { state.clone() },
+                ]
+                .into_iter()
+                .filter(|s| !s.is_empty())
+                .collect::<Vec<_>>()
+                .join(" · "),
             ))
             .child(
                 div()
