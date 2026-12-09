@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
 pub const STATUSES: [&str; 3] = ["作業中", "待ち", "完了"];
+pub const MODES: [&str; 2] = ["form", "prompt"];
 pub const ARCHIVE: &str = "archive";
 const EXT: &str = "json";
 
@@ -45,6 +46,9 @@ pub struct Doc {
     /// つながる Jarvis のタスクの番号（課題キーの無いタスクをつなぐとき）
     pub tasks: Vec<u64>,
     pub status: String,
+    /// 作業の進め方。form（フォーム）か prompt（プロンプト）。空はフォームとみなす
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub mode: String,
     pub created: String,
     pub updated: String,
     /// 目標（1行）
@@ -78,6 +82,7 @@ impl Default for Doc {
             branches: Vec::new(),
             tasks: Vec::new(),
             status: STATUSES[0].into(),
+            mode: String::new(),
             created: String::new(),
             updated: String::new(),
             goal: String::new(),

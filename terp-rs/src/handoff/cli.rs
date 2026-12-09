@@ -16,7 +16,7 @@ const HELP: &str = "引き継ぎ資料の一覧・作成・読み書き・保管
   new --project <案件> --task <作業> --title <題名> [--group <まとまり>] [--key <課題キー>]… [--repo <リポジトリ>]… [--branch <ブランチ>]… [--jarvis <タスク番号>]… [--new-project] [--new-group]
       資料を作成します。ファイル名には開始日が付きます。--repo を省くと、今いるリポジトリを入れます。
   set <名前> <項目> <値>
-      1つの値を書き換えます。項目: title・goal・status（作業中・待ち・完了）・keys・repos・branches・tasks（並びはカンマ区切り）
+      1つの値を書き換えます。項目: title・goal・status（作業中・待ち・完了）・mode（form・prompt）・keys・repos・branches・tasks（並びはカンマ区切り）
   add <名前> <項目> <文> [--title <見出し>]
       並びに1件足します。項目: sources（正本）・decisions（決定事項と理由）・rejected（退けた案と理由）・remaining（残りの作業）・waiting（止めている条件）・touched（触った場所）・notes（この作業に限る指摘）・related（関連の資料）・log（経緯。--title で見出し）
   done <名前> <番号> …
@@ -212,6 +212,9 @@ fn numbered(out: &mut String, items: &[String]) {
 pub fn render(name: &str, d: &Doc) -> String {
     let mut out = format!("# {}\n\n", d.title);
     out.push_str(&format!("- 名前: {name}\n- 状態: {}\n- 作成: {}　更新: {}\n", d.status, d.created, d.updated));
+    if !d.mode.is_empty() {
+        out.push_str(&format!("- 進め方: {}\n", if d.mode == "prompt" { "プロンプト" } else { "フォーム" }));
+    }
     let line = |label: &str, v: &[String]| if v.is_empty() { String::new() } else { format!("- {label}: {}\n", v.join("、")) };
     out.push_str(&line("課題キー", &d.keys));
     out.push_str(&line("Jarvis のタスク", &d.tasks.iter().map(|n| format!("#{n}")).collect::<Vec<_>>()));
@@ -394,6 +397,12 @@ fn set(root: &Path, a: &Args, out: &mut String) -> Result<(), String> {
                     return Err(format!("状態は {} のどれかで指定してください: {value}", STATUSES.join("・")));
                 }
                 d.status = value;
+            }
+            "mode" => {
+                if !MODES.contains(&value.as_str()) {
+                    return Err(format!("進め方は {} のどちらかで指定してください: {value}", MODES.join("・")));
+                }
+                d.mode = value;
             }
             "tasks" => {
                 d.tasks = split_list(&value)
@@ -592,6 +601,9 @@ mod tests {
         call(&root, &["set", "proj-a/t", "goal", "目標の文"]).unwrap();
         assert!(call(&root, &["set", "proj-a/t", "status", "終わり"]).unwrap_err().contains("作業中・待ち・完了"));
         call(&root, &["set", "proj-a/t", "status", "待ち"]).unwrap();
+        assert!(call(&root, &["set", "proj-a/t", "mode", "chat"]).unwrap_err().contains("form・prompt"));
+        call(&root, &["set", "proj-a/t", "mode", "prompt"]).unwrap();
+        assert_eq!(only_doc(&root).mode, "prompt");
         call(&root, &["add", "proj-a/t", "remaining", "一つ目"]).unwrap();
         call(&root, &["add", "proj-a/t", "remaining", "二つ目"]).unwrap();
         call(&root, &["add", "proj-a/t", "decisions", "決めたこと"]).unwrap();
