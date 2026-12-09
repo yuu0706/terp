@@ -88,6 +88,44 @@ pub fn task_dir(root: &Path, task: &str) -> PathBuf {
     root.join(task)
 }
 
+/// AI から Jarvis へのタスクの直しの頼み（件名・完了の候補）。命令が書き、Jarvis が見回りで読んで消す。
+/// タスクの状態は Jarvis が持つファイルにあり、命令から直接書くと Jarvis の書き込みとぶつかるため、頼みの形で渡す
+#[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TaskRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub done: bool,
+}
+
+fn request_path(root: &Path, task: &str) -> PathBuf {
+    task_dir(root, task).join("task-request.json")
+}
+
+/// 頼みを足す。前の頼みが読まれていなければ、重ねて書く（件名は新しいものにする）。
+pub fn put_task_request(root: &Path, task: &str, title: Option<String>, done: bool) -> Result<(), String> {
+    check_task(task)?;
+    let path = request_path(root, task);
+    let mut req: TaskRequest = read_json(&path).unwrap_or_default();
+    if let Some(t) = title {
+        let t = t.replace(['\n', '\r'], " ").trim().to_string();
+        if t.is_empty() {
+            return Err("件名が空です".into());
+        }
+        req.title = Some(t);
+    }
+    req.done |= done;
+    write_json(&path, &req)
+}
+
+/// 頼みを読んで消す。
+pub fn take_task_request(root: &Path, task: &str) -> Option<TaskRequest> {
+    let path = request_path(root, task);
+    let req: TaskRequest = read_json(&path).ok()?;
+    let _ = std::fs::remove_file(&path);
+    Some(req)
+}
+
 fn form_path(dir: &Path, seq: u32) -> PathBuf {
     dir.join(format!("{seq:03}{FORM_EXT}"))
 }

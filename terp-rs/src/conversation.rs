@@ -23,7 +23,12 @@ pub enum ConversationEvent {
     // 端末の表示に固定する（利用者が選んだとき）
     ShowTerminal,
     OpenLink(crate::links::Target, PathBuf, bool),
+    // タスクの無い新しい claude の会話の最初の依頼。Jarvis がタスクを作り、フォームで進める指示を添えて送る
+    FirstRequest(String),
 }
+
+/// 自動で作ったタスクの指示と、利用者の依頼の境目。読み物には境目の後ろ（依頼）だけを出す
+pub const REQUEST_MARK: &str = "\n―――― 依頼 ――――\n";
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum FormKey {
@@ -57,6 +62,8 @@ pub struct ConversationView {
     // 考え中の印の濃淡（見回りごとに替える）
     pulse: bool,
     pulse_at: std::time::Instant,
+    // この画面から一度でも送ったか（最初の依頼を見分ける）
+    first_sent: bool,
     // CLI が出している選択肢（許可の確認など）。会話の画面の中に出して選ばせる
     menu: Option<Menu>,
     // 選択肢が消えた時刻。消えた直後の ↑↓ は、選択肢を動かしていた手の続きなので、入力欄の履歴をたどらない
@@ -156,6 +163,7 @@ impl ConversationView {
             shown_state: None,
             pulse: true,
             pulse_at: std::time::Instant::now(),
+            first_sent: false,
             menu: None,
             menu_closed_at: None,
             mode: None,
@@ -314,8 +322,13 @@ impl ConversationView {
                 })
                 .detach();
             }
+            None if self.first_request(&text, cx) => {
+                self.first_sent = true;
+                cx.emit(ConversationEvent::FirstRequest(text.clone()));
+            }
             None => self.terminal.update(cx, |t, cx| t.submit_line(&text, cx)),
         }
+        self.first_sent = true;
         // / のコマンドの後は、会話が替わったか（/clear・/resume など）を急いで確かめる。
         // 会話を替えるコマンドだけに絞る案は、スキルや自作のコマンドの中で替わるものを漏らすため採らない。急ぐのは 20 秒だけである
         if text.starts_with('/') {
@@ -330,6 +343,19 @@ impl ConversationView {
         self.sent_at = None;
         self.input.update(cx, |i, cx| i.set_text("", cx));
         self.editor.update(cx, |e, cx| e.set_markdown_follow(cx));
+    }
+
+    /// タスクの無い、新しく始めた claude の会話の最初の依頼か。続きから開いた会話（記録に発言がある）と、
+    /// / のコマンドは除く。端末の画面に直接打った依頼は、ここを通らないため切り替わらない
+    fn first_request(&self, text: &str, cx: &gpui::App) -> bool {
+        let t = self.terminal.read(cx);
+        !self.first_sent
+            && !text.trim().is_empty()
+            && !text.starts_with('/')
+            && t.runs_claude()
+            && t.jarvis_task.is_none()
+            && cx.global::<Appearance>().config.form_workflow
+            && !self.log.rows.iter().any(|r| r.get("type").and_then(Value::as_str) == Some("user"))
     }
 
     // 順番待ちの文を入力欄に戻せるか。claude が考え中で、送った文がまだ記録に載っていないとき。
@@ -1179,6 +1205,7 @@ impl crate::app::TerpApp {
                 let subscription = cx.subscribe_in(&conv, window, move |app, _, event: &ConversationEvent, window, cx| match event {
                     ConversationEvent::ShowTerminal => app.set_conversation_off(id, true, window, cx),
                     ConversationEvent::OpenLink(target, base, alternate) => app.open_link_target(target.clone(), base, None, *alternate, window, cx),
+                    ConversationEvent::FirstRequest(text) => app.start_auto_form(id, text, cx),
                 });
                 // 端末と同じく、会話の画面に入力が移ったら、その枠とタブを選ぶ
                 let mut subs = vec![subscription];
@@ -1514,6 +1541,8 @@ pub fn to_markdown(rows: &[Value], kind: Kind, cut: bool) -> String {
 
 fn claude_user_text(doc: &mut Doc, text: &str, time: &str) {
     let text = text.trim();
+    // Jarvis が自動で作ったタスクの指示を添えた依頼は、依頼だけを出す
+    let text = text.split_once(REQUEST_MARK.trim()).map(|(_, request)| request.trim()).unwrap_or(text);
     // 利用者が打っていない差し込み（指示・ブラウザの手引き）は出さない
     if text.is_empty() || ["<system-reminder>", "<local-command-caveat>", "<browser_instruction>"].iter().any(|t| text.starts_with(t)) {
         return;
@@ -2134,5 +2163,14 @@ mod probe {
         let text = super::to_markdown(&log.rows, kind, false);
         eprintln!("rows={} chars={} elapsed={:?}", log.rows.len(), text.chars().count(), t.elapsed());
         print!("{text}");
+    }
+
+    #[test]
+    fn 自動で作ったタスクの指示を添えた依頼は_依頼だけを出す() {
+        let text = crate::workstart::auto_form_prompt(crate::workstart::AUTO_FORM_PROMPT, "t90", "90", std::path::Path::new("/w"), "色を直して");
+        let rows = vec![serde_json::json!({"type": "user", "timestamp": "2026-12-09T07:00:00Z", "message": {"role": "user", "content": text}})];
+        let md = super::to_markdown(&rows, crate::transcript::Kind::Claude, false);
+        assert!(md.contains("色を直して"));
+        assert!(!md.contains("Skill jarvis-form"));
     }
 }

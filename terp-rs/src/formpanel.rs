@@ -267,6 +267,14 @@ impl TerpApp {
             self.refresh_form_modes(&tasks.iter().map(|(t, _)| t.clone()).collect::<Vec<_>>());
         }
         let root = forms::root();
+        // AI からの頼み（件名・完了の候補）を当てる
+        for (task, _) in &tasks {
+            if let Some(req) = forms::take_task_request(&root, task)
+                && self.board.service.apply_request(task, req.title.as_deref(), req.done)
+            {
+                cx.notify();
+            }
+        }
         for (task, session) in &tasks {
             match forms::pending(&root, task) {
                 Some(entry) => {
@@ -525,6 +533,34 @@ impl TerpApp {
             )),
             None => None,
         }
+    }
+
+    /// タスクの無い新しい claude の会話の最初の依頼。タスクを作って会話を結び付け、依頼にフォームで進める指示を添えて送る。
+    /// タスクを作れなければ、依頼をそのまま送る（依頼を落とさない）
+    pub(crate) fn start_auto_form(&mut self, session: u64, request: &str, cx: &mut Context<Self>) {
+        let Some(s) = self.session(session) else { return };
+        let (view, workspace) = (s.view.clone(), s.workspace.clone());
+        let place = view.read(cx).cwd();
+        let title: String = request.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("会話の依頼").chars().take(40).collect();
+        let task = match self.board.service.add_session_task(&title, &place.display().to_string()) {
+            Ok(task) => task,
+            Err(e) => {
+                view.update(cx, |v, cx| v.submit_line(request, cx));
+                self.show_toast(format!("タスクを作れないため、プロンプトで進めます: {e:?}"), cx);
+                return;
+            }
+        };
+        view.update(cx, |v, _| {
+            v.jarvis_task = Some(task.id.clone());
+            v.save_meta(&workspace);
+        });
+        self.forms.modes.insert(task.id.clone(), true);
+        let number = crate::tasks::handoff_link::number(&task).map(|n| n.to_string()).unwrap_or_else(|| task.id.clone());
+        let template = crate::prompts::system("work-auto-form", crate::workstart::AUTO_FORM_PROMPT);
+        let line = crate::workstart::auto_form_prompt(&template, &task.id, &number, &place, request);
+        view.update(cx, |v, cx| v.submit_line(&line, cx));
+        self.show_toast(format!("タスク {} を作り、フォームで進めます", task.id), cx);
+        cx.notify();
     }
 
     /// 既にある会話をタスクに結び付け、フォームで進める指示を会話へ送る。

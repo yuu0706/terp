@@ -17,6 +17,10 @@ const HELP: &str = "AI が利用者に判断を求めるフォームを書き出
       回答を待っているフォームを取り下げます。方針の訂正で問いが要らなくなったときに使います。
   answer <連番> [--task <タスク番号>] [--file <JSON>]
       回答の JSON を書きます（画面を使えないときの代わり）。
+  title <件名> [--task <タスク番号>]
+      Jarvis が会話から作ったタスクに、依頼の内容を表す件名を付けます。
+  done [--task <タスク番号>]
+      タスクを完了の候補にします。調べて答えるだけの依頼に答え終えたときに使います。
 
 <タスク番号> を省くと、環境変数 JARVIS_TASK を使います。
 置き場所は ~/.local/state/jarvis/forms/<タスク番号>/ です（JARVIS_STATE_HOME で差し替えられます）。
@@ -113,6 +117,19 @@ pub fn run_in(root: &Path, args: &[String], env: Option<String>, stdin: &mut dyn
             out.push_str(&format!("フォーム {seq:03} を置きました（タスク {task}）。手番を終えて、回答の知らせを待ってください。\n"));
             Ok(())
         }
+        "title" => {
+            let task = a.task(env)?;
+            let title = a.positional.join(" ");
+            put_task_request(root, &task, Some(title.clone()), false)?;
+            out.push_str(&format!("タスク {task} の件名を「{}」にするよう Jarvis に頼みました。\n", title.trim()));
+            Ok(())
+        }
+        "done" => {
+            let task = a.task(env)?;
+            put_task_request(root, &task, None, true)?;
+            out.push_str(&format!("タスク {task} を完了の候補にするよう Jarvis に頼みました。\n"));
+            Ok(())
+        }
         "show" => {
             let task = a.task(env)?;
             let list = entries(root, &task);
@@ -200,5 +217,15 @@ mod tests {
         let root = crate::tasks::inbox::tests::temp_dir("forms-cli-bad");
         assert!(call(&root, &["new"], Some("t1"), "{").unwrap_err().contains("JSON が読めません"));
         assert!(call(&root, &["show", "--all"], Some("t1"), "").unwrap_err().contains("知らない指定"));
+    }
+
+    #[test]
+    fn 件名と完了の候補の頼みを置き_jarvis_が読むと消える() {
+        let root = crate::tasks::inbox::tests::temp_dir("forms-cli-request");
+        assert!(call(&root, &["title", "画面の", "色を直す"], Some("t5"), "").unwrap().contains("「画面の 色を直す」"));
+        call(&root, &["done"], Some("t5"), "").unwrap();
+        assert_eq!(take_task_request(&root, "t5"), Some(TaskRequest { title: Some("画面の 色を直す".into()), done: true }));
+        assert_eq!(take_task_request(&root, "t5"), None);
+        assert!(call(&root, &["title"], Some("t5"), "").unwrap_err().contains("件名が空"));
     }
 }

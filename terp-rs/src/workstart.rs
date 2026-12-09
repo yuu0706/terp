@@ -30,6 +30,19 @@ pub const LINK_FORM_PROMPT: &str = "この会話を Jarvis のタスク {task}�
 引き継ぎ資料: {handoff}
 これまでの会話を踏まえ、次に判断が要ることをフォームで出してください。判断が要らなければ、作業を進めてください。";
 
+pub const AUTO_FORM_PROMPT: &str = "Jarvis が、この会話の依頼をタスク {task} として作りました。Skill jarvis-form を読み、フォームで進めます。
+この会話には環境変数 JARVIS_TASK が無いため、form の命令には必ず --task {task} を付けてください。
+1. 下の依頼を読み、作業の内容を表す短い件名を form title --task {task} <件名> で付けてください。
+2. 調べて答えるだけの質問なら、フォームを出さずに会話の文で答え、form done --task {task} でタスクを完了の候補にしてください。
+3. 作業が要る依頼なら、調べてから start のフォームを出してください。方針が決まったら handoff new で --jarvis {number} を付けて引き継ぎ資料を作り、handoff set <名前> mode form を書いてください。
+作業の場所: {place}";
+
+/// 自動で作ったタスクの指示文と、利用者の依頼をつなぐ。依頼は境目の後ろに置き、読み物には依頼だけを出す
+pub fn auto_form_prompt(template: &str, task: &str, number: &str, place: &std::path::Path, request: &str) -> String {
+    let head = template.replace("{task}", task).replace("{number}", number).replace("{place}", &place.display().to_string());
+    format!("{head}{}{request}", crate::conversation::REQUEST_MARK)
+}
+
 pub const START_PROMPT_PROMPT: &str = "Jarvis のタスク {task}「{title}」の作業を始めてください。進め方はプロンプトです。会話の文で進めます。
 元のリンク: {links}
 引き継ぎ資料: {handoff}
@@ -537,5 +550,14 @@ mod tests {
         assert!(!link.contains('\n') && link.contains("--task t42"), "既にある会話には環境変数が無いため、番号を指示に書く");
         let line = launch_line("env JARVIS_TASK=t42 claude", &[PathBuf::from("/w/it's")], "a'b");
         assert_eq!(line, "env JARVIS_TASK=t42 claude --add-dir '/w/it'\\''s' 'a'\\''b'");
+    }
+
+    #[test]
+    fn 自動で作ったタスクの指示の後ろに依頼を置く() {
+        let line = auto_form_prompt(AUTO_FORM_PROMPT, "t90", "90", std::path::Path::new("/w/app"), "色を直して");
+        assert!(line.starts_with("Jarvis が、この会話の依頼をタスク t90 として作りました。"));
+        assert!(line.contains("form title --task t90"));
+        assert!(line.contains("--jarvis 90"));
+        assert!(line.ends_with(&format!("{}色を直して", crate::conversation::REQUEST_MARK)));
     }
 }

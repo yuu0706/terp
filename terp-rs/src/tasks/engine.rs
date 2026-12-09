@@ -107,6 +107,36 @@ struct NewTask<'a> {
     seen_ts: Option<String>,
 }
 
+/// 会話の画面から始めた依頼のタスク。件名を後から AI が付け直すため、件名から作らない鍵（session:番号）にする。
+/// 手動のタスク（manual.md）は件名が鍵で、件名を変えると別のタスクになるため使わない
+pub const SESSION_REASON: &str = "会話の画面から始めた依頼";
+
+pub fn add_session(state: &mut State, title: &str, place: &str, now: &str) -> String {
+    let key = format!("session:{}", state.next_id);
+    let source = Source { kind: "session".into(), reference: Some(place.to_string()), url: None, app_url: None };
+    let new = NewTask { key: &key, title: title.to_string(), sources: vec![source], reason: SESSION_REASON, decided_by: "rule", due: None, initial: ACTIVE, seen_ts: None };
+    add_task(state, new, now);
+    state.tasks.last().map(|t| t.id.clone()).unwrap_or_default()
+}
+
+/// AI からの頼みを当てる。件名は会話から作ったタスクだけ変える。完了の候補は進めているタスクだけ。
+pub fn apply_request(state: &mut State, task_id: &str, title: Option<&str>, done: bool, now: &str) -> bool {
+    let Some(task) = state.tasks.iter_mut().find(|t| t.id == task_id) else { return false };
+    let mut changed = false;
+    if let Some(title) = title.filter(|_| task.key.starts_with("session:"))
+        && task.title != title
+    {
+        task.title = title.to_string();
+        task.updated_at = now.into();
+        changed = true;
+    }
+    if done && task.state == ACTIVE {
+        set_state(task, DONE_SUGGESTED, "AI が答え終えた", now);
+        changed = true;
+    }
+    changed
+}
+
 fn add_task(state: &mut State, new: NewTask, now: &str) {
     state.tasks.push(Task {
         id: format!("t{}", state.next_id),
@@ -1250,5 +1280,21 @@ mod tests {
         assert_eq!(only(&state).state, DONE_SUGGESTED);
         apply_manual(&mut state, &rules::parse_manual("- [x] 契約書の確認\n"), NOW);
         assert_eq!(state.tasks.len(), 1);
+    }
+
+    #[test]
+    fn 会話から作ったタスクだけ件名を変え_進めているタスクを完了の候補にする() {
+        let mut state = State::default();
+        let id = add_session(&mut state, "これ直して", "/w/app", NOW);
+        assert_eq!((state.tasks[0].state.as_str(), state.tasks[0].key.starts_with("session:")), (ACTIVE, true));
+        assert!(apply_request(&mut state, &id, Some("画面の色を直す"), false, NOW));
+        assert_eq!(state.tasks[0].title, "画面の色を直す");
+        assert!(apply_request(&mut state, &id, None, true, NOW));
+        assert_eq!(state.tasks[0].state, DONE_SUGGESTED);
+        // 手動のタスクは件名が鍵のため、件名を変えない
+        apply_manual(&mut state, &rules::parse_manual("- [ ] 契約書の確認\n"), NOW);
+        let manual = state.tasks[1].id.clone();
+        assert!(!apply_request(&mut state, &manual, Some("別の件名"), false, NOW));
+        assert_eq!(state.tasks[1].title, "契約書の確認");
     }
 }

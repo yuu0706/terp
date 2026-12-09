@@ -349,6 +349,38 @@ impl Service {
         task.ok_or_else(|| ServiceError::Store("足したタスクが見つかりません".into()))
     }
 
+    /// 会話の画面から始めた依頼のタスクを作る。place は作業の場所。
+    pub fn add_session_task(&self, title: &str, place: &str) -> Result<Task, ServiceError> {
+        let title = title.replace(['\n', '\r'], " ").trim().to_string();
+        let mut guard = self.inner.lock().unwrap();
+        let inner = &mut *guard;
+        if inner.status.read_only.is_some() {
+            return Err(ServiceError::ReadOnly);
+        }
+        let Some(state) = inner.state.as_mut() else {
+            return Err(ServiceError::Store(inner.status.store_error.clone().unwrap_or_default()));
+        };
+        let id = engine::add_session(state, &title, place, &now_iso());
+        let task = state.tasks.iter().find(|t| t.id == id).cloned();
+        self.save(inner);
+        task.ok_or_else(|| ServiceError::Store("作ったタスクが見つかりません".into()))
+    }
+
+    /// AI からの頼み（件名・完了の候補）を当てる。変わったら true。
+    pub fn apply_request(&self, task_id: &str, title: Option<&str>, done: bool) -> bool {
+        let mut guard = self.inner.lock().unwrap();
+        let inner = &mut *guard;
+        if inner.status.read_only.is_some() {
+            return false;
+        }
+        let Some(state) = inner.state.as_mut() else { return false };
+        let changed = engine::apply_request(state, task_id, title, done, &now_iso());
+        if changed {
+            self.save(inner);
+        }
+        changed
+    }
+
     /// 指定した状態のタスク。カンバンに並べるのに使う。
     pub fn tasks_in(&self, states: &[&str]) -> Vec<Task> {
         let inner = self.inner.lock().unwrap();
