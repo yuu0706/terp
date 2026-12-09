@@ -13,6 +13,8 @@ const HELP: &str = "AI が利用者に判断を求めるフォームを書き出
       フォームと回答を表示します。連番を省くと最新のものを表示します。
   list [--task <タスク番号>]
       フォームの一覧と、回答の有無を表示します。
+  withdraw [--task <タスク番号>]
+      回答を待っているフォームを取り下げます。方針の訂正で問いが要らなくなったときに使います。
   answer <連番> [--task <タスク番号>] [--file <JSON>]
       回答の JSON を書きます（画面を使えないときの代わり）。
 
@@ -126,11 +128,18 @@ pub fn run_in(root: &Path, args: &[String], env: Option<String>, stdin: &mut dyn
             }
             for e in list {
                 let state = match &e.answer {
+                    Some(a) if a.withdrawn => format!("取り下げ {}", a.submitted_at),
                     Some(a) => format!("回答 {}", a.submitted_at),
                     None => "回答待ち".into(),
                 };
                 out.push_str(&format!("{:03}  {}  {}  {}\n", e.seq, e.form.kind, state, e.form.title));
             }
+            Ok(())
+        }
+        "withdraw" => {
+            let task = a.task(env)?;
+            let seq = withdraw(root, &task, now)?;
+            out.push_str(&format!("フォーム {seq:03} を取り下げました。\n"));
             Ok(())
         }
         "answer" => {

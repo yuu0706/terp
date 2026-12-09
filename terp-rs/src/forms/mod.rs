@@ -55,6 +55,9 @@ pub struct Answer {
     pub submitted_at: String,
     /// 回答を受け取った知らせを会話へ打ち込んだか。打ち込めなかった回答は、次に会話を始めるときに読ませる
     pub delivered: bool,
+    /// AI が取り下げたフォーム。画面には出さない
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub withdrawn: bool,
 }
 
 /// 置いてあるフォームの1件。
@@ -288,6 +291,15 @@ pub fn mark_delivered(root: &Path, task: &str, seq: u32) -> Result<(), String> {
     write_json(&path, &answer)
 }
 
+/// 回答を待っているフォームを取り下げる。方針の訂正で問いが要らなくなったときに使う。
+pub fn withdraw(root: &Path, task: &str, now: &str) -> Result<u32, String> {
+    check_task(task)?;
+    let Some(entry) = pending(root, task) else { return Err("回答を待っているフォームはありません".into()) };
+    let answer = Answer { submitted_at: now.to_string(), delivered: true, withdrawn: true, ..Default::default() };
+    write_json(&answer_path(&task_dir(root, task), entry.seq), &answer)?;
+    Ok(entry.seq)
+}
+
 /// 推しの答えをそのまま答えにした回答。画面の初期値に使う。
 pub fn recommended_answer(form: &Form) -> Answer {
     Answer { answers: form.questions.iter().map(|q| (q.id.clone(), q.recommended.clone())).collect(), ..Default::default() }
@@ -319,6 +331,7 @@ pub fn render(e: &Entry) -> String {
         out.push('\n');
     }
     match &e.answer {
+        Some(a) if a.withdrawn => out.push_str(&format!("取り下げ: {}\n", a.submitted_at)),
         Some(a) => {
             out.push_str(&format!("## 訂正・補足\n\n{}\n\n回答: {}\n", if a.correction.trim().is_empty() { "（なし）" } else { a.correction.trim() }, a.submitted_at));
         }
@@ -410,6 +423,17 @@ mod tests {
         mark_delivered(&root, "t2", 1).unwrap();
         assert!(entries(&root, "t2")[0].answer.as_ref().unwrap().delivered);
         assert!(render(&entries(&root, "t2")[0]).contains("（自分の答え）両方を少しずつ"));
+    }
+
+    #[test]
+    fn 取り下げたフォームは回答を受けず_次のフォームを置ける() {
+        let root = temp_root("withdraw");
+        assert!(withdraw(&root, "t3", "now").is_err());
+        put_form(&root, "t3", sample(), "now").unwrap();
+        assert_eq!(withdraw(&root, "t3", "now").unwrap(), 1);
+        assert!(put_answer(&root, "t3", 1, recommended_answer(&sample()), "now").unwrap_err().contains("回答済み"));
+        assert!(render(&entries(&root, "t3")[0]).contains("取り下げ"));
+        assert_eq!(put_form(&root, "t3", sample(), "now").unwrap(), 2);
     }
 
     #[test]
