@@ -12,6 +12,23 @@ use std::rc::Rc;
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 
+gpui::actions!(form_card, [CardUp, CardDown, CardEnter, CardSpace, CardTab, CardBackTab, CardEscape]);
+
+/// 札にフォーカスがある間のキー。札は会話の読み物（FileEditor）の中にあり、読み物の割り当て（↑↓・Enter・Tab）は
+/// キーを押した時の on_key_down より先に効くため、札の文脈の割り当てとして、読み物より深い所で受ける
+pub fn key_bindings() -> Vec<gpui::KeyBinding> {
+    let c = Some("FormCard");
+    vec![
+        gpui::KeyBinding::new("up", CardUp, c),
+        gpui::KeyBinding::new("down", CardDown, c),
+        gpui::KeyBinding::new("enter", CardEnter, c),
+        gpui::KeyBinding::new("space", CardSpace, c),
+        gpui::KeyBinding::new("tab", CardTab, c),
+        gpui::KeyBinding::new("shift-tab", CardBackTab, c),
+        gpui::KeyBinding::new("escape", CardEscape, c),
+    ]
+}
+
 /// 会話へ打ち込むのを待っている1行。
 struct Delivery {
     task: String,
@@ -199,27 +216,8 @@ impl FormCard {
         }
     }
 
-    /// 札そのものにフォーカスがある間のキー。札の中の書く欄にあるときは、その欄が受ける
-    fn on_key(&mut self, event: &gpui::KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
-        use crate::conversation::FormKey;
-        if !self.focus.is_focused(window) {
-            return;
-        }
-        let k = &event.keystroke;
-        if k.modifiers.platform || k.modifiers.control || k.modifiers.alt {
-            return;
-        }
-        let key = match k.key.as_str() {
-            "up" => Some(FormKey::Up),
-            "down" => Some(FormKey::Down),
-            "enter" => Some(FormKey::Enter),
-            "space" => Some(FormKey::Space),
-            "tab" if k.modifiers.shift => Some(FormKey::BackTab),
-            "tab" => Some(FormKey::Tab),
-            "escape" => None,
-            _ => return,
-        };
-        cx.stop_propagation();
+    /// 札そのものにフォーカスがある間のキー。None は Esc（会話の入力欄へ戻る）
+    fn key(&mut self, key: Option<crate::conversation::FormKey>, window: &mut Window, cx: &mut Context<Self>) {
         let session = self.session;
         let _ = self.app.update(cx, |a, cx| match key {
             Some(key) => a.form_key(session, key, window, cx),
@@ -234,7 +232,21 @@ impl gpui::Render for FormCard {
         let focused = self.focus.is_focused(window);
         let card = app.read(cx).render_form_card(self.session, &self.app, &self.pressed, &self.focus, focused, cx);
         match card {
-            Some(card) => div().track_focus(&self.focus).on_key_down(cx.listener(Self::on_key)).child(card).into_any_element(),
+            Some(card) => {
+                use crate::conversation::FormKey as K;
+                div()
+                    .key_context("FormCard")
+                    .track_focus(&self.focus)
+                    .on_action(cx.listener(|c, _: &CardUp, w, cx| c.key(Some(K::Up), w, cx)))
+                    .on_action(cx.listener(|c, _: &CardDown, w, cx| c.key(Some(K::Down), w, cx)))
+                    .on_action(cx.listener(|c, _: &CardEnter, w, cx| c.key(Some(K::Enter), w, cx)))
+                    .on_action(cx.listener(|c, _: &CardSpace, w, cx| c.key(Some(K::Space), w, cx)))
+                    .on_action(cx.listener(|c, _: &CardTab, w, cx| c.key(Some(K::Tab), w, cx)))
+                    .on_action(cx.listener(|c, _: &CardBackTab, w, cx| c.key(Some(K::BackTab), w, cx)))
+                    .on_action(cx.listener(|c, _: &CardEscape, w, cx| c.key(None, w, cx)))
+                    .child(card)
+                    .into_any_element()
+            }
             None => div().into_any_element(),
         }
     }
@@ -568,25 +580,11 @@ impl TerpApp {
         }
     }
 
-    /// 札を押したとき、札の会話の枠とタブを選ぶ。select は会話の入力欄へ入力を移すため、
-    /// 札の書く欄を押していたときは、その欄へ入力を戻す
-    /// 札の書く欄を押していたら true を返す。
-    fn select_from_card(&mut self, session: u64, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        let typing = self
-            .session(session)
-            .and_then(|s| s.view.read(cx).jarvis_task.clone())
-            .and_then(|task| self.forms.drafts.get(&task))
-            .and_then(|d| {
-                let inputs = d.others.values().chain(d.texts.values()).chain(std::iter::once(&d.correction)).chain(d.btw.as_ref().map(|(_, i)| i));
-                inputs.map(|i| gpui::Focusable::focus_handle(i.read(cx), cx)).find(|h| h.is_focused(window))
-            });
+    /// 札を押したとき、札の会話の枠とタブを選ぶ。
+    fn select_from_card(&mut self, session: u64, window: &mut Window, cx: &mut Context<Self>) {
         if self.active_id() != Some(session) {
             self.select(session, window, cx);
-            if let Some(handle) = &typing {
-                window.focus(handle, cx);
-            }
         }
-        typing.is_some()
     }
 
     /// 札の中の書く欄から、札そのものへ入力を戻し、続けて札のキーの操作をする。
@@ -709,16 +707,18 @@ impl TerpApp {
             .text_sm()
             .text_color(p.text)
             // 札の中で押したときは、会話の画面が入力を入力欄へ移さないようにする（札の入力欄に打てるように）
-            .on_mouse_down(gpui::MouseButton::Left, move |_, window, cx| {
-                flag.set(true);
-                cx.stop_propagation();
-                // 別の枠の札を押したときも、その枠とタブを選ぶ（会話の画面を押したときと同じ）
-                let typing = owner.update(cx, |a, cx| a.select_from_card(session, window, cx)).unwrap_or(false);
-                // 書く欄を押したときはその欄に打つ。それ以外を押したときは札そのものへ入力を移し、キーで操作できるようにする
-                if !typing {
-                    window.focus(&card_focus, cx);
+            // 子より先（capture）に札そのものへ入力を移す。書く欄を押したときは、その欄が後から自分へ移す。
+            // 子の後で決めると、前に書く欄へ入っていたときに、選択肢を押しても書く欄に入力が残る
+            .capture_any_mouse_down(move |e, window, cx| {
+                if e.button != gpui::MouseButton::Left {
+                    return;
                 }
-            });
+                flag.set(true);
+                // 別の枠の札を押したときも、その枠とタブを選ぶ（会話の画面を押したときと同じ）
+                let _ = owner.update(cx, |a, cx| a.select_from_card(session, window, cx));
+                window.focus(&card_focus, cx);
+            })
+            .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation());
         let title = format!("フォーム {:03}：{}", d.seq, d.form.title);
         if self.forms.closed.get(&task) == Some(&d.seq) {
             let t = task.clone();

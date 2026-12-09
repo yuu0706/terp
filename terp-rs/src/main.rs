@@ -190,6 +190,7 @@ pub fn bind_keys(cx: &mut App) {
     }
     bindings.extend(input::key_bindings());
     bindings.extend(editor::key_bindings());
+    bindings.extend(formpanel::key_bindings());
     cx.clear_key_bindings();
     cx.bind_keys(bindings);
     if bad {
