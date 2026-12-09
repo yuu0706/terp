@@ -52,8 +52,17 @@ fn parse(args: &[String]) -> Result<Args, String> {
 }
 
 impl Args {
+    /// タスクの番号。数字だけなら Jarvis の番号の形（t42）に直す。会話の JARVIS_TASK と違う番号は、別のタスクへの書き込みになるため止める。
     fn task(&self, env: Option<String>) -> Result<String, String> {
-        let task = self.task.clone().or(env).filter(|t| !t.is_empty()).ok_or("タスクの番号がありません。--task で指定するか、Jarvis から始めた会話で使ってください")?;
+        let norm = |t: &str| if !t.is_empty() && t.chars().all(|c| c.is_ascii_digit()) { format!("t{t}") } else { t.to_string() };
+        let env = env.filter(|t| !t.is_empty()).map(|t| norm(&t));
+        let given = self.task.as_deref().map(norm);
+        if let (Some(e), Some(g)) = (&env, &given)
+            && e != g
+        {
+            return Err(format!("この会話のタスクは {e} です。--task {g} は指定しないでください（--task を省くと {e} を使います）"));
+        }
+        let task = given.or(env).ok_or("タスクの番号がありません。--task で指定するか、Jarvis から始めた会話で使ってください")?;
         check_task(&task)?;
         Ok(task)
     }
@@ -176,6 +185,8 @@ mod tests {
         let root = crate::tasks::inbox::tests::temp_dir("forms-cli");
         assert!(call(&root, &["new"], None, FORM).unwrap_err().contains("タスクの番号がありません"));
         assert!(call(&root, &["new"], Some("t7"), FORM).unwrap().contains("フォーム 001"));
+        assert!(call(&root, &["list", "--task", "7"], None, "").unwrap().contains("回答待ち"), "数字だけの番号は t を付けて読む");
+        assert!(call(&root, &["list", "--task", "8"], Some("t7"), "").unwrap_err().contains("この会話のタスクは t7"));
         assert!(call(&root, &["new"], Some("t7"), FORM).unwrap_err().contains("回答を待っている"));
         assert!(call(&root, &["list"], Some("t7"), "").unwrap().contains("回答待ち"));
         call(&root, &["answer", "1", "--task", "t7"], None, r#"{"answers":{"ok":"いいえ"},"correction":"先に調べて"}"#).unwrap();
