@@ -177,9 +177,9 @@ impl FormCard {
         // 札にフォーカスがあるかで枠の色を変えるため、出入りのたびに描き直す
         let on_focus = cx.on_focus(&focus, window, |card: &mut FormCard, _, cx| card.redraw(cx));
         let on_blur = cx.on_blur(&focus, window, |card: &mut FormCard, _, cx| card.redraw(cx));
-        let mut card = Self { app: app.downgrade(), session, pressed, pending, editor: editor.downgrade(), focus, signature: 0, _subs: vec![observe, on_focus, on_blur] };
-        card.refresh(app, cx);
-        card
+        // ここで TerpApp を読まない。札は TerpApp の更新の途中（会話を作る所）で作るため、読むと二重の貸し出しで落ちる。
+        // 最初の連番は作った側が入れ、その後は observe で読む
+        Self { app: app.downgrade(), session, pressed, pending, editor: editor.downgrade(), focus, signature: 0, _subs: vec![observe, on_focus, on_blur] }
     }
 
     fn refresh(&mut self, app: &Entity<TerpApp>, cx: &mut Context<Self>) {
@@ -542,7 +542,7 @@ impl TerpApp {
     }
 
     /// 回答を待っているフォームの連番（フォームで進めていて、下書きがあるとき）。
-    fn pending_card_seq(&self, session: u64, cx: &gpui::App) -> Option<u32> {
+    pub(crate) fn pending_card_seq(&self, session: u64, cx: &gpui::App) -> Option<u32> {
         if !cx.global::<crate::appearance::Appearance>().config.form_workflow {
             return None;
         }

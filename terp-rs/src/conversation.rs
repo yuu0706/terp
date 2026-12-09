@@ -1171,6 +1171,7 @@ impl crate::app::TerpApp {
                 let card = cx.new(|cx| crate::formpanel::FormCard::new(&app, id, pressed, &editor, window, cx));
                 // 読み物の中のフォームの塊を、この札に差し替えさせる
                 let slot = (gpui::AnyView::from(card.clone()), card.read(cx).pending.clone());
+                slot.1.set(self.pending_card_seq(id, cx));
                 editor.update(cx, |e, _| e.form_slot = Some(slot));
                 self.forms.cards.insert(id, card);
                 self.conversations.insert(id, (conv, subs));
